@@ -1,0 +1,261 @@
+#include "draft_attention.cuh"
+#include "workspace.cuh"
+#include "staging.cuh"
+#include "attention.cuh"
+#include "prefill.cuh"
+#include "kernel_support.cuh"
+
+namespace {
+void checkDraftAttention() {
+    constexpr int cap = 2112, hot = 512, entry = 32 * 448, row = 32 * 256;
+    Buffer<B> cold(cap * entry), live((hot + 8) * entry), pe(cap * 64), q(7 * row), gate(7 * row);
+    Buffer<float> sink(32);
+    Buffer<int> positions(3), selected(8 * 512);
+    Buffer<B> expected(7 * row), actual(7 * row), scratch(2 << 20);
+    auto fill = [](B *p, int count) {
+        for (int i = 0; i < count; ++i)
+            p[i] = encodeB((int((i * 2654435761u) >> 22) - 512) * 0.001f);
+    };
+    fill(cold.ptr, cap * entry);
+    fill(live.ptr, (hot + 8) * entry);
+    fill(pe.ptr, cap * 64);
+    fill(q.ptr, 7 * row);
+    fill(gate.ptr, 7 * row);
+    std::fill_n(sink.ptr, 32, -1.f);
+    Workspace pool;
+    pool.init(0, 0);
+    DraftPages pages;
+    pages.init(pool, nullptr, cap);
+    Matmul mm{nullptr, nullptr, scratch.ptr, true};
+    Cache history{live.ptr, pe.ptr, nullptr, nullptr, cap, hot, cold.ptr};
+    int *base = positions.ptr + 2;
+    for (int used : {17, 2047, 2048, 2051, 2052, 2055, 2081, 2050}) {
+        if (used == 2050)
+            pages.reset(nullptr);
+        GPU(cudaDeviceSynchronize());
+        base[0] = used;
+        base[-1] = used + 2;
+        int *ids = selected.ptr + ((used - 1) % 8) * 512;
+        for (int i = 0; i < 512; ++i)
+            ids[i] = i == 511 ? (used - 1) / 4 : (i * 37) % 511;
+        for (int n : {1, 2, 4, 5, 7}) {
+            attend<32, true>
+                <<<dim3(32, n), 256>>>(base, history, q.ptr, gate.ptr, sink.ptr, selected.ptr, expected.ptr);
+            Cache staged = history;
+            pages.gather(nullptr, staged, base, selected.ptr);
+            attendDraft(mm, base, staged, q.ptr, gate.ptr, sink.ptr, selected.ptr, actual.ptr, n);
+            GPU(cudaDeviceSynchronize());
+            require(std::equal(actual.ptr, actual.ptr + n * row, expected.ptr), "Draft attention changed bits");
+            int misses = -1;
+            GPU(cudaMemcpy(&misses, pages.miss, sizeof(int), cudaMemcpyDeviceToHost));
+            if (n > 1)
+                require(misses == (used + 2 > hot && (used + 2 - hot) % 4 != 0), "Invalid draft page reuse");
+            if (used == 2050 && n == 1)
+                require(misses > 1, "Stale draft cache after rewind");
+        }
+    }
+}
+
+__global__ void roundtrip(const B *src, B *tmp, B *decoded, int units) {
+    int t = threadIdx.x;
+    if (t < 56)
+        quantStore(tmp, units, t, vec(src + t * 8));
+    __syncthreads();
+    if (t < 56)
+        reinterpret_cast<Vec *>(decoded)[t] = quantLoad(tmp, units, t);
+}
+void checkKV() {
+    Buffer<B> src(448), tmp(448), out(448);
+    std::mt19937 rng(12);
+    for (int k = 0; k < 448; ++k)
+        src[k] = encodeB(k < 32 ? 0.f : (int(rng() % 2049) - 1024) / 128.f);
+    for (int bits : {4, 8}) {
+        roundtrip<<<1, 64>>>(src.ptr, tmp.ptr, out.ptr, kvUnits(bits));
+        GPU(cudaDeviceSynchronize());
+        double err = 0, ref = 0;
+        for (int i = 0; i < 448; ++i) {
+            float x = readB(src[i]), y = readB(out[i]);
+            if (i < 32)
+                require(y == 0, "Quantized zero block changed");
+            err += (x - y) * (x - y);
+            ref += x * x;
+        }
+        std::printf("FP%d KV rel_l2=%.8f\n", bits, std::sqrt(err / ref));
+        require(std::sqrt(err / ref) < (bits == 8 ? 0.04 : 0.13), "KV roundtrip error too large");
+    }
+}
+void checkIndexRing() {
+    constexpr int n = 32, chunk = 9, rows = Cache::poolRows(chunk);
+    static_assert(rows == 12);
+    Buffer<B> input(n * 128), gamma(128), full(n * 128), ring(rows * 128);
+    Buffer<B> actual(n / 4 * 128), ref(n / 4 * 128);
+    Buffer<float> matrix(128 * 128), ape(4 * 128), norm(128);
+    Buffer<int> pos(1);
+    std::mt19937 rng(92);
+    for (int i = 0; i < n * 128; ++i)
+        input[i] = encodeB((int(rng() % 257) - 128) / 256.f);
+    for (int i = 0; i < 128 * 128; ++i)
+        matrix[i] = (int(rng() % 257) - 128) / 1024.f;
+    std::fill_n(gamma.ptr, 128, encodeB(1));
+    std::fill_n(ape.ptr, 4 * 128, 0.f);
+    std::fill_n(norm.ptr, 128, 1.f);
+    Index ix{{}, {}, {}, gamma.ptr, ape.ptr, matrix.ptr, matrix.ptr, norm.ptr};
+    auto run = [&](Cache c, int start, int count) {
+        pos[0] = start;
+        indexNormalize<<<dim3(1, count), 128>>>(pos.ptr, ix, input.ptr + start * 128, nullptr, c);
+        poolKeys<<<count, 128>>>(pos.ptr, ix, c);
+        GPU(cudaDeviceSynchronize());
+    };
+    Cache c{};
+    c.tokens = full.ptr;
+    c.tokenRows = n;
+    c.groups = ref.ptr;
+    run(c, 0, n);
+    c.tokens = ring.ptr;
+    c.tokenRows = rows;
+    c.groups = actual.ptr;
+    run(c, 0, 3);
+    run(c, 3, chunk);
+    run(c, 12, 4);
+    run(c, 16, 8);
+    // Rewind a whole chunk to position 15, which still needs keys 12..14.
+    run(c, 15, chunk);
+    run(c, 24, 8);
+    require(std::equal(ref.ptr, ref.ptr + n / 4 * 128, actual.ptr), "Index ring lost a partial group");
+}
+void checkSlidingRing() {
+    constexpr int first = 513, n = 1037, heads = 64, cap = first + n, ring = 1024;
+    constexpr int width = heads * 256, entry = heads * 448;
+    Buffer<int> base(3);
+    base[0] = first;
+    base[1] = cap;
+    base[2] = first;
+    Buffer<B> keys(n * entry), latent(n * 576), q(n * width), rotated(n * width), gate(n * width);
+    Buffer<B> kv(cap * entry), pe(cap * 64), small(ring * entry), smallPe(ring * 64);
+    Buffer<B> ref(n * width), actual(n * width);
+    Buffer<float> sinks(heads);
+    for (int i = 0; i < heads; i++)
+        sinks[i] = 0;
+    auto init = [](B *p, int len) {
+        for (int i = 0; i < len; i++)
+            p[i] = encodeB((int((unsigned(i) * 1664525u + 1013904223u) >> 22) - 512) / 450.f);
+    };
+    init(keys.ptr, n * entry);
+    init(latent.ptr, n * 576);
+    init(q.ptr, n * width);
+    init(gate.ptr, n * width);
+    init(kv.ptr, first * entry);
+    init(pe.ptr, first * 64);
+    std::copy_n(kv.ptr, first * entry, small.ptr);
+    std::copy_n(pe.ptr, first * 64, smallPe.ptr);
+    std::copy_n(q.ptr, n * width, rotated.ptr);
+    Cache full{kv.ptr, pe.ptr, nullptr, nullptr, cap, cap, nullptr};
+    Cache compact{small.ptr, smallPe.ptr, nullptr, nullptr, ring, ring, nullptr};
+    auto step = [&](Cache c, int offset, int count, B *query, B *out) {
+        packKV<<<dim3(heads, count), 64>>>(c, keys.ptr + offset * entry, latent.ptr + offset * 576,
+                                           query + offset * width, base.ptr + 2, heads, offset);
+        tiledAttention<64, 528><<<dim3(heads, (count + 15) / 16), 256>>>(
+            base.ptr + 2, c, query + offset * width, gate.ptr + offset * width, sinks.ptr, count,
+            out + offset * width, nullptr, offset);
+    };
+    step(full, 0, n, q.ptr, ref.ptr);
+    for (int off = 0; off < n; off += 512)
+        step(compact, off, std::min(n - off, 512), rotated.ptr, actual.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(ref.ptr, ref.ptr + n * width, actual.ptr), "Sliding ring wrap changed attention");
+    Buffer<B> newPe(n * 64);
+    std::copy_n(kv.ptr, first * entry, small.ptr);
+    std::copy_n(pe.ptr, first * 64, smallPe.ptr);
+    init(rotated.ptr, n * width);
+    rotateSliding<<<dim3(16, n), 256>>>(compact, base.ptr + 2, rotated.ptr, latent.ptr, newPe.ptr);
+    int device;
+    GPU(cudaGetDevice(&device));
+    if (prepareSliding(device)) {
+        constexpr int full = n / 32 * 32;
+        tiledAttention<64, 528, true, true><<<dim3(heads, full / 32), 256, PairBytes>>>(
+            base.ptr + 2, compact, rotated.ptr, gate.ptr, sinks.ptr, full, actual.ptr, nullptr, 0, keys.ptr,
+            newPe.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(ref.ptr, ref.ptr + full * width, actual.ptr), "Paired sliding output changed");
+    }
+    tiledAttention<64, 528, true><<<dim3(heads, (n + 15) / 16), 256>>>(base.ptr + 2, compact, rotated.ptr,
+                                                                       gate.ptr, sinks.ptr, n, actual.ptr,
+                                                                       nullptr, 0, keys.ptr, newPe.ptr);
+    commitSliding<<<dim3(14, ring), 256>>>(compact, base.ptr + 2, keys.ptr, newPe.ptr, n);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(ref.ptr, ref.ptr + n * width, actual.ptr), "Direct sliding output changed");
+    for (int row = cap - ring; row < cap; ++row) {
+        require(std::equal(kv.ptr + row * entry, kv.ptr + (row + 1) * entry, small.ptr + row % ring * entry),
+                "Direct sliding KV changed");
+        require(std::equal(pe.ptr + row * 64, pe.ptr + (row + 1) * 64, smallPe.ptr + row % ring * 64),
+                "Direct sliding RoPE changed");
+    }
+}
+template <int Heads, int Length> void checkAttention(int first) {
+    constexpr int n = 37;
+    int cap = Heads == 64 ? 512 + n : first + n;
+    int total = Heads * 256 * n;
+    Buffer<B> q(total), gate(total), a(total), z(total), kv(cap * Heads * 448), pe(cap * 64);
+    Buffer<float> sink(Heads), work(48 * Heads * Length);
+    Buffer<int> base(3);
+    base[0] = first;
+    base[1] = first + n;
+    base[2] = first;
+    std::mt19937 gen(123);
+    auto init = [&](Buffer<B> &v, int size) {
+        for (int i = 0; i < size; ++i)
+            v[i] = encodeB((int(gen() % 999) - 499) / 350.f);
+    };
+    init(q, total);
+    init(gate, total);
+    init(kv, cap * Heads * 448);
+    init(pe, cap * 64);
+    for (int i = 0; i < Heads; ++i)
+        sink[i] = 2.f;
+    Cache c{kv.ptr, pe.ptr, nullptr, nullptr, cap, cap, nullptr};
+    if constexpr (Heads == 32) {
+        if (first + n > 2048) {
+            Buffer<int> choices(n * 512);
+            for (int t = 0; t < n; ++t) {
+                int own = (first + t) / 4;
+                for (int j = 0; j < 511; ++j)
+                    choices[t * 512 + j] = own - 1 - j;
+                choices[t * 512 + 511] = own;
+            }
+            attend<32><<<dim3(32, n), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, choices.ptr, a.ptr);
+            attend<32, false, false, 8, true>
+                <<<dim3(n, 32), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, choices.ptr, z.ptr);
+            GPU(cudaDeviceSynchronize());
+            require(std::equal(a.ptr, a.ptr + total, z.ptr), "Resident sparse prefill changed output");
+            return;
+        }
+    }
+    attend<Heads><<<dim3(Heads, n), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, nullptr, a.ptr);
+    attend<Heads, false, false, 32>
+        <<<dim3(Heads, n), 1024>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, nullptr, z.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(a.ptr, a.ptr + total, z.ptr), "Parallel attention reduction mismatch");
+    tiledAttention<Heads, Length>
+        <<<dim3(Heads, (n + 15) / 16), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, n, z.ptr, work.ptr);
+    GPU(cudaDeviceSynchronize());
+    double err = 0, ref = 0;
+    for (int i = 0; i < total; ++i) {
+        float x = readB(a[i]), y = readB(z[i]);
+        err += (x - y) * (x - y);
+        ref += x * x;
+    }
+    std::printf("attention heads=%d first=%d rel_l2=%.8f\n", Heads, first, std::sqrt(err / ref));
+    require(std::sqrt(err / ref) < 0.002, "Tiled attention mismatch");
+}
+} // namespace
+
+void testAttention() {
+    checkDraftAttention();
+    checkKV();
+    checkIndexRing();
+    checkSlidingRing();
+    checkAttention<64, 528>(1000);
+    checkAttention<32, 528>(0);
+    checkAttention<32, 2048>(2011);
+    checkAttention<32, 2048>(2031);
+}

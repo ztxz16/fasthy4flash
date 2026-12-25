@@ -1,0 +1,9 @@
+{
+    global:
+        hy4_iteration;
+        _ZN2hy6Engine*;
+        _ZNK2hy6Engine*;
+        _ZN2hy9Tokenizer*;
+        _ZNK2hy9Tokenizer*;
+    local: *;
+};

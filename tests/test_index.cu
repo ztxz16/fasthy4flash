@@ -1,0 +1,81 @@
+#include "indexer.cuh"
+#include "kernel_support.cuh"
+
+namespace {
+void checkGroups() {
+    // Cross the selection boundary, including incomplete key tiles.
+    constexpr int n = 61, columns = 527;
+    Buffer<B> q(n * 2048), w(n * 16), keys(columns * 128);
+    Buffer<float> reference(n * columns), actual(n * columns);
+    Buffer<int> base(1);
+    base[0] = 2037;
+    std::mt19937 gen(829);
+    for (auto buf : {std::make_pair(q.ptr, n * 2048), std::make_pair(w.ptr, n * 16),
+                     std::make_pair(keys.ptr, columns * 128)})
+        for (int i = 0; i < buf.second; i++)
+            buf.first[i] = encodeB((int(gen() % 2047) - 1023) / 333.f);
+    Cache c{};
+    c.groups = keys.ptr;
+    GPU(cudaMemset(reference.ptr, 0, n * columns * sizeof(float)));
+    GPU(cudaMemset(actual.ptr, 0, n * columns * sizeof(float)));
+    scoreGroups<<<dim3((columns + 7) / 8, n), 256>>>(base.ptr, q.ptr, w.ptr, c, reference.ptr, columns);
+    scoreGroupTile<8>
+        <<<dim3((columns + 63) / 64, n), 256>>>(base.ptr, q.ptr, w.ptr, keys.ptr, actual.ptr, columns);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(reference.ptr, reference.ptr + n * columns, actual.ptr),
+            "Index score tile changed results");
+    constexpr int stride = 2348;
+    Buffer<int> pos(1), chosen(512);
+    Buffer<float> scores(stride);
+    pos[0] = 4 * (stride - 1) + 1;
+    for (int i = 0; i < stride; ++i)
+        scores[i] = float(i);
+    launchSelect(nullptr, 1, pos.ptr, scores.ptr, stride, chosen.ptr);
+    GPU(cudaDeviceSynchronize());
+    for (int i = 0; i < 511; ++i)
+        require(chosen[i] == stride - 2 - i, "Prior group rank");
+    require(chosen[511] == stride - 1, "Missing own group");
+}
+void checkIndexFilter() {
+    constexpr int n = 97, stride = 3171;
+    Buffer<B> q(n * 2048), w(n * 16), keys(stride * 128);
+    Buffer<float> scores(n * stride);
+    Buffer<int> pos(1), expected(n * 512), actual(n * 512);
+    Buffer<unsigned> mx(1);
+    Buffer<GroupList> list(n);
+    pos[0] = stride * 4 - n;
+    mx[0] = 0;
+    std::mt19937 gen(447);
+    for (auto buf : {std::make_pair(q.ptr, n * 2048), std::make_pair(w.ptr, n * 16),
+                     std::make_pair(keys.ptr, stride * 128)})
+        for (int i = 0; i < buf.second; ++i)
+            buf.first[i] = encodeB((int(gen() % 2047) - 1023) / 333.f);
+    // Equal scores force the full scan. Duplicate keys check stable order
+    // on the compact path, including all four positions in a group.
+    std::fill_n(w.ptr, 16, B(0));
+    std::fill_n(w.ptr + 16, 16, encodeB(-1.f));
+    for (int j = 1; j < stride; j += 2)
+        std::copy_n(keys.ptr + (j - 1) * 128, 128, keys.ptr + j * 128);
+    Cache c{};
+    c.groups = keys.ptr;
+    scoreGroups<<<dim3((stride + 7) / 8, n), 256>>>(pos.ptr, q.ptr, w.ptr, c, scores.ptr, stride);
+    launchSelect(nullptr, n, pos.ptr, scores.ptr, stride, expected.ptr);
+    launchNorm(nullptr, keys.ptr, stride, mx.ptr);
+    indexMma<<<dim3((stride + 63) / 64, (n + 31) / 32), 128>>>(pos.ptr, q.ptr, w.ptr, keys.ptr, scores.ptr, n,
+                                                               stride);
+    launchFilter(nullptr, n, pos.ptr, q.ptr, w.ptr, scores.ptr, stride, mx.ptr, list.ptr);
+    scoreGroupTile<8, true>
+        <<<dim3(16, n), 256>>>(pos.ptr, q.ptr, w.ptr, keys.ptr, scores.ptr, stride, list.ptr);
+    launchSelect(nullptr, n, pos.ptr, scores.ptr, stride, actual.ptr, nullptr, list.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(list[0].count == pos[0] / 4 && list[2].count <= 1024, "Index filter path not exercised");
+    require(std::equal(expected.ptr, expected.ptr + n * 512, actual.ptr), "Index selection order changed");
+    for (int j = 0; j < 511; ++j)
+        require(actual[j] == j, "Unstable tied index scores");
+}
+} // namespace
+
+void testIndex() {
+    checkGroups();
+    checkIndexFilter();
+}

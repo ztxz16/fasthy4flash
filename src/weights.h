@@ -1,0 +1,158 @@
+#pragma once
+#include "fasthy4flash.h"
+#include <array>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace hy {
+inline void require(bool ok, const char *what) {
+    if (!ok)
+        throw std::runtime_error(what);
+}
+inline void require(bool ok, const std::string &what) {
+    if (!ok)
+        throw std::runtime_error(what);
+}
+using B = uint16_t;
+using Byte = unsigned char;
+constexpr int Groups = Width / 128;
+// Workers own complete tiles. Both INT4 and BF16 tile strides are
+// page-aligned so that first-touch and compute use the same NUMA node.
+constexpr int HostTile = 64;
+static_assert(Width % HostTile == 0 && HostTile * sizeof(B) % 64 == 0);
+constexpr size_t Matrix = size_t(Width) * Width;
+enum class Format { BF16, Int4 };
+struct MatrixView {
+    const void *w = nullptr;
+    const B *scale = nullptr;
+    int n = 0, k = 0;
+    const unsigned *tails = nullptr;
+};
+struct Expert {
+    const void *gu = nullptr, *down = nullptr;
+    const B *guScale = nullptr, *downScale = nullptr;
+};
+struct Partition {
+    int begin = 0, end = Experts, col = 0, width = Width;
+};
+struct Shard {
+    Partition part;
+    Expert weights;
+};
+struct alignas(16) Task {
+    int id[Routes];
+    float weight[Routes];
+    B x[Width];
+};
+struct HC {
+    const float *fn, *base, *scale;
+    const B *gamma, *post;
+};
+struct Memory {
+    int sizes[16], offset[16];
+    const int *lookup;
+    const B *embedding;
+    Engram mode;
+    int fd;
+    size_t fileOffset;
+    const B *norm[16], *bias[5], *kn[4], *qn[4], *branch[4], *gamma;
+    MatrixView proj[5];
+};
+struct Index {
+    MatrixView query, key, weight;
+    const B *gamma;
+    const float *ape, *gate, *value, *norm;
+};
+struct Attn {
+    MatrixView qa, kva, qb, kvb, gate, out;
+    const B *qnorm, *knorm;
+    const float *sink;
+    Index index{};
+};
+struct Layer {
+    HC attn, mlp;
+    Attn a;
+    MatrixView gate, up, down, router, in, out;
+    const float *bias = nullptr;
+    Expert experts{}, cold{};
+    std::vector<Shard> ranks;
+    int resident = 0;
+    const int *map = nullptr;
+    int *counts = nullptr;
+    Memory mem{};
+};
+struct DraftLayer {
+    Attn a;
+    const B *input, *post, *after;
+    MatrixView gate, up, down;
+};
+struct Draft {
+    DraftLayer layers[5];
+    MatrixView fuse, head, gate, up, down, out;
+    const B *embedNorm, *targetNorm, *gates[3], *finalNorm, *hiddenNorm, *prevNorm, *slot;
+    const B *confidence, *bias;
+    bool packed;
+};
+struct Affine {
+    MatrixView weight;
+    const B *bias;
+};
+struct VitBlock {
+    Affine q, k, v, o, up, down;
+    const B *pre, *preBias, *post, *postBias;
+};
+struct Vision {
+    Affine patches, merge, project;
+    const B *pos, *norm, *newline;
+    VitBlock layers[27];
+};
+struct Model {
+    Vision vision{};
+    Draft draft{};
+    Format format;
+    MatrixView embed, head;
+    HC final;
+    Layer layers[Layers];
+};
+inline size_t expertBytes(Format format) {
+    return format == Format::Int4 ? Matrix * 3 / 2 + 3 * Width * Groups * sizeof(B) : Matrix * 6;
+}
+constexpr bool sparse(int i) {
+    return i == 0 || i % 4 == 1;
+}
+constexpr bool memoryLayer(int i) {
+    return i % 10 == 1 && i < 40;
+}
+struct Store {
+    Model model{};
+    Stats stats;
+    bool projectionScalesFit = true;
+    Store(const std::string &, const Options &, int first, int end);
+    ~Store();
+    void update(int rows);
+    Store(const Store &) = delete;
+    Store &operator=(const Store &) = delete;
+
+  private:
+    struct Allocations;
+    std::unique_ptr<Allocations> mem;
+};
+struct HostTeam {
+    HostTeam(int workers, int chunk, Format type, size_t cacheBytes = 0);
+    ~HostTeam();
+    void run(Expert experts, int resident, int n, const Task *tasks, B *out, int layer = 0);
+    void sumRoutes(int n, const Task *tasks, const B *out, B *sum);
+    // Synchronous. The caller owns the context until all workers return.
+    void parallelFor(int count, void *context, void (*fn)(void *, int));
+    uint64_t hits() const;
+    uint64_t lookups() const;
+    size_t slots() const;
+    int workers() const;
+    int shards() const;
+
+  private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+} // namespace hy

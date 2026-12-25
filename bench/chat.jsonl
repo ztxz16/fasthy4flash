@@ -1,0 +1,3 @@
+{"name":"arithmetic","prompt":"只输出算式 17 × 19 的结果，不要解释。","max_tokens":16}
+{"name":"chat","messages":[{"role":"system","content":"请用中文简明作答。"},{"role":"user","content":"水在标准大气压下沸点为多少摄氏度？请直接答。"}],"max_tokens":32}
+{"name":"code","prompt":"Write a Python function to add two numbers. Output only code.","max_tokens":48}

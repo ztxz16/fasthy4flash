@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "engine": "fasthy4flash",
+  "family": "hy_v4_flash",
+  "models": ["Tencent Hy4.1 Flash", "Tencent Hy4.1 Flash INT4"],
+  "windows": "host components only",
+  "sm_key": "HY4_EXTRA_CUDA_ARCHITECTURES",
+  "primary": 120,
+  "library": "engine/libhy4_engine.so",
+  "targets": {"120": "native"},
+  "profiles": {"native": "Linux CUDA, BF16 or native INT4 safetensors, text"},
+  "features": {
+    "host": "INT4 and BF16 CPU experts with automatic NUMA placement",
+    "hybrid": "exclusive GPU and CPU experts, contiguous or spread placement, mapped experts, bounded SSD cache or frequency exchange",
+    "kv": "BF16, FP8 or FP4 target KV, BF16 draft providers, host tier",
+    "draft": "DFly2.1 single-request greedy verification, 1 to 7 candidates",
+    "parallel": "PP stages, TP or EP for experts, slot-sharded DP for attention",
+    "storage": "C++ host pool, preallocated per-rank CUDA workspace, independent KV and weights",
+    "serving": "up to eight slots, merged decode, JSON and SSE, Launch v1, Engine API v1 and Metrics v1",
+    "images": "optional single PNG or JPEG",
+    "loading": "bounded safetensors headers, parallel host copy, CPU, mapped, disk or device Engram"
+  },
+  "kernels": {
+    "hc": "hyperMixNorm",
+    "attn": "expandQKV",
+    "moe": "expertGate",
+    "router": "routerIn",
+    "draft": "correctLogits"
+  },
+  "tests": {"host": "host", "pool": "pool", "ops": "grouped", "plan": "launch"},
+  "required": ["host", "plan", "pool"],
+  "extra": {"native": ["ops"]},
+  "release": [],
+  "smoke": [
+    "--cache", "36", "--threads", "64", "--engram", "mmap",
+    "--context", "4096", "--chunk", "512", "--batch", "1",
+    "--kvmem", "2048", "--temperature", "0", "--max-tokens", "16",
+    "--prompt", "List the numbers from 1 to 30 separated by commas."
+  ],
+  "metrics": {
+    "load_s": "READY load=([0-9.]+)",
+    "decode_tps": "\"tps\" *: *([0-9.]+)",
+    "tokens": "\"out\" *: *([0-9]+)",
+    "ttft_s": "\"ttft\" *: *([0-9.]+)"
+  },
+  "proof": ["RESULT [{]", "HOST workers=", "\"out\" *: *16", "\"verify_graphs\" *: *[1-9]"],
+  "trace": {
+    "test": "grouped_test",
+    "args": [],
+    "profiles": ["native"],
+    "symbols": {"grouped": "groupedExpert", "attention": "tiledAttention", "router": "topRoutes"}
+  },
+  "specialized": {"native": {"grouped": "groupedExpert", "prefill": "tiledAttention"}}
+}

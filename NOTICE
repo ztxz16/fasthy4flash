@@ -1,0 +1,20 @@
+FastHY4Flash
+C++/CUDA inference for Tencent Hy4.1 Flash. Model checkpoints, tokenizer data
+and chat templates are distributed separately by the model provider.
+Derived code under Apache License 2.0 from ztxz16/fastmuse (22a7f20,
+metadata and BPE), ztxz16/fastllm (78e1317, Engram multipliers and HY4
+math), and ztxz16/fastdsv41 (6a24305, Runtime discovery, C++ pool policy).
+Modified for the HY 4.1 checkpoint geometry, tokenizer and mixed inference.
+Uses fastllm-runtime, PCRE2, RapidJSON and NVIDIA CUDA at build time.
+FastLLM Hub Engine API v1, Metrics v1 and Launch v1 are provided by
+ztxz16/fastllm-runtime 0.2.0 (e92806c). The model-specific launch policy
+accounts for the HY4 DFly, vision and Engram tensors.
+Image input and rotary layout were checked against the public Transformers
+implementation in huggingface/transformers pull request 50903, revision
+aac86b4686cb8d29465a21ff9fb40c3c08b82098. No Python model code is loaded.
+Optional native image decoding uses libpng and libjpeg.
+Optional token-row MLA plan binding adapted from ztxz16/fastllm 78e1317
+(fastllm-mla-paged.cu). The optional backend uses FlashInfer headers
+from FastLLM. FlashInfer copyright (c) 2023 by FlashInfer team, Apache-2.0.
+The grouped indexer and E4M3 conversion use techniques from ztxz16/fastllm
+78e1317 (DeepSeek V4.1, Naive N0.5 and block-128 FP8 CUDA primitives).

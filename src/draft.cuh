@@ -1,0 +1,116 @@
+#pragma once
+#include "attention.cuh"
+
+namespace hy {
+struct History {
+    Cache cache{};
+    int *selected = nullptr;
+};
+// Provider KV latents use the draft layer's own expansion. The next target
+// step overwrites the draft-only suffix, including after a partial accept.
+__global__ void historyKV(const int *base, History hist, const B *expanded, const int *chosen, int n) {
+    int token = blockIdx.y;
+    int pos = *base + token;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < 32 * 448 / 8)
+        reinterpret_cast<Vec *>(hist.cache.write(pos, 32))[i] =
+            reinterpret_cast<const Vec *>(expanded)[token * (32 * 448 / 8) + i];
+    if (i < 512 && pos >= 2048 && token >= n - 8)
+        hist.selected[(pos % 8) * 512 + i] = chosen[token * 512 + i];
+}
+__global__ void remember(const int *base, const B *hidden, int n, B *ring) {
+    int row = n - 1 - blockIdx.y;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    ring[((*base + row) % 8) * Hidden + i] = hidden[row * Hidden + i];
+}
+__global__ void draftInit(const int *control, MatrixView embed, const B *target, const B *enorm, const B *hnorm,
+                          B *rows, B *both) {
+    int t = blockIdx.x;
+    auto input = static_cast<const B *>(embed.w) + (t ? 120009 : control[1]) * Hidden;
+    for (int i = threadIdx.x; i < Hidden; i += 256)
+        rows[t * Hidden + i] = input[i];
+    if (t)
+        return;
+    auto h = target + ((control[0] - 1) % 8) * Hidden;
+    float a = rms(input, Hidden), c = rms(h, Hidden);
+    for (int i = threadIdx.x; i < Hidden; i += 256) {
+        both[i] = norm(input[i], a, enorm[i]);
+        both[i + Hidden] = norm(h[i], c, hnorm[i]);
+    }
+}
+__global__ void fuse012(B *h, const B *fusion, const B *a, const B *b1, const B *c) {
+    int i = threadIdx.x + blockIdx.x * 256;
+    auto gate = blockIdx.y == 0 ? a : blockIdx.y == 1 ? b1 : c;
+    B &v = h[blockIdx.y * Hidden + i];
+    v = b(f(v) + roundB(f(gate[i]) * f(fusion[i])));
+}
+__global__ void draftNorm(B *h, const B *gamma, B *out, const B *residual = nullptr,
+                          const B *before = nullptr) {
+    h += blockIdx.x * Hidden;
+    out += blockIdx.x * Hidden;
+    if (residual) {
+        residual += blockIdx.x * Hidden;
+        float z = before ? rms(residual, Hidden) : 0;
+        for (int i = threadIdx.x; i < Hidden; i += 256) {
+            auto y = before ? norm(residual[i], z, before[i]) : residual[i];
+            h[i] = b(f(h[i]) + f(y));
+        }
+        __syncthreads();
+    }
+    float scale = rms(h, Hidden);
+    for (int i = threadIdx.x; i < Hidden; i += 256)
+        out[i] = norm(h[i], scale, gamma[i]);
+}
+__global__ void previousToken(const int *ids, MatrixView embed, const B *hidden, const B *hn, const B *en,
+                              B *both) {
+    const B *e = static_cast<const B *>(embed.w) + *ids * Hidden;
+    float a = rms(hidden, Hidden), c = rms(e, Hidden);
+    for (int i = threadIdx.x; i < Hidden; i += 256) {
+        both[i] = norm(hidden[i], a, hn[i]);
+        both[i + Hidden] = norm(e[i], c, en[i]);
+    }
+}
+template <bool Packed> __device__ inline float deltaDot(MatrixView w, const B *x, int row) {
+    if constexpr (!Packed)
+        return dotRow<false>(w, x, row);
+    int lane = threadIdx.x % 32;
+    auto data = static_cast<const Byte *>(w.w) + size_t(row) * w.k / 2;
+    auto scale = w.scale + row * (w.k / 128);
+    float sum = 0;
+    for (int i = lane * 4; i < w.k; i += 128) {
+        unsigned q = *reinterpret_cast<const unsigned short *>(data + i / 2);
+        float v = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            v = fmaf(float(int((q >> (j * 4)) & 15) - 8), f(x[i + j]), v);
+        sum = fmaf(v, f(scale[i / 128]), sum);
+    }
+    return warp(sum);
+}
+template <bool Packed> __global__ void correctGate(MatrixView g, MatrixView u, const B *in, B *mid) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    float a = deltaDot<Packed>(g, in, row), v = deltaDot<Packed>(u, in, row);
+    if (threadIdx.x % 32 == 0)
+        mid[row] = silu(roundB(a), roundB(v), false);
+}
+template <bool Packed> __global__ void correctLow(MatrixView w, const B *mid, const B *slot, B *out) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    float v = deltaDot<Packed>(w, mid, row);
+    if (threadIdx.x % 32 == 0)
+        out[row] = b(roundB(v) * f(*slot));
+}
+template <bool Packed> __global__ void correctLogits(MatrixView w, const B *low, float *logits) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    float v = deltaDot<Packed>(w, low, row);
+    if (threadIdx.x % 32 == 0)
+        logits[row] += roundB(v);
+}
+__global__ void confidence(const B *w, const B *bias, const B *hidden, const B *low, float *out) {
+    float dot = 0;
+    for (int i = threadIdx.x; i < 3200; i += 256)
+        dot = fmaf(f(w[i]), i < Hidden ? f(hidden[i]) : f(low[i - Hidden]), dot);
+    dot = reduce(dot);
+    if (!threadIdx.x)
+        *out = sig(dot + f(*bias));
+}
+} // namespace hy

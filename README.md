@@ -1,0 +1,148 @@
+# fasthy4flash
+
+腾讯 Hy4.1 Flash 专用 C++17 / CUDA 推理引擎，当前为 0.1.0 开发版。支持 Linux x86-64 上的 NVIDIA GPU 与 CPU 混推。编译和推理均不需要 Python、PyTorch、Triton 或权重目录里的模型代码。Windows 目前只构建主机组件。
+
+[算子与内存设计](DESIGN.md) · [接入 FastLLM Hub](#接入-fastllm-hub) · [验收与复测](bench/README.md) · [开发迭代](bench/ITERATION.md) · [支持范围](acceptance.json) · [代码来源](NOTICE)
+
+支持官方 INT4 和 BF16 safetensors，内置 DFly2.1 推测解码，支持分层 KV 缓存、自动 NUMA 放置、单卡混推和多卡并行。默认贪心解码。建议先用 `--hub --dry-run` 估算显存和主存，再选择启动参数。
+
+## 构建
+
+已实测 SM120。需要 CMake 3.25+、C++17 编译器、CUDA Toolkit 13、PCRE2 的 8 位库和 RapidJSON。安装 libpng 和 libjpeg 开发包可开启图片解码。安装包中的 `bin/fasthy4flash` 和相对路径 `bin/engine/libhy4_engine.so` 一起使用。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 8
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix "$PWD/out"
+```
+
+日常调整 CUDA 内核时，可单独构建 `fasthy4flash`。启用 `-DHY4_DEVELOPMENT=ON` 后，还可用 `hy_iter` 保留单卡权重并加载新编译的引擎。用法和计时范围见[开发迭代](bench/ITERATION.md)。
+
+主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real"`。原生注意力需要 SM80 及以上的 BF16 Tensor Core。附加架构只增加设备镜像，Hub 仍按主架构匹配。
+
+原生 MLA 使用项目自带的 CUDA 代码。需要对照 FlashInfer 时，配置 CMake 加上 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party`，使用 FastLLM 的定制头文件，参考提交 `78e1317`。两条路径均不需要 Torch。
+
+依赖 [fastllm-runtime](https://github.com/ztxz16/fastllm-runtime) 0.2.0。CMake 依次检查显式指定的 `FASTLLM_RUNTIME_DIR`、本项目的 `third_party/fastllm-runtime`、同级源码、已安装 SDK，然后下载 [固定提交](cmake/Runtime.cmake)。离线构建可传 `-DFASTLLM_RUNTIME_FETCH=OFF`。非 MSVC 默认按本机 CPU 编译。跨机器部署前请检查 CPU 指令集，或用 `-DFASTLLM_PORTABLE=ON` 配合目标机器的编译参数。
+
+## 单卡起步
+
+使用完整的 [Hy4.1-flash-INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4) 或 [Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) safetensors 目录。每个模型有 132 个分片。请保留配置、分片索引和 tokenizer。两套权重约为 215 GB 和 441 GB。启动时检查模型结构和张量形状。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+BIN=build/fasthy4flash
+M=/models/Hy4.1-flash-INT4
+"$BIN" --inspect-json "$M"
+"$BIN" "$M" --hub --dry-run --context 4096
+"$BIN" "$M" --engram mmap --threads 64 --prompt '17 乘 19 等于多少？' --max-tokens 32
+```
+
+不指定 `--cache` 时，先分配工作区、KV、稠密层和已开启的模块，再按剩余显存给专家分配空间。下例适合本项目测试用的 72 GB 显卡和双 NUMA 主机。不同机器建议先用规划器，再对本机线程数、吞吐和首 token 延迟做对照。
+
+```bash
+"$BIN" "$M" --cache 54 --threads 96 --engram mmap \
+  --warm bench/chat.jsonl --suite bench/throughput.jsonl --repeat 3
+"$BIN" "$M" --cache 55.1899603 --threads 96 --engram mmap \
+  --dfly 4 --confidence 0.80 --warm bench/chat.jsonl --suite bench/throughput.jsonl --repeat 3
+```
+
+第二条命令给 INT4 检查点的 DFly2.1 增加了约 1.19 GiB 预算，两次主模型的专家放置相同。对比精度或推测加速时，应保持主模型放置、KV 精度、输入分块及预填充路径一致。若显存固定，可让两条命令使用同一个预算，此时会有更多主模型专家转到 CPU。
+
+## 运行选项
+
+| 参数 | 行为 |
+| --- | --- |
+| `--cache GiB[,GiB...]` | 每卡路由专家和草稿权重上限。可用小数。稠密层、视觉塔、Engram、KV、工作区和驱动占用另计。单卡 `--cache 0` 可将全部路由专家放在 CPU，需关闭草稿 |
+| `--layers N` | 最后 N 个 MoE 层可混推，默认 41。更早的专家层必须全部放在 GPU。空间不足时退出 |
+| `--spread` | 单卡静态混推，将 GPU 专家名额均分到允许混推的层，默认关闭。优先优化解码，关闭跨分块流水。不能与动态交换、磁盘专家、纯 GPU、TP 或 PP 组合。调整放置可能改变输出 |
+| `--threads N` / `--load-threads N` | 主机专家线程数和加载线程上限，默认 64 和 48。每阶段读取线程数取两者较小值。Runtime 自动选择可用 NUMA 节点，普通主机使用本地布局 |
+| `--exchange off\|auto\|N` | 默认关闭。每累计至少 128 个计算行，按访问频次交换 GPU 和 CPU 专家。auto 每个混合层至多交换 2 个，正整数指定上限。需可写 CPU 权重，不能和 TP 或磁盘映射专家组合 |
+| `--disk` | 映射冷专家，可降低启动时的拷贝和驻留要求。随机缺页会影响性能 |
+| `--ssd-cache GiB` | 单卡模式下隐含 `--disk`。用固定大小的主存缓存最近用过的专家。按整份专家向下取整。此预算不含文件页缓存、Engram、工作区和 KV。关闭动态交换后可用 |
+| `--host-mb N` / `--device-mb N` | 前者为预热后可执行程序 C++ 分配池的 MiB 上限，默认 512。后者是每卡 CUDA 计算工作区的 MiB 上限，默认 0 按实际形状预分配。权重、KV 和锁页区另计。启动时 `WORKSPACE` 显示实占和预留 |
+| `--engram cpu\|mmap\|disk\|cuda` | 默认将约 118 GiB 表复制到主存。mmap 按需映射，disk 使用按行读取，cuda 将完整表放在所属层的显卡上。全表上卡需要足够总显存和合理的 PP 分布 |
+| `--kv bf16\|fp8\|fp4` | 默认 BF16。两种低精度模式仅作用于主模型 KV 的内容部分，可能改变输出。位置编码和草稿 KV 保持 BF16 |
+| `--mla off\|native\|flashinfer` | 默认 off。长输入混推可试 native。仅改变 12 个全局层，要求 BF16 KV 和 DP=1，可搭配 KVMem。投影和舍入顺序变化可能改变生成结果。flashinfer 需在构建时启用 |
+| `--kvmem N` | 全局注意力最近 N 个位置放在显卡，其余位置保留在锁页主存。默认 0 关闭。非零时至少覆盖一个 chunk，且不超过上下文长度 |
+| `--context N` / `--chunk N` | 每个请求的上下文上限和预填充分块，默认 4096 和 512。chunk 上限 16384，实际不超过 context。长输入混推建议先对照 2048 和 4096。加大分块前核算主存和显存 |
+| `--batch N` | 1 至 8 个独立会话，预填充依次入场，解码合批。每路独立分配 KV |
+| `--history` | 尝试复用同一槽的最长公共文本前缀。超出滑窗回退范围时重算。冷热路径可能因分块不同而产生数值差异 |
+| `--dfly N` | 内置 DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求贪心验证，不支持 PP 或图片。采样时直接使用主模型 |
+| `--confidence auto\|F` | 默认 0。0 至 1 的固定值筛候选。auto 用 0.80 做置信度筛选。先测 4 次主模型解码，每 8 轮推测评估每个有效 token 的成本。成本高于基准 2% 时跳过接下来的 16 次解码 |
+| `--no-fast-prefill` | 关闭跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照。稠密层仍使用 cuBLAS |
+| `--no-graph` / `--cuda-profile` | 禁用图回放，或为命令行请求标出 CUDA Profiler 采集范围 |
+
+## 多卡
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 24,26 --engram mmap --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --pp 2 --gpu --engram mmap --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --gpu --tp 2 --ep 2 --dp 2 --batch 4 --engram mmap --suite bench/throughput.jsonl
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite bench/chat.jsonl
+```
+
+- `--gpu` 要求全部路由专家上卡。与 `--cache`、`--disk` 互斥。Engram 另行选择。
+- `--pp N` 顺序切层，设备间优先 P2P，无法直连时走锁页缓冲。PP 和 TP 互斥。
+- `--tp N` 切分专家 W1 和 W2 的输出行，稠密层与投影保留在主卡。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
+- `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
+
+## 输入与服务
+
+`--prompt` 走聊天模板，`--system` 设系统消息，`--think` 使用高推理强度。`--raw` 接收原始续写文本，`--tokenize` 只打印 ID。JSONL 的每行使用 `prompt`、`messages`、`raw` 或 `ids` 之一。示例见 [chat.jsonl](bench/chat.jsonl)。采样参数有 `--temperature`、`--top-k`、`--top-p` 和 `--seed`。默认贪心。EOS 终止可用 `--no-eos` 关闭。
+
+未提供任务或服务端口时从 stdin 逐行读取 JSONL。每个请求输出一行 `RESULT`，包含 token、文本和计时。`rounds` 是预填充之后目标模型实际执行的轮数，`verify` 只计带候选的轮次。接受率按所有请求的 `accepted` 总数除以 `draft` 总数。专家缓存的命中、查找和交换计数为进程累计值。
+
+单槽 CLI 可在 JSONL 附加 `"timings":true`。结果的 `steps_ms` 记录最近 4096 轮的 [目标侧毫秒，草稿侧毫秒]，`steps_offset` 是首项轮号。草稿时间包括候选生成、回传和筛选。目标侧包含目标前向、接受处理以及主机调度。二者按主机时钟计时，CUDA 内核耗时请用 Nsight Systems 复核。
+
+```bash
+"$BIN" "$M" --engram mmap --image example.png --prompt '请描述图片并读出可见文字。'
+"$BIN" "$M" --cache 48 --engram mmap --batch 4 --context 2048 --history --port 8080
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"fasthy4flash","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":true}'
+```
+
+服务只监听回环地址，供可信本地调用。支持 `/health`、`/v1/models`、`/v1/capabilities`、`/metrics`、`/v1/chat/completions` 和文本 `/v1/completions`。支持 JSON 与 SSE。用 `--model-name ID` 指定服务模型名，默认 `fasthy4flash`。推理槽满返回 HTTP 503。图片服务需加 `--vision`，首条用户消息的首个内容块为 `image_url`，仅接收内联 PNG/JPEG data URL。单图限 batch 1，关闭历史复用及草稿。目前不支持视频、外部 URL、工具调用、GGUF 或 EXL3。
+
+## 长输入混推
+
+下面以官方 INT4、单卡混推且关闭 DFly 为例。以 16K 代码输入为主可先试 `--chunk 2048`，以 64K 为主可先试 `--chunk 4096`。省略 `--cache` 由引擎按可用显存规划。不同显卡、专家预算和 CPU 配置需要重新对照。原生 MLA 和默认注意力的浮点运算顺序不同，切换时需要重新对照生成结果。
+
+```bash
+"$BIN" "$M" --threads 128 --engram mmap --cache 48 \
+  --context 65536 --chunk 4096 --mla native --port 8080
+```
+
+## 接入 FastLLM Hub
+
+支持 Launch v1、Engine API v1 和 Metrics v1。引擎在本机加载模型，Hub 负责版本选择、模型管理、预算规划、进程启动和网关。需要含 `fasthy4flash` 注册项的 Hub 构建。两个环境变量都使用绝对路径。
+
+```bash
+export FASTLLM_HUB_FASTHY4FLASH="$PWD/out/bin/fasthy4flash"
+export FASTLLM_HUB_FASTHY4FLASH_DIR="$M"
+fastllm-hub serve hy4.1-flash --context 8K --devices 0 --dry-run --json
+fastllm-hub serve hy4.1-flash --context 8K --devices 0 --speculative dfly --draft-tokens 4
+```
+
+Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录支持官方 INT4 或 BF16。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
+
+启动规划默认使用 BF16 KV 和原生 MLA，显存不足时允许专家混推。单卡、单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单卡、单槽、贪心解码。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+
+```bash
+"$BIN" --hub-help
+"$BIN" --describe-json
+"$BIN" --inspect-json "$M"
+echo '{"schema":1,"sm":120,"gpu_mib":68000,"host_mib":200000,"context":8192,"cards":1}' \
+  | "$BIN" --plan-json "$M"
+```
+
+## 验证
+
+```bash
+ctest --test-dir build --output-on-failure
+cmake -DBIN="$PWD/$BIN" -DMODEL="$M" -DCACHE=44 -DTHREADS=96 \
+  -DMLA=native -DSPREAD=ON -P bench/verify.cmake
+```
+
+第二条命令面向官方 INT4，报告小样本严格匹配数，并要求相同主模型放置下启用和关闭 DFly2.1 时输出 ID 一致。更多用例见[验收与复测](bench/README.md)。运行日志包含输入和模型输出，分享前请清理隐私信息。

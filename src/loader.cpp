@@ -1,0 +1,823 @@
+#include "weights.h"
+#include "placement.h"
+#include "dense_encoder.h"
+#include "check.h"
+#include "metadata.h"
+#include <fastllm_runtime/host.h>
+#include <fastllm_runtime/upload.h>
+#include <fastllm_runtime/readers.h>
+#include <sys/stat.h>
+#include <condition_variable>
+#include <mutex>
+#include <fastllm_runtime/moe/frequency.h>
+#include <numeric>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <algorithm>
+#include <map>
+#include <thread>
+#include <cstring>
+#include <cstdio>
+
+namespace hy {
+namespace {
+using namespace meta;
+using std::string;
+using std::to_string;
+using Path = std::filesystem::path;
+
+struct Mapping;
+struct Tensor {
+    const Byte *data;
+    string type;
+    std::vector<int> shape;
+    size_t bytes;
+    Mapping *file = nullptr;
+};
+using Table = std::map<string, Tensor>;
+struct Mapping {
+    const Byte *data;
+    size_t bytes;
+    Path path;
+    dev_t device;
+    ino_t inode;
+
+    explicit Mapping(const Path &file) : path(file) {
+        int fd = flrt::io::openRead(path);
+        require(fd >= 0, "Cannot open " + file.string());
+        struct stat info{};
+        if (fstat(fd, &info) || info.st_size <= 8) {
+            close(fd);
+            throw std::runtime_error("Invalid shard " + file.string());
+        }
+        bytes = info.st_size;
+        device = info.st_dev;
+        inode = info.st_ino;
+        auto p = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        require(p != MAP_FAILED, "Cannot map " + file.string());
+        data = static_cast<const Byte *>(p);
+    }
+
+    // Keep only one active reader descriptor, even for many shards or ranks.
+    int reopen() const {
+        int fd = flrt::io::openRead(path);
+        require(fd >= 0, "Cannot reopen " + path.string());
+        struct stat info{};
+        if (fstat(fd, &info) || info.st_dev != device || info.st_ino != inode || info.st_size != off_t(bytes)) {
+            close(fd);
+            throw std::runtime_error("Checkpoint changed during load: " + path.string());
+        }
+        return fd;
+    }
+    ~Mapping() { munmap(const_cast<Byte *>(data), bytes); }
+    Mapping(const Mapping &) = delete;
+    bool retain = false;
+};
+struct IndexFiles {
+    std::map<string, Mapping> files;
+    Table tensors;
+    explicit IndexFiles(const Path &dir) {
+        auto index = load(dir / "model.safetensors.index.json");
+        const auto &names = field(index, "weight_map");
+        require(names.IsObject(), "Expected tensor map");
+        for (auto &e : names.GetObject()) {
+            string file(text(e.value));
+            require(file.size() > 12 && file.find_first_of("/\\") == string::npos &&
+                        file.substr(file.size() - 12) == ".safetensors",
+                    "Bad shard name");
+            files.try_emplace(file, dir / file);
+        }
+        for (auto &[file, m] : files) {
+            uint64_t size;
+            std::memcpy(&size, m.data, 8);
+            require(size < MaxBytes && size <= m.bytes - 8, "Bad header in " + file);
+            const auto header = parse({reinterpret_cast<const char *>(m.data + 8), size_t(size)});
+            std::vector<std::pair<size_t, size_t>> spans;
+            for (auto &e : header.GetObject()) {
+                string name(text(e.name));
+                if (name == "__metadata__")
+                    continue;
+                require(text(field(names, name.c_str())) == file, "Wrong shard for " + name);
+                auto &v = e.value;
+                auto span = tensorSpan(v, m.bytes - size - 8);
+                Tensor t{m.data + size + 8 + span.offset, string(text(field(v, "dtype"))), {}, span.size, &m};
+                for (auto &d : array(field(v, "shape")))
+                    t.shape.push_back(integer(d));
+                require(tensors.emplace(name, std::move(t)).second, "Repeated tensor " + name);
+                spans.emplace_back(span.offset, span.offset + span.size);
+            }
+            std::sort(spans.begin(), spans.end());
+            for (size_t i = 1; i < spans.size(); ++i)
+                require(spans[i - 1].second <= spans[i].first, "Overlapping tensors in " + file);
+        }
+        require(tensors.size() == names.MemberCount(), "Missing checkpoint tensors");
+    }
+    const Tensor &get(const string &name, const string &type, std::vector<int> shape) const {
+        auto i = tensors.find(name);
+        require(i != tensors.end(), "Missing " + name);
+        auto &t = i->second;
+        size_t bytes = type == "BF16" ? 2 : type == "F8_E4M3" ? 1 : 4;
+        for (auto v : shape) {
+            require(v > 0 && size_t(v) <= SIZE_MAX / bytes, "Invalid size " + name);
+            bytes *= v;
+        }
+        require(t.type == type && shape == t.shape && bytes == t.bytes,
+                "Unexpected dtype or dimensions of " + name);
+        return t;
+    }
+};
+struct HostArena {
+    Byte *base;
+    size_t bytes;
+    HostArena(size_t size) : base(static_cast<Byte *>(flrt::host::allocate(size))), bytes(size) {
+        if (!base)
+            throw std::bad_alloc();
+    }
+    ~HostArena() { flrt::host::release(base, bytes); }
+    HostArena(const HostArena &) = delete;
+};
+// Reuse the same pinned workers for checkpoint reads. A worker owns the same
+// first-touch tiles as in the host expert path, even across successive layers.
+class Readers {
+    std::mutex mutex;
+    std::condition_variable start, done;
+    std::vector<std::thread> team;
+    int epoch = 0, remaining = 0;
+    const int count;
+    const Mapping *active = nullptr;
+    int fd = -1;
+    Byte *dst;
+    size_t offset, bytes, grain;
+    bool failed;
+    static constexpr size_t EncodeWindow = 64u << 10;
+    static_assert(EncodeWindow % DenseEncoder::Tile == 0);
+    DenseEncoder *encoder = nullptr;
+    void run(int id) {
+        flrt::host::pinTeamWorker(id, count);
+        Byte block[EncodeWindow];
+        std::unique_lock lock(mutex);
+        for (int seen = 0;;) {
+            start.wait(lock, [&] { return seen != epoch; });
+            if (epoch < 0)
+                return;
+            seen = epoch;
+            lock.unlock();
+            bool ok = true;
+            for (size_t i = id * grain; i < bytes && ok; i += grain * count) {
+                size_t n = std::min(bytes - i, grain);
+                ok = flrt::io::readExact(fd, encoder ? block : dst + i, n, offset + i);
+                if (ok && encoder)
+                    encoder->append(block, i, n);
+            }
+            lock.lock();
+            failed |= !ok;
+            if (!--remaining)
+                done.notify_one();
+        }
+    }
+    void finish() {
+        {
+            std::lock_guard lock(mutex);
+            epoch = -1;
+        }
+        start.notify_all();
+        for (auto &t : team)
+            t.join();
+    }
+
+  public:
+    explicit Readers(int workers) : count(workers) {
+        try {
+            for (int i = 0; i < count; i++)
+                team.emplace_back([this, i] { run(i); });
+        } catch (...) {
+            finish();
+            throw;
+        }
+    }
+    ~Readers() {
+        finish();
+        if (fd >= 0)
+            close(fd);
+    }
+    void read(void *out, const Tensor &t, size_t pos, size_t n, size_t tile = 0, DenseEncoder *pack = nullptr) {
+        if (active != t.file) {
+            if (fd >= 0)
+                close(fd);
+            fd = -1;
+            fd = t.file->reopen();
+            active = t.file;
+        }
+        const size_t from = size_t(t.data - t.file->data) + pos;
+        if (!pack && n < (512u << 10)) {
+            require(flrt::io::readExact(fd, out, n, from), "Cannot read weight");
+            return;
+        }
+        std::unique_lock lock(mutex);
+        dst = static_cast<Byte *>(out);
+        offset = from;
+        bytes = n;
+        const auto page = flrt::host::pageSize();
+        const auto perThread = (bytes + count - 1) / count;
+        grain = tile ? tile : std::min<size_t>(2ul << 20, (perThread + page - 1) / page * page);
+        encoder = pack;
+        if (encoder)
+            grain = EncodeWindow;
+        remaining = count;
+        failed = false;
+        ++epoch;
+        start.notify_all();
+        done.wait(lock, [&] { return remaining == 0; });
+        encoder = nullptr;
+        require(!failed, "Cannot read weight");
+    }
+};
+class Transfers {
+    static constexpr size_t Window = 32ul << 20;
+    flrt::io::UploadWindows upload{Window};
+    Readers readers;
+
+  public:
+    explicit Transfers(int workers) : readers(workers) {}
+    void device(void *dst, const Tensor &t, size_t offset, size_t bytes) {
+        if (!t.file || bytes < (128u << 10)) {
+            GPU(cudaMemcpy(dst, t.data + offset, bytes, cudaMemcpyHostToDevice));
+            return;
+        }
+        for (size_t i = 0; i < bytes; i += Window) {
+            size_t n = std::min(bytes - i, Window);
+            auto slot = upload.acquire(n);
+            readers.read(slot.data, t, offset + i, n);
+            GPU(cudaMemcpyAsync(static_cast<Byte *>(dst) + i, slot.data, n, cudaMemcpyHostToDevice,
+                                slot.stream));
+        }
+    }
+    void finish() { upload.finish(); }
+    void encode(DenseEncoder &pack, const Tensor &t) { readers.read(nullptr, t, 0, t.bytes, 0, &pack); }
+    void host(void *dst, const Tensor &t, size_t offset, int workers, size_t tileBytes) {
+        const auto nodes = flrt::host::topology().nodes.size();
+        const bool stripe = tileBytes && nodes > 1 && workers % nodes == 0 && 24 % nodes == 0 &&
+                            tileBytes % flrt::host::pageSize() == 0;
+#ifdef MADV_NOHUGEPAGE
+        if (stripe)
+            madvise(dst, t.bytes - offset, MADV_NOHUGEPAGE);
+#endif
+        readers.read(dst, t, offset, t.bytes - offset, stripe ? tileBytes : 2ul << 20);
+    }
+};
+} // namespace
+struct HotSet {
+    using Policy = flrt::moe::MoeFrequencyPolicy;
+    Policy policy;
+    std::array<int, Experts> physical, owner, order;
+    std::vector<int> counts, active;
+    int layer;
+    HotSet(int id, int keep)
+        : policy(std::vector<int>(Experts, 0), std::vector<int>(keep, 0), 1), counts(Experts, 0),
+          active(Experts, 0), layer(id) {
+        std::iota(owner.begin(), owner.end(), 0);
+        physical = order = owner;
+        policy.SetResidents(owner.data());
+        policy.SetExclusivePrefix(keep);
+    }
+};
+struct Store::Allocations {
+    std::vector<std::unique_ptr<HotSet>> hot;
+    std::vector<Byte> transit;
+    int period = 0, limit = 0, workers = 1;
+    IndexFiles input;
+    std::vector<std::unique_ptr<HostArena>> host;
+    std::vector<void *> gpu;
+    std::vector<int> openFiles;
+    std::vector<std::pair<int, void *>> remote;
+    explicit Allocations(const Path &dir) : input(dir) {}
+    ~Allocations() {
+        for (auto fd : openFiles)
+            close(fd);
+        int prev = 0;
+        cudaGetDevice(&prev);
+        for (auto [id, ptr] : remote) {
+            cudaSetDevice(id);
+            cudaFree(ptr);
+        }
+        cudaSetDevice(prev);
+        for (void *p : gpu)
+            cudaFree(p);
+
+        // Drop private pages and PTEs concurrently. This does not evict shared
+        // checkpoint data from the OS cache. Owners still munmap on all paths.
+        const int count = std::min(workers, 8);
+        if (count < 2 || (host.empty() && input.files.empty()))
+            return;
+        try {
+            flrt::io::runReaders(count, flrt::io::Team::IncludeCaller, [&](int id, const auto &) {
+                auto discard = [&](const Byte *data, size_t bytes) {
+                    constexpr size_t block = 16ul << 20;
+                    for (size_t i = id * block; i < bytes; i += count * block)
+                        madvise(const_cast<Byte *>(data) + i, std::min(block, bytes - i), MADV_DONTNEED);
+                };
+                for (const auto &b : host)
+                    discard(b->base, b->bytes);
+                for (const auto &[_, m] : input.files)
+                    discard(m.data, m.bytes);
+            });
+        } catch (...) {
+            // Thread creation is optional during teardown.
+        }
+    }
+};
+Store::~Store() = default;
+Store::Store(const string &dir, const Options &o, int first, int end)
+    : mem(std::make_unique<Allocations>(dir)) {
+    auto cfg = load(Path(dir) / "config.json");
+    auto &c = field(cfg, "text_config");
+    require(text(field(cfg, "model_type")) == "hy_v4_flash", "Expected Hy4.1 Flash");
+    for (auto [key, v] : std::map<string, int>{{"hidden_size", Hidden},
+                                               {"num_hidden_layers", Layers},
+                                               {"vocab_size", Vocab},
+                                               {"n_routed_experts", Experts},
+                                               {"num_experts_per_tok", Routes},
+                                               {"routed_expert_hidden_size", Width},
+                                               {"moe_intermediate_size", Width},
+                                               {"hc_mult", 4},
+                                               {"sliding_window", 512},
+                                               {"compressed_indexer_compress_ratio", 4},
+                                               {"compressed_indexer_group_topk", 512},
+                                               {"engram_seed", 0},
+                                               {"engram_pad_id", 120002}})
+        require(integer(field(c, key.c_str())) == v, "Unsupported " + key);
+    require(o.context <= integer(field(c, "max_position_embeddings")), "Context exceeds checkpoint limit");
+    auto layers = array(field(c, "layer_types"));
+    require(layers.Size() == Layers, "Invalid layer types");
+    auto &files = mem->input;
+    bool quant = files.tensors.count("model.layers.1.mlp.experts.down_proj_packed");
+    model.format = quant ? Format::Int4 : Format::BF16;
+    mem->workers = std::min(o.threads, o.loadThreads);
+    Transfers transfers(mem->workers);
+    auto device = [&](const Tensor &t, size_t offset = 0, size_t bytes = 0) -> const void * {
+        if (!bytes)
+            bytes = t.bytes - offset;
+        void *dst = nullptr;
+        mem->gpu.push_back(nullptr);
+        GPU(cudaMalloc(&mem->gpu.back(), bytes));
+        dst = mem->gpu.back();
+        transfers.device(dst, t, offset, bytes);
+        stats.deviceBytes += bytes;
+        return dst;
+    };
+    auto host = [&](const Tensor &t, size_t offset, bool mapping, size_t tileBytes = 0) -> const Byte * {
+        if (mapping) {
+            t.file->retain = true;
+            return t.data + offset;
+        }
+        size_t bytes = t.bytes - offset;
+        auto &b = mem->host.emplace_back(std::make_unique<HostArena>(bytes));
+        transfers.host(b->base, t, offset, o.threads, tileBytes);
+        return b->base;
+    };
+    auto bf = [&](const string &k, int n) { return static_cast<const B *>(device(files.get(k, "BF16", {n}))); };
+    auto fp = [&](const string &k, int n, int w = 0) {
+        std::vector<int> shape = {n};
+        if (w)
+            shape.push_back(w);
+        return static_cast<const float *>(device(files.get(k, "F32", shape)));
+    };
+    // Only projections with a compact-aware GEMV and a bounded GEMM
+    // scratch path may opt in. Embeddings and absorbed MLA use direct
+    // weight pointers. Draft sizes stay independent of the cache split.
+    auto linear = [&](const string &key, int n, int k, bool allowFP8 = false, bool compact = false) {
+        const string w = key + ".weight";
+        const bool f8 = files.tensors.count(w + "_scale");
+        require(!f8 || allowFP8, "Unsupported FP8 projection " + key);
+        const auto &t = files.get(w, f8 ? "F8_E4M3" : "BF16", {n, k});
+        if (quant && compact && !f8 && k % 256 == 0) {
+            DenseEncoder pack(t.bytes);
+            transfers.encode(pack, t);
+            if (pack.size() < t.bytes) {
+                Tensor blob{pack.data(), "U8", {}, pack.size()};
+                return pack.view(device(blob), n, k);
+            }
+        }
+        MatrixView out{device(t), nullptr, n, k};
+        if (f8) {
+            require(n % 128 == 0 && k % 128 == 0, "Non-block FP8 " + key);
+            const auto &scales = files.get(w + "_scale", "BF16", {n / 128, k / 128});
+            out.scale = static_cast<const B *>(device(scales));
+            for (size_t i = 0; i < scales.bytes; i += sizeof(B)) {
+                B bits;
+                std::memcpy(&bits, scales.data + i, sizeof(bits));
+                projectionScalesFit &= bits >= 0x0080 && bits < 0x4380;
+            }
+        }
+        return out;
+    };
+    auto hc = [&](string p, string gamma, string after, bool last = false) {
+        return HC{fp(p + "fn", last ? 4 : 8, 4 * Hidden), fp(p + "base", last ? 4 : 8),
+                  fp(p + "scale", last ? 1 : 2), bf(gamma, Hidden), last ? nullptr : bf(after, Hidden)};
+    };
+    if (first == 0)
+        model.embed = linear("model.embed_tokens", Vocab, Hidden);
+    if (end == Layers)
+        model.head = linear("lm_head", Vocab, Hidden, false, true);
+    if (end == Layers)
+        model.final = hc("model.hc_head.hc_head_", "model.norm.weight", "", true);
+    for (int i = first; i < end; ++i) {
+        auto &l = model.layers[i];
+        const string p = "model.layers." + to_string(i) + ".", a = p + "self_attn.", m = p + "mlp.";
+        int heads = sparse(i) ? 32 : 64;
+        require(text(layers[i]) == (sparse(i) ? "deepseek_sparse_attention" : "sliding_attention"),
+                "Wrong attention layout");
+        l.attn = hc(p + "hc_attn_layer.hc_pre.hc_", p + "input_layernorm.weight", a + "post_proj_norm.weight");
+        l.mlp = hc(p + "hc_mlp_layer.hc_pre.hc_", p + "post_attention_layernorm.weight",
+                   m + (i ? "combine_output_norm.weight" : "post_fc2_norm.weight"));
+        l.a.qa = linear(a + "q_a_proj", 1024, Hidden, false, true);
+        l.a.kva = linear(a + "kv_a_proj_with_mqa", 576, Hidden, false, true);
+        l.a.qb = linear(a + "q_b_proj", heads * 256, 1024, true);
+        l.a.kvb = linear(a + "kv_b_proj", heads * 448, 512, false, heads == 64);
+        l.a.gate = linear(a + "linear_gate", heads * 256, Hidden, true);
+        l.a.out = linear(a + "o_proj", Hidden, heads * 256, true);
+        require(bool(l.a.qb.scale) == bool(l.a.gate.scale), "Mismatched Q/gate formats");
+        l.a.qnorm = bf(a + "q_a_layernorm.weight", 1024);
+        l.a.knorm = bf(a + "kv_a_layernorm.weight", 512);
+        l.a.sink = fp(a + "learnable_sink_param", heads);
+        if (sparse(i) && o.context > 2048) {
+            auto u = a + "compressed_indexer.";
+            l.a.index = {linear(u + "query_projection", 2048, 1024),
+                         linear(u + "token_key_projection", 128, Hidden),
+                         linear(u + "head_weight_projection", 16, Hidden),
+                         bf(u + "token_key_norm.weight", 128),
+                         fp(u + "intra_group_ape", 4, 128),
+                         fp(u + "key_gate_projection.weight", 128, 128),
+                         fp(u + "key_value_projection.weight", 128, 128),
+                         fp(u + "key_norm.weight", 128)};
+        }
+        const string dense = i ? m + "shared_experts." : m;
+        int width = i ? Width : 13824;
+        l.gate = linear(dense + "gate_proj", width, Hidden, false, true);
+        l.up = linear(dense + "up_proj", width, Hidden, false, true);
+        l.down = linear(dense + "down_proj", Hidden, width, false, true);
+        if (i) {
+            l.router = linear(m + "gate", Experts, Hidden, false, true);
+            l.bias = fp(m + "gate.e_score_correction_bias", Experts);
+            l.in = linear(m + "routed_expert_down_proj", Width, Hidden, false, true);
+            l.out = linear(m + "routed_expert_up_proj", Hidden, Width, false, true);
+        }
+        if (memoryLayer(i)) {
+            auto &e = l.mem;
+            string b = p + "engram_layer.";
+            const auto &orders = field(field(c, "engram_layer_head_vocab_sizes"), to_string(i + 1).c_str());
+            auto sizes = array(orders);
+            require(sizes.Size() == 2, "Bad ngram orders");
+            int total = 0;
+            for (int h = 0; h < 16; ++h) {
+                auto group = array(sizes[h / 8]);
+                require(group.Size() == 8, "Bad ngram group");
+                int size = integer(group[h % 8]);
+                require(size > 0 && size < 11000000, "Bad ngram modulus");
+                e.offset[h] = total;
+                e.sizes[h] = size;
+                total += size;
+                e.norm[h] = bf(b + "lookup_per_head_norms." + to_string(h) + ".weight", 96);
+            }
+            for (int j = 0; j < 5; ++j) {
+                string name = b + (j == 4 ? "value_proj" : "key_projs." + to_string(j));
+                e.proj[j] = linear(name, Hidden, Width, false, true);
+                e.bias[j] = bf(name + ".bias", Hidden);
+                if (j < 4) {
+                    e.branch[j] = bf(b + "unified_per_hc_scales." + to_string(j), Hidden);
+                    e.kn[j] = bf(b + "norm_key." + to_string(j) + ".weight", Hidden);
+                    e.qn[j] = bf(b + "norm_query." + to_string(j) + ".weight", Hidden);
+                }
+            }
+            e.gamma = bf(b + "unified_pre_gamma", Hidden);
+            e.lookup =
+                reinterpret_cast<const int *>(host(files.get(b + "lookup_table", "I32", {120818}), 0, false));
+            auto &table = files.get(b + "multi_head_embedding.embedding.weight", "BF16", {total, 96});
+            e.mode = o.engram;
+            if (o.engram == Engram::Cuda)
+                e.embedding = static_cast<const B *>(device(table));
+            else if (o.engram == Engram::Disk) {
+                e.fd = -1;
+                mem->openFiles.emplace_back(-1);
+                e.fd = mem->openFiles.back() = table.file->reopen();
+                e.fileOffset = table.data - table.file->data;
+                posix_fadvise(e.fd, 0, 0, POSIX_FADV_RANDOM);
+            } else
+                e.embedding = reinterpret_cast<const B *>(host(table, 0, o.engram == Engram::Mmap));
+            stats.tableBytes += table.bytes;
+        }
+    }
+    if (o.vision && first == 0) {
+        auto &v = model.vision;
+        auto affine = [&](const string &name, int n, int k, std::vector<int> shape = {}) {
+            if (shape.empty())
+                shape = {n, k};
+            auto w = device(files.get(name + ".weight", "BF16", shape));
+            return Affine{{w, nullptr, n, k}, bf(name + ".bias", n)};
+        };
+        v.patches = affine("vit.embeddings.patch_embedding", 1152, 768, {1152, 3, 16, 16});
+        v.pos = static_cast<const B *>(
+            device(files.get("vit.embeddings.position_embedding.weight", "BF16", {16385, 1152})));
+        for (int i = 0; i < 27; i++) {
+            string p = "vit.layers." + to_string(i) + ".";
+            auto &l = v.layers[i];
+            l.pre = bf(p + "input_layernorm.weight", 1152);
+            l.preBias = bf(p + "input_layernorm.bias", 1152);
+            l.post = bf(p + "post_attention_layernorm.weight", 1152);
+            l.postBias = bf(p + "post_attention_layernorm.bias", 1152);
+            l.q = affine(p + "self_attn.q_proj", 1152, 1152);
+            l.k = affine(p + "self_attn.k_proj", 1152, 1152);
+            l.v = affine(p + "self_attn.v_proj", 1152, 1152);
+            l.o = affine(p + "self_attn.o_proj", 1152, 1152);
+            l.up = affine(p + "mlp.dense_h_to_4h", 4304, 1152);
+            l.down = affine(p + "mlp.dense_4h_to_h", 1152, 4304);
+        }
+        v.norm = bf("vit.perceive.norm.weight", 1152);
+        v.newline = bf("vit.perceive.image_newline", Hidden);
+        v.merge = affine("vit.perceive.proj.0", 4608, 4608, {4608, 1152, 2, 2});
+        v.project = affine("vit.perceive.proj.2", Hidden, 4608, {Hidden, 4608, 1, 1});
+    }
+    size_t targetBytes = stats.deviceBytes;
+    if (o.dfly) {
+        require(text(field(cfg, "dfly_mtp_fusion")) == "fuse012" &&
+                    integer(field(cfg, "dfly_mask_token_id")) == 120009 &&
+                    integer(field(cfg, "dfly_num_hidden_layers")) == 5 &&
+                    integer(field(cfg, "dfly_logit_correction_rank")) == 128 &&
+                    field(cfg, "dfly_attn_causal").IsTrue() && field(cfg, "dfly_sample_from_anchor").IsTrue(),
+                "Expected DFly2.1 causal fuse012");
+        auto ids = array(field(cfg, "dfly_target_kv_layers"));
+        require(ids.Size() == 5, "Expected 5 DFly2.1 KV providers");
+        auto &d = model.draft;
+        const string root = "model.dfly_layers.", fus = root + "mtp_fusion.", lc = root + "logit_correction.";
+        for (int i = 0; i < 5; ++i) {
+            require(integer(ids[i]) == 25 + 4 * i, "DFly2.1 provider mismatch");
+            auto &l = d.layers[i];
+            string p = root + to_string(i) + ".", a = p + "self_attn.";
+            l.input = bf(p + "input_layernorm.weight", Hidden);
+            l.post = bf(p + "post_attention_layernorm.weight", Hidden);
+            l.after = bf(a + "post_proj_norm.weight", Hidden);
+            l.a.qa = linear(a + "q_a_proj", 1024, Hidden);
+            l.a.kva = linear(a + "kv_a_proj_with_mqa", 576, Hidden);
+            l.a.qb = linear(a + "q_b_proj", 8192, 1024, true);
+            l.a.kvb = linear(a + "kv_b_proj", 14336, 512);
+            l.a.gate = linear(a + "linear_gate", 8192, Hidden, true);
+            l.a.out = linear(a + "o_proj", Hidden, 8192, true);
+            require(bool(l.a.qb.scale) == bool(l.a.gate.scale), "Mismatched Q/gate formats");
+            l.a.qnorm = bf(a + "q_a_layernorm.weight", 1024);
+            l.a.knorm = bf(a + "kv_a_layernorm.weight", 512);
+            auto &t = files.get(a + "learnable_sink_param", "BF16", {32});
+            float sinks[32];
+            for (int j = 0; j < 32; ++j) {
+                uint32_t u = uint32_t(reinterpret_cast<const B *>(t.data)[j]) << 16;
+                std::memcpy(&sinks[j], &u, sizeof(float));
+            }
+            Tensor temp{reinterpret_cast<const Byte *>(sinks), "F32", {32}, sizeof(sinks)};
+            l.a.sink = static_cast<const float *>(device(temp));
+            l.gate = linear(p + "mlp.gate_proj", 9216, Hidden, true);
+            l.up = linear(p + "mlp.up_proj", 9216, Hidden, true);
+            l.down = linear(p + "mlp.down_proj", Hidden, 9216, true);
+            require(bool(l.gate.scale) == bool(l.up.scale), "Mismatched draft gate/up formats");
+        }
+        d.embedNorm = bf(fus + "enorm.weight", Hidden);
+        d.targetNorm = bf(fus + "hnorm.weight", Hidden);
+        d.fuse = linear(fus + "eh_proj", Hidden, 2 * Hidden);
+        for (int j = 0; j < 3; ++j)
+            d.gates[j] = bf(fus + "gate" + (j ? to_string(j) : ""), Hidden);
+        d.finalNorm = bf(root + "final_norm.weight", Hidden);
+        d.head = files.tensors.count(root + "lm_head.weight") ? linear(root + "lm_head", Vocab, Hidden, true)
+                                                              : model.head;
+        d.hiddenNorm = bf(lc + "hidden_norm.weight", Hidden);
+        d.prevNorm = bf(lc + "embed_norm.weight", Hidden);
+        d.slot = bf(lc + "slot_scale", 7);
+        d.packed = quant;
+        auto correct = [&](string name, int n, int k) {
+            if (!quant)
+                return linear(lc + name, n, k);
+            auto base = lc + name + ".weight";
+            return MatrixView{device(files.get(base + "_packed", "I32", {n, k / 8})),
+                              static_cast<const B *>(device(files.get(base + "_scale", "BF16", {n, k / 128}))),
+                              n, k};
+        };
+        d.gate = correct("gate_proj", Hidden, 2 * Hidden);
+        d.up = correct("up_proj", Hidden, 2 * Hidden);
+        d.down = correct("down_proj", 128, Hidden);
+        d.out = correct("out_proj", Vocab, 128);
+        d.confidence =
+            static_cast<const B *>(device(files.get(root + "confidence_head.proj.weight", "BF16", {1, 3200})));
+        d.bias = bf(root + "confidence_head.proj.bias", 1);
+    }
+    size_t free = 0, total = 0;
+    GPU(cudaMemGetInfo(&free, &total));
+    constexpr size_t GiB = 1ul << 30;
+    const size_t stride = expertBytes(model.format);
+    size_t draftBytes = stats.deviceBytes - targetBytes;
+    auto allowance = [&](double limit, size_t avail, size_t draft) {
+        if (limit < 0)
+            return avail > GiB ? avail - GiB : size_t(0);
+        size_t proposed = size_t(limit * GiB);
+        require(proposed >= draft, "Expert cache budget cannot cover DFly weights");
+        return proposed - draft;
+    };
+    size_t budget = allowance(o.cache, free, draftBytes);
+    PlacementPlan plan{o.tp, o.ep > 1, stride};
+    size_t expertCount = size_t(end - std::max(1, first)) * Experts;
+    if (o.gpu)
+        budget = stride * expertCount;
+    if (o.tp > 1) {
+        budget = 0;
+        for (int rank = 0; rank < o.tp; ++rank) {
+            GPU(cudaSetDevice(rank));
+            size_t avail = 0;
+            GPU(cudaMemGetInfo(&avail, &total));
+            double request = o.deviceCache.empty() ? o.cache : o.deviceCache[rank];
+            size_t bytes = allowance(request, avail, rank ? 0 : draftBytes);
+            size_t maxUnits = (Experts + o.tp - 1) / o.tp * (Layers - 1);
+            if (o.gpu)
+                bytes = o.ep > 1 ? maxUnits * stride : expertCount * stride / o.tp;
+            require(std::min(bytes, expertCount * stride) <= avail, "Expert budget exceeds rank memory");
+            plan.free[rank] = std::min(bytes, expertCount * stride);
+            budget += plan.free[rank];
+        }
+        GPU(cudaSetDevice(0));
+    }
+    int firstExpert = std::max(1, first);
+    int lastDense = Layers - o.layers;
+    size_t fixed = std::max(0, std::min(end, lastDense) - firstExpert) * Experts;
+    require(budget >= fixed * stride, "Expert budget cannot hold GPU-only layers");
+    const bool spread = o.spread || o.exchange;
+    mem->limit = o.exchange;
+    require(o.tp > 1 || std::min(budget, stride * expertCount) <= free, "Expert budget exceeds free VRAM");
+    for (int i = std::max(1, first); i < end; i++) {
+        Layer &layer = model.layers[i];
+        size_t available = budget / stride;
+        int keep = std::min<size_t>(Experts, (spread && i >= lastDense) ? available / (end - i) : available);
+        if (o.tp > 1)
+            keep = plan.split(keep, layer.ranks);
+        require(keep == Experts || (!o.gpu && i >= lastDense),
+                "Not enough aligned slices to hold GPU-only layers");
+        budget -= stride * keep;
+        layer.resident = keep;
+        if (o.exchange && keep > 0 && keep < Experts) {
+            auto &hot = mem->hot.emplace_back(std::make_unique<HotSet>(i, keep));
+            mem->transit.resize(stride);
+            Tensor map{
+                reinterpret_cast<const Byte *>(hot->physical.data()), "I32", {Experts}, Experts * sizeof(int)};
+            Tensor counts{
+                reinterpret_cast<const Byte *>(hot->counts.data()), "I32", {Experts}, Experts * sizeof(int)};
+            layer.map = static_cast<const int *>(device(map));
+            layer.counts = static_cast<int *>(const_cast<void *>(device(counts)));
+        }
+        auto prefix = "model.layers." + to_string(i) + ".mlp.experts.";
+        auto loadExpert = [&](string suffix, int n, bool scale = false) -> const void * {
+            int k = scale ? Groups : quant ? Width / 8 : Width;
+            auto &t = files.get(prefix + suffix +
+                                    (scale   ? "_scale"
+                                     : quant ? "_packed"
+                                             : ""),
+                                scale || !quant ? "BF16" : "I32", {Experts, n, k});
+            size_t bytes = keep * t.bytes / Experts;
+            if (keep < Experts) {
+                const void *cold =
+                    host(t, bytes, o.disk, scale ? 0 : HostTile * (quant ? Width / 2 : Width * 2));
+                if (n == Width) {
+                    if (scale)
+                        layer.cold.downScale = static_cast<const B *>(cold);
+                    else
+                        layer.cold.down = cold;
+                } else {
+                    if (scale)
+                        layer.cold.guScale = static_cast<const B *>(cold);
+                    else
+                        layer.cold.gu = cold;
+                }
+            }
+            if (o.tp == 1)
+                return keep ? device(t, 0, bytes) : nullptr;
+            size_t rowBytes = t.bytes / (Experts * n);
+            for (int r = 0; r < o.tp; ++r) {
+                auto &shard = layer.ranks[r];
+                auto &w = shard.weights;
+                auto p = shard.part;
+                if (p.begin == p.end)
+                    continue;
+                size_t pitch = rowBytes * Width;
+                size_t stripe = rowBytes * p.width;
+                size_t height = (p.end - p.begin) * (n / Width);
+                const auto *src = t.data + (size_t(p.begin) * n + p.col) * rowBytes;
+                GPU(cudaSetDevice(r));
+                auto &buf = mem->remote.emplace_back(r, nullptr).second;
+                GPU(cudaMalloc(&buf, stripe * height));
+                GPU(cudaMemcpy2D(buf, stripe, src, pitch, stripe, height, cudaMemcpyHostToDevice));
+                if (n == Width) {
+                    if (scale)
+                        w.downScale = static_cast<const B *>(buf);
+                    else
+                        w.down = buf;
+                } else {
+                    if (scale)
+                        w.guScale = static_cast<const B *>(buf);
+                    else
+                        w.gu = buf;
+                }
+                stats.deviceBytes += stripe * height;
+            }
+            GPU(cudaSetDevice(0));
+            return nullptr;
+        };
+        layer.experts.gu = loadExpert("gate_up_proj", 2 * Width);
+        layer.experts.down = loadExpert("down_proj", Width);
+        if (quant) {
+            layer.experts.guScale = static_cast<const B *>(loadExpert("gate_up_proj", 2 * Width, true));
+            layer.experts.downScale = static_cast<const B *>(loadExpert("down_proj", Width, true));
+        }
+        stats.expertBytes += stride * keep;
+        stats.hostBytes += (Experts - keep) * stride;
+        stats.hostLayers += keep < Experts;
+    }
+    // Release checkpoint mappings immediately after their last transfer.
+    transfers.finish();
+    files.tensors.clear();
+    for (auto it = files.files.begin(); it != files.files.end();) {
+        if (it->second.retain)
+            ++it;
+        else
+            it = files.files.erase(it);
+    }
+    if (o.tp > 1)
+        for (int r = 0; r < o.tp; ++r)
+            fprintf(stderr, "RANK %d gpu_experts_GiB=%.3f\n", r, double(plan.used[r]) / GiB);
+    if (draftBytes)
+        fprintf(stderr, "DFLY bytes=%zu GiB=%.8f\n", draftBytes, double(draftBytes) / GiB);
+    fprintf(stderr,
+            "WEIGHTS layers=[%d,%d) format=%s dense_GiB=%.2f gpu_experts_GiB=%.2f host_experts_GiB=%.2f "
+            "host_layers=%d engram=%s\n",
+            first, end, quant ? "INT4" : "BF16", double(targetBytes) / GiB, double(stats.expertBytes) / GiB,
+            double(stats.hostBytes) / GiB, stats.hostLayers,
+            o.engram == Engram::Cuda   ? "cuda"
+            : o.engram == Engram::Disk ? "disk"
+            : o.engram == Engram::Mmap ? "mmap"
+                                       : "cpu");
+}
+// Change ownership only at a completed step. Unlike a mirrored cache, both
+// payload and scales are exchanged in the checkpoint's exact representation.
+// The graph sees stable addresses and a refreshed logical -> physical map.
+void Store::update(int rows) {
+    mem->period += rows;
+    if (mem->hot.empty() || mem->period < 128)
+        return;
+    int period = mem->period;
+    mem->period = 0;
+    size_t bytes = model.format == Format::Int4 ? Matrix / 2 : Matrix * 2;
+    for (auto &entry : mem->hot) {
+        auto &h = *entry;
+        auto &l = model.layers[h.layer];
+        GPU(cudaMemcpy(h.counts.data(), l.counts, Experts * sizeof(int), cudaMemcpyDeviceToHost));
+        GPU(cudaMemcpy(l.counts, h.active.data(), Experts * sizeof(int), cudaMemcpyHostToDevice));
+        for (int id = 0; id < Experts; ++id) {
+            stats.lookups += h.counts[id];
+            if (h.physical[id] < l.resident)
+                stats.hits += h.counts[id];
+        }
+        h.policy.ObservePrefill(0, h.counts, period);
+        std::sort(h.order.begin(), h.order.end(), [&](int a, int b) {
+            float x = h.policy.Score(a), y = h.policy.Score(b);
+            return x == y ? a < b : x > y;
+        });
+        int moved = 0;
+        for (int id : h.order) {
+            if (moved >= mem->limit)
+                break;
+            if (h.physical[id] < l.resident || !h.counts[id])
+                continue;
+            auto a = h.policy.SelectPrefill(id, 0, h.active);
+            if (a.slot < 0)
+                continue;
+            int cold = h.physical[id], hot = a.slot;
+            auto swap = [&](const void *d, const void *p, size_t stride) {
+                auto gpu = static_cast<Byte *>(const_cast<void *>(d)) + stride * hot;
+                auto cpu = static_cast<Byte *>(const_cast<void *>(p)) + stride * (cold - l.resident);
+                GPU(cudaMemcpy(mem->transit.data(), gpu, stride, cudaMemcpyDeviceToHost));
+                GPU(cudaMemcpy(gpu, cpu, stride, cudaMemcpyHostToDevice));
+                std::memcpy(cpu, mem->transit.data(), stride);
+            };
+            swap(l.experts.gu, l.cold.gu, bytes * 2);
+            swap(l.experts.down, l.cold.down, bytes);
+            if (model.format == Format::Int4) {
+                swap(l.experts.guScale, l.cold.guScale, 2 * Width * Groups * sizeof(B));
+                swap(l.experts.downScale, l.cold.downScale, Width * Groups * sizeof(B));
+            }
+            h.policy.Admit(0, a);
+            std::swap(h.physical[h.owner[hot]], h.physical[id]);
+            std::swap(h.owner[hot], h.owner[cold]);
+            ++moved;
+        }
+        if (moved) {
+            GPU(cudaMemcpy(const_cast<int *>(l.map), h.physical.data(), Experts * sizeof(int),
+                           cudaMemcpyHostToDevice));
+            stats.exchanged += moved;
+        }
+    }
+}
+} // namespace hy

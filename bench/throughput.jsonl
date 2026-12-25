@@ -1,0 +1,4 @@
+{"name":"python","prompt":"Write a complete Python implementation of an LRU cache using OrderedDict, with type annotations and tests. Use only Python code.","max_tokens":160}
+{"name":"cn","prompt":"请向高中生解释为什么海水是咸的，分点回答，给出科学依据。","max_tokens":160}
+{"name":"math","prompt":"A train travels 60 miles at 30 mph and then 60 miles at 60 mph. What is its average speed? Explain briefly.","max_tokens":112}
+{"name":"raw","raw":"Once upon a time, in a small village beside the mountains,","max_tokens":128}

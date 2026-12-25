@@ -1,0 +1,29 @@
+FastHY4Flash 0.1.0 development tree
+
+The engine is a dedicated Hy4.1 Flash implementation. Source revisions for
+adapted components are also recorded in NOTICE.
+
+Use the FastLLM Runtime 0.2.0 bootstrap shared with fastdsv41 7f5467c.
+The runtime is pinned to e92806c919a41cc32ff138d0878d82b9fde6eeca.
+Adapted the post-warmup C++ allocator policy in app/pool.cpp from
+fastdsv41 6a24305. The pool is scoped to the executable.
+Adapted src/metadata.h and src/tokenizer.cpp from fastmuse 22a7f20 with
+Hy4-specific vocabulary, byte-level BPE and special-token handling.
+Used the Engram multipliers and HY4 math in fastllm 78e1317 to implement
+src/engram.cuh and the model-specific CPU and CUDA execution path.
+Adapted FastLLM token-row MLA plan binding for the optional FlashInfer
+backend in src/mla.cuh. The native BF16 MMA backend in src/mla_mma.cuh
+uses the engine's own sparse selection, KV placement and split reduction.
+Adapted the FastLLM 78e1317 BF16 indexer tiling and block-128 E4M3
+conversion for the HY four-token group mask and original BF16 scales.
+Added ordered rescoring, direct sliding chunk reads, host route reduction
+and overlap for variable-length final prefill chunks.
+Use Runtime headers for Launch v1, Engine API v1 and Metrics v1.
+app/launch_policy.h provides the Hy4-specific tensor classification,
+DFly2.1 constraints and resource estimates.
+Implemented native safetensors loading, per-device expert partitioning,
+automatic CPU worker placement, optional SSD caching, sparse attention,
+the DFly2.1 verifier, vision tower, graph capture and slot scheduling.
+
+The checkpoints, model-repository Python code and dependency build products
+are not distributed in this tree.

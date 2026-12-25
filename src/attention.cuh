@@ -1,0 +1,292 @@
+#pragma once
+#include "cache.cuh"
+#include "kv.cuh"
+
+namespace hy {
+// high-water marks are monotonic between request resets. A rejected
+// speculative tail must never evict the same valid row a second time.
+__global__ void spill(Cache c, const int *base) {
+    int incoming = c.bind(base, blockIdx.y, 32);
+    if (incoming < c.hot || incoming < (c.rows ? c.rows[blockIdx.y].previous : base[-2]))
+        return;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= 32 * c.units / 8)
+        return;
+    auto from = reinterpret_cast<const Vec *>(c.write(incoming, 32));
+    auto to = reinterpret_cast<Vec *>(c.cold + size_t(incoming - c.hot) * 32 * c.units);
+    to[i] = from[i];
+}
+// Decode writes the expanded KV directly to the ring. The query and key
+// rotations operate on adjacent pairs, so no transposed staging is needed.
+__global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, const B *kv, B *k, int heads) {
+    int n = blockIdx.x ? 512 : 1024;
+    const B *x = blockIdx.x ? kv : q;
+    B *y = blockIdx.x ? k : q;
+    const B *w = blockIdx.x ? a.knorm : a.qnorm;
+    float r = rms(x, n);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        y[i] = norm(x[i], r, w[i]);
+    if (blockIdx.x && threadIdx.x < 64)
+        cache.pe[(*base % cache.capacity) * 64 + threadIdx.x] =
+            rope(kv + 512, threadIdx.x, cache.rotary(*base, threadIdx.x), heads == 32 ? 1e7f : 1e4f);
+}
+template <bool FP8>
+__global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const B *qa, const B *k, const B *x,
+                          B *q, B *gate, B *queries, B *expanded) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int width = heads * 256;
+    bool write = threadIdx.x % 32 == 0;
+    if (row < width) {
+        float v = dotRow<FP8>(a.qb, qa, row);
+        int rot = row % 256 - 192;
+        if (rot >= 0) {
+            __shared__ B tile[8];
+            if (write)
+                tile[threadIdx.x / 32] = b(v);
+            __syncthreads();
+            if (write) {
+                float phase =
+                    cache.rotary(*base, rot) * __powf(heads == 32 ? 1e7f : 1e4f, -float(rot / 2) / 32.f);
+                float cs, sn;
+                __sincosf(phase, &sn, &cs);
+                q[row] = b(roundB(v) * cs + f(tile[(threadIdx.x / 32) ^ 1]) * ((rot & 1) ? sn : -sn));
+            }
+        } else if (write)
+            q[row] = b(v);
+    } else if (row < width * 2) {
+        float v = dotRow<FP8>(a.gate, x, row - width);
+        if (write)
+            gate[row - width] = b(v);
+    } else if (row < width * 2 + heads * 448) {
+        int j = row - width * 2;
+        float v = dotRow<false>(a.kvb, k, j);
+        if (write)
+            (expanded ? expanded : cache.write(*base, heads))[j] = b(v);
+    } else {
+        int j = row - width * 2 - heads * 448;
+        float v = dotRow<false>(a.index.query, qa, j);
+        if (write)
+            queries[j] = b(v);
+    }
+}
+__global__ void normQK(Attn a, B *q, const B *kv, B *k) {
+    int n = blockIdx.y ? 512 : 1024;
+    auto x = blockIdx.y ? kv + blockIdx.x * 576 : q + blockIdx.x * 1024;
+    B *y = blockIdx.y ? k + blockIdx.x * 512 : q + blockIdx.x * 1024;
+    auto w = blockIdx.y ? a.knorm : a.qnorm;
+    float r = rms(x, n);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        y[i] = norm(x[i], r, w[i]);
+}
+__global__ void compressKV(const int *base, Cache cache, const B *expanded, int heads) {
+    int t = threadIdx.x;
+    if (t < 56)
+        quantStore(cache.write(*base, heads) + blockIdx.x * cache.units, cache.units, t,
+                   vec(expanded + blockIdx.x * 448 + t * 8));
+}
+__global__ void packKV(Cache cache, const B *expanded, const B *kv, B *q, const int *base, int heads,
+                       int offset = 0) {
+    int pos = cache.bind(base, blockIdx.y + offset, heads), slot = pos % cache.capacity;
+    int row = blockIdx.y * heads + blockIdx.x;
+    float theta = heads == 32 ? 1e7f : 1e4f;
+    int t = threadIdx.x;
+    if (t < 56) {
+        auto v = vec(expanded + row * 448 + t * 8);
+        B *dst = cache.write(pos, heads) + blockIdx.x * cache.units;
+        if (cache.units == 448)
+            *reinterpret_cast<Vec *>(dst + t * 8) = v;
+        else
+            quantStore(dst, cache.units, t, v);
+    }
+    B *x = q + row * 256 + 192;
+    B v = rope(x, t, cache.rotary(pos, t), theta);
+    if (!blockIdx.x)
+        cache.pe[slot * 64 + t] = rope(kv + blockIdx.y * 576 + 512, t, cache.rotary(pos, t), theta);
+    __syncthreads();
+    x[t] = v;
+}
+// Compressed indexer. Store unpooled tokens for incremental writes and
+// speculative rewind; publish the group only after its fourth key arrives.
+__device__ inline void publishPool(int pos, Index ix, Cache cache) {
+    if (pos % 4 != 3)
+        return;
+    const B *keys = cache.unpooled(pos - 3);
+    int i = threadIdx.x;
+    float s[4], v[4], maxval = -CUDART_INF_F;
+    for (int j = 0; j < 4; j++) {
+        s[j] = ix.ape[j * 128 + i];
+        v[j] = 0;
+    }
+#pragma unroll
+    for (int col = 0; col < 128; ++col) {
+        float a = ix.gate[i * 128 + col], b = ix.value[i * 128 + col];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = f(keys[j * 128 + col]);
+            s[j] = fmaf(x, a, s[j]);
+            v[j] = fmaf(x, b, v[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        maxval = fmaxf(maxval, s[j]);
+    float sum = 0, d = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float p = __expf(s[j] - maxval);
+        sum += p;
+        d = fmaf(p, v[j], d);
+    }
+    d /= sum;
+    float inv = rsqrtf(reduce(d * d) / 128 + 1e-5f);
+    __shared__ B pooled[128];
+    pooled[i] = b(d * inv * ix.norm[i]);
+    __syncthreads();
+    cache.groups[(pos / 4) * 128 + i] =
+        i < 64 ? pooled[i] : rope(pooled + 64, i - 64, cache.rotary(pos - 3, i - 64), 1e7f);
+}
+template <bool Incremental = false>
+__global__ void indexNormalize(const int *base, Index ix, const B *key, B *query, Cache cache) {
+    int pos = cache.bind(base, blockIdx.y, 32), t = threadIdx.x;
+    if (!blockIdx.x) {
+        key += blockIdx.y * 128;
+        float r = rms(key, 128);
+        cache.unpooled(pos)[t] = norm(key[t], r, ix.gamma[t]);
+        if constexpr (Incremental) {
+            __syncthreads();
+            publishPool(pos, ix, cache);
+        }
+    } else if (t < 64) {
+        B *q = query + blockIdx.y * 2048 + (blockIdx.x - 1) * 128 + 64;
+        B v = rope(q, t, cache.rotary(pos, t), 1e7f);
+        __syncwarp();
+        q[t] = v;
+    }
+}
+__global__ void poolKeys(const int *base, Index ix, Cache cache) {
+    int pos = cache.bind(base, blockIdx.x, 32);
+    publishPool(pos, ix, cache);
+}
+template <int Heads, bool Draft = false, bool Quant = false, int Warps = 8, bool ResidentPrefill = false>
+__global__ void __launch_bounds__(Warps * 32) attend(const int *base, Cache cache, const B *q, const B *gate,
+                                                     const float *sinks, const int *chosen, B *output) {
+    // Run consecutive queries for the same head together, keeping
+    // their common K/V rows in L2 even after sparse selection begins.
+    static_assert(!ResidentPrefill || (Heads == 32 && !Draft && !Quant && Warps == 8));
+    int token = ResidentPrefill ? blockIdx.x : blockIdx.y;
+    if (cache.owners > 1 && cache.rows && cache.rows[token].slot % cache.owners != cache.rank)
+        return;
+    constexpr bool Sparse = Heads == 32;
+    constexpr int Limit = Draft ? 2056 : Sparse ? 2048 : 512;
+    int tid = threadIdx.x, lane = tid % 32, w = tid / 32, head = ResidentPrefill ? blockIdx.y : blockIdx.x;
+    int pos = ResidentPrefill ? *base + token : cache.bind(base, token, Heads);
+    int count = Sparse && pos >= 2048 ? 2044 + (pos % 4) + 1 : min(pos + 1, Limit);
+    int history = *base <= 2048 ? *base : 2045 + ((*base - 1) % 4);
+    if constexpr (Draft)
+        count = history + token + 1;
+    int start = Sparse ? 0 : pos + 1 - count;
+    // A sliding window wraps at most once. Hoist the variable divisor
+    // out of both QK and PV, including the single-token graph.
+    int ring = Sparse ? 0 : start % cache.capacity;
+    int row = (token * Heads + head) * 256;
+    __shared__ float scores[Limit], acc[8][256];
+    constexpr int Pack = 64 / Warps;
+    static_assert(Warps == 8 || Warps == 16 || Warps == 32);
+    constexpr bool stage = Sparse && (Warps > 8 || ResidentPrefill);
+    __shared__ int group[stage ? 512 : 1];
+    if constexpr (stage) {
+        if (pos >= 2048) {
+            for (int t = tid; t < 512; t += Warps * 32)
+                group[t] = chosen[token * 512 + t] * 4;
+            __syncthreads();
+        }
+    }
+    auto slot = [&](int i) {
+        if constexpr (Draft) {
+            if (i >= history)
+                return int(*base + i - history);
+            if (*base <= 2048)
+                return i;
+            return chosen[((*base - 1) % 8) * 512 + i / 4] * 4 + i % 4;
+        }
+        if constexpr (!Sparse) {
+            int idx = ring + i;
+            return idx >= cache.capacity ? idx - cache.capacity : idx;
+        }
+        return pos >= 2048 ? (stage ? group[i / 4] : chosen[token * 512 + i / 4] * 4) + i % 4 : i;
+    };
+    auto address = [&](int index) -> const B * {
+        if constexpr (Draft) {
+            if (index >= *base)
+                return cache.kv + size_t(cache.hot + index % 8) * Heads * 448;
+        }
+        if constexpr (ResidentPrefill || (!Sparse && !Quant))
+            return cache.kv + size_t(index) * Heads * 448;
+        return cache.read(index, Heads, cache.rows ? cache.rows[token].high : base[-1]);
+    };
+    auto load = [&](int index, int t) {
+        auto p = address(index);
+        if constexpr (Quant)
+            return quantLoad(p + head * cache.units, cache.units, t);
+        else
+            return vec(p + head * 448 + t * 8);
+    };
+    Vec query = vec(q + row + lane * 8);
+    float mx = sinks[head];
+#pragma unroll(ResidentPrefill ? 8 : 4)
+    for (int i = w; i < count; i += Warps) {
+        int s = slot(i);
+        auto key = lane < 24 ? load(s, lane) : vec(cache.pe + s * 64 + (lane - 24) * 8);
+        float v = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            v = fmaf(f(query.x[j]), f(key.x[j]), v);
+        v = warp(v) * (1.f / 16);
+        if (!lane)
+            scores[i] = v;
+        mx = fmaxf(mx, v);
+    }
+    mx = reduce<true>(mx);
+    float sum = 0;
+    if (tid < 256)
+        for (int i = tid; i < count; i += 256) {
+            float p = __expf(scores[i] - mx);
+            sum += p;
+            scores[i] = p;
+        }
+    float inv = 1.f / (reduce(sum) + __expf(sinks[head] - mx));
+    // PV retains eight independent reduction stripes in every variant.
+    // Additional warps split output channels, never the reduction itself.
+    int stripe = w % 8, col = ((w / 8) * 32 + lane) * Pack;
+    float result[Pack] = {};
+#pragma unroll(ResidentPrefill || (!Sparse && Warps == 32) ? 8 : 4)
+    for (int i = stripe; i < count; i += 8) {
+        int key = slot(i);
+        Vec value;
+        if constexpr (Pack == 8)
+            value = load(key, 24 + lane);
+        else {
+            const B *src = address(key) + head * 448 + 192 + col;
+            if constexpr (Pack == 4)
+                *reinterpret_cast<uint2 *>(value.x) = *reinterpret_cast<const uint2 *>(src);
+            else
+                *reinterpret_cast<unsigned *>(value.x) = *reinterpret_cast<const unsigned *>(src);
+        }
+        float p = roundB(scores[i] * inv);
+#pragma unroll
+        for (int j = 0; j < Pack; ++j)
+            result[j] = fmaf(p, f(value.x[j]), result[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < Pack; ++j)
+        acc[stripe][col + j] = result[j];
+    __syncthreads();
+    if (tid >= 256)
+        return;
+    float v = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v += acc[j][tid];
+    output[row + tid] = b(roundB(v) * roundB(sig(f(gate[row + tid]))));
+}
+} // namespace hy

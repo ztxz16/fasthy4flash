@@ -1,0 +1,16 @@
+{"name":"multiply","prompt":"只输出 17×19 的整数结果，不要其它字符。","expected":"323","max_tokens":18}
+{"name":"units","prompt":"How many seconds are in 2 hours? Output the integer only, no commas.","expected":"7200","max_tokens":18}
+{"name":"sort","prompt":"Sort 13, 2, 11, 7 in ascending order. Output only the sorted integers separated by commas without spaces.","expected":"2,7,11,13","max_tokens":18}
+{"name":"capital","prompt":"日本的首都是哪里？只输出两个汉字。","expected":"东京","max_tokens":18}
+{"name":"binary","prompt":"Write decimal 45 in binary. Output only binary digits.","expected":"101101","max_tokens":18}
+{"name":"logic","prompt":"If every A is a B and no B is a C, can any A be a C? Answer only Yes or No.","expected":"No","max_tokens":18}
+{"name":"string","prompt":"Copy exactly the code after KEY= and nothing else. KEY=M7-aP_92","expected":"M7-aP_92","max_tokens":18}
+{"name":"calendar","prompt":"2000年2月份有几天？只输出阿拉伯数字。","expected":"29","max_tokens":18}
+{"name":"python","prompt":"What is the output of Python's print(sum(i*i for i in range(6)))? Output only the number.","expected":"55","max_tokens":18}
+{"name":"json","prompt":"Read this JSON and output just the value of the last object's id without quotes. [{\"id\":9},{\"id\":17},{\"id\":23}]","expected":"23","max_tokens":18}
+{"name":"context","prompt":"请只输出下面短文中预约的房间号，用数字表示。小华之前在303开会，原定去201，后来收到通知会议改到406。","expected":"406","max_tokens":18}
+{"name":"translation","prompt":"Translate 'water' to Spanish. Respond with just the lowercase translation.","expected":"agua","max_tokens":18}
+{"name":"equation","prompt":"Solve 7x + 9 = 86. Answer with the value of x as an integer only.","expected":"11","max_tokens":18}
+{"name":"order","prompt":"甲比乙高，乙比丙高，丁比甲高。谁最矮？只输出一个汉字。","expected":"丙","max_tokens":18}
+{"name":"middle","prompt":"What is the median of [8, 2, 9, 1, 10]? Give only the integer.","expected":"8","max_tokens":18}
+{"name":"hex","prompt":"Convert hexadecimal FF to base 10. Reply with only the integer.","expected":"255","max_tokens":18}

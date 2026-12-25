@@ -1,0 +1,159 @@
+#pragma once
+#include "metadata.h"
+
+namespace hy {
+// Runtime 0.2 uses generic names for built-in prediction and weight
+// accounting. Only translate the planning JSON, never the loader's index.
+inline rapidjson::Document launchMetadata(const std::string &s) {
+    auto doc = meta::parse(s);
+    if (doc.HasMember("schema")) {
+        bool draft = (doc.HasMember("draft_tokens") && meta::integer(doc["draft_tokens"]) > 0) ||
+                     (doc.HasMember("threshold") && meta::text(doc["threshold"]) != "auto");
+        if (doc.HasMember("speculative")) {
+            auto &value = doc["speculative"];
+            auto method = meta::text(value);
+            if (method == "dfly") {
+                draft = true;
+                value.SetString("mtp");
+            } else if (method != "auto" && method != "off")
+                throw std::invalid_argument("Hy4.1 Flash supports only DFly2.1");
+        }
+        // A forced draft always needs a single slot, even in the API
+        // profile. Keep explicit nonzero concurrency for check() to validate.
+        if (draft) {
+            if (!doc.HasMember("concurrency"))
+                doc.AddMember("concurrency", 1, doc.GetAllocator());
+            else if (!meta::integer(doc["concurrency"]))
+                doc["concurrency"].SetInt(1);
+        }
+        return doc;
+    }
+    for (auto &member : doc.GetObject()) {
+        if (!member.value.IsObject() || !member.value.HasMember("data_offsets"))
+            continue;
+        auto name = meta::text(member.name);
+        const char *category = nullptr;
+        if (name.find("multi_head_embedding.embedding.") != name.npos)
+            category = "engram.";
+        else if (name.find("dfly_layers.") != name.npos)
+            category = "mtp.";
+        else if (name.substr(0, 4) == "vit.")
+            category = "visual.";
+        if (category) {
+            auto key = category + std::string(name);
+            member.name.SetString(key.data(), key.size(), doc.GetAllocator());
+        }
+    }
+    return doc;
+}
+} // namespace hy
+
+#define FASTLLM_HUB_RAPIDJSON
+#define FASTLLM_HUB_JSON_PARSE hy::launchMetadata
+#include <fastllm_runtime/hub/launch_v1.h>
+#undef FASTLLM_HUB_JSON_PARSE
+#undef FASTLLM_HUB_RAPIDJSON
+#ifndef HY4_SM
+#define HY4_SM "120"
+#endif
+namespace fhlaunch {
+struct HyFlash : LaunchDefaults {
+    static constexpr const char *name = "fasthy4flash", *method = "dfly", *port = "--port";
+    static constexpr bool modelId = true;
+    static constexpr int sm = architecture(HY4_SM), depth = 4;
+    static constexpr int slidingReserve = 32;
+    static constexpr const char *description =
+        R"({"schema":1,"engine":"fasthy4flash","family":"hy_v4_flash","sm":)" HY4_SM
+        R"(,"kv":["bf16","fp8","fp4"],"memory":["strict"],"speculative":["dfly"],"precision":[],"parallel":["tp","pp"],)"
+        R"("engram":["cpu","mmap"],"limits":{"concurrency":8,"chunk":16384,"threads":256,)"
+        R"("draft_tokens":7,"resident":true,"threshold":true,"experts":false},"protocols":["chat/completions","completions"]})";
+    static Weights inspect(const Path &dir) {
+        auto c = metadata(dir / "config.json");
+        auto &t = get(c, "text_config");
+        require(text(get(c, "model_type")) == "hy_v4_flash" && number(get(t, "num_hidden_layers")) == 42 &&
+                    number(get(t, "hidden_size")) == 3072 && number(get(t, "n_routed_experts")) == 512,
+                "Expected Hy4.1 Flash safetensors");
+        Weights w;
+        w.maxContext = integer(t, "max_position_embeddings", 2048, 1048576);
+        w.draftLimit = integer(c, "dfly_logit_correction_num_slots", 0, 7);
+        w.scan(dir, "model.safetensors.index.json");
+        require(w.table > 0, "No Engram table");
+        return w;
+    }
+    static void check(const Request &r, const Weights &) {
+        require(r.kv != "fp16" && r.memory != "pooled" && r.precision == "auto",
+                "Expected checkpoint precision and a supported KV format");
+        require(r.spec == "auto" || r.spec == "off" || r.spec == "mtp", "Unsupported draft model");
+        require(r.batch <= 8 && r.chunk <= 16384, "Batch or chunk above engine limit");
+        require(!r.resident || r.resident >= std::max(256, r.chunk), "Resident KV must cover a prefill chunk");
+        if (r.width || r.threshold != "auto" || r.spec == "mtp")
+            require(r.cards == 1 && r.batch <= 1, "DFly requires a single device and one sequence");
+    }
+    static int draftLimit(const Request &r, const Weights &w) {
+        return r.cards == 1 && r.batch <= 1 ? w.draftLimit : 0;
+    }
+    static void fit(Plan &p, const Request &r, const Weights &w) {
+        if (!r.chunk)
+            p.chunk = std::min({p.chunk, 512, r.resident ? r.resident : p.context});
+        p.dtype = r.kv == "auto" ? "bf16" : r.kv;
+        p.arg("--kv", p.dtype);
+        if (p.dtype == "bf16")
+            p.arg("--mla", "native");
+        p.resident = r.resident;
+        Size hot = r.resident ? r.resident : p.context;
+        int slidingRows = !p.prefix && p.dtype == "bf16" ? std::min(p.chunk, slidingReserve) : p.chunk;
+        Size sliding = std::min(p.context, 512 + slidingRows);
+        // Conservative per-device estimate. The larger PP stage has 21
+        // expert layers. Include allocator, graph and driver headroom.
+        Size bytes = p.dtype == "fp4" ? 256 : p.dtype == "fp8" ? 480 : 896;
+        // Native MLA stores one shared 512-element BF16 latent per global
+        // layer. The five draft providers keep expanded BF16 KV and 8 future rows.
+        Size global = p.dtype == "bf16" ? 512 * 2 : 32 * bytes;
+        Size providers = p.width ? 5 * 32 * 896 : 0;
+        Size rows = 12 * global + providers;
+        Size local = sliding * 30 * (64 * bytes + 128);
+        // Positional keys and pooled groups cover all positions. Unpooled
+        // keys need a chunk plus three rows, rounded to four.
+        Size index =
+            12 * (Size(p.context) * 128 + Size((p.context + 3) / 4) * 256 + Size((p.chunk + 6) / 4) * 4 * 256);
+        p.kv = mib((local + index + rows * hot + providers * 8) * p.batch);
+        p.fixed = w.fixed;
+        p.draft = p.width ? w.draft + 16 : 0;
+        Size indexScores = Size(p.chunk) * ((p.context + 3) / 4) * 4;
+        Size denseScores = Size(std::min(p.chunk, 2048)) * 256 * 1024;
+        // Shared attention/FFN scratch, both pipeline frames and the
+        // asynchronous output fit in 384 KiB per row before score storage.
+        p.workspace = 512 + mib(Size(p.chunk) * 384 * 1024 + std::max(indexScores, denseScores));
+        if (p.resident && p.resident < p.context)
+            p.workspace += 224 + (p.width ? 280 : 0);
+        p.graphs = 512 + p.batch * 96;
+        p.extra = 1536;
+        Size full = r.cards == 1 ? w.experts : (w.experts * 21 + 40) / 41;
+        Size room = std::max<Size>(0, r.budget - p.peak());
+        p.hybrid = full > room && r.offload != "deny";
+        p.experts = p.hybrid ? room / 1024 * 1024 : full;
+        Size cold = p.hybrid ? std::max<Size>(0, w.experts - p.experts * r.cards) + 64 : 0;
+        p.host = 6144 + cold + (r.engram == "cpu" ? w.table : 0) + mib(rows * (p.context - hot) * p.batch);
+        if (r.cards > 1)
+            p.arg("--" + p.parallel, r.cards);
+        if (p.hybrid)
+            p.arg("--cache", std::to_string((p.experts + (p.width ? w.draft : 0)) / 1024.0));
+        else
+            p.args.push_back("--gpu");
+        if (p.hybrid && r.cards == 1 && p.batch == 1 && p.context <= 8192)
+            p.args.push_back("--spread");
+        p.arg("--engram", r.engram == "cpu" ? "cpu" : "mmap");
+        if (r.threads)
+            p.arg("--threads", r.threads);
+        p.arg("--chunk", p.chunk);
+        if (p.prefix)
+            p.args.push_back("--history");
+        if (r.resident)
+            p.arg("--kvmem", r.resident);
+        if (p.width) {
+            p.arg("--dfly", p.width);
+            p.arg("--confidence", r.threshold);
+        }
+    }
+};
+} // namespace fhlaunch
