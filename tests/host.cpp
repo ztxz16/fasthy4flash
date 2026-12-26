@@ -1,6 +1,7 @@
 #include "weights.h"
 #include "quant_blocks.h"
 #include "placement.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -160,9 +161,18 @@ int main() {
         return 12;
     // The most-used suffix expert is sent first, then the lower ID
     // wins a tie. Do not mutate input activations or resident routes.
-    for (int type : {-1, 12, 23, 40, 0}) {
+    auto checkStage = [](Format format, int type = -1) {
+        bool int4 = format == Format::Int4;
         Expert e;
         e.guType = type;
+        constexpr size_t plane = Width * Groups;
+        std::vector<B> scales(int4 ? 9 * plane : 0);
+        if (int4) {
+            e.guScale = scales.data();
+            e.downScale = e.guScale + 6 * plane;
+            for (int m = 0; m < 9; ++m)
+                std::fill_n(scales.data() + m * plane, plane, B(40 + m));
+        }
         e.downType = type < 0 ? -1 : 14;
         auto layout = stageLayout(e);
         if (layout.slots(511) != 0 || layout.bytes(layout.slots(512)) > 512 * Routes * Width * sizeof(B) ||
@@ -189,7 +199,7 @@ int main() {
             tasks[i].id[0] = Experts - 1;
             tasks[i].id[1] = i == 1 ? Experts - 2 : i == 2 ? Experts - 3 : 1;
         }
-        HostTeam team(8, 3, type < 0 ? Format::NVFP4 : Format::GGUF);
+        HostTeam team(8, 3, format);
         team.stageHot(e, Experts - 3, 3, tasks, 2, stage.data());
         auto map = reinterpret_cast<const int *>(stage.data());
         if (map[Experts - 1] != 0 || map[Experts - 3] != 1 || map[Experts - 2] != -1 || map[1] != -1 ||
@@ -197,12 +207,25 @@ int main() {
             tasks[0].id[0] != -1)
             return 13;
         int source[] = {4, 5, 0, 1, 8, 6};
+        auto packed = layout.view(stage.data(), 2, e);
         for (int m = 0; m < 6; ++m) {
-            size_t start = m < 4 ? m * layout.gu : 4 * layout.gu + (m - 4) * layout.down;
-            auto w = stage.data() + Experts * sizeof(int) + start;
+            auto w = m < 4 ? static_cast<const Byte *>(packed.gu) + m * layout.gu
+                           : static_cast<const Byte *>(packed.down) + (m - 4) * layout.down;
+            if (int4) {
+                auto s = m < 4 ? packed.guScale + m * plane : packed.downScale + (m - 4) * plane;
+                if (!std::all_of(s, s + plane, [&](B v) { return v == 40 + source[m]; }))
+                    return 16;
+            }
             if (w[0] != 10 + source[m] || w[(m < 4 ? layout.gu : layout.down) - 1] != 20 + source[m])
                 return 14;
         }
-    }
+        return 0;
+    };
+    for (auto format : {Format::Int4, Format::NVFP4})
+        if (int error = checkStage(format))
+            return error;
+    for (int type : {12, 23, 40, 0})
+        if (int error = checkStage(Format::GGUF, type))
+            return error;
     std::cout << "host expert BF16/INT4/NVFP4/GGUF OK\n";
 }

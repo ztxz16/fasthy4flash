@@ -10,7 +10,7 @@
   "targets": {"120": "native"},
   "profiles": {"native": "Linux CUDA, INT4, BF16, NVFP4 or supported Hy GGUF, text"},
   "features": {
-    "host": "INT4, BF16, NVFP4 and supported GGUF CPU experts with automatic NUMA placement",
+    "host": "INT4, BF16, NVFP4 and supported GGUF CPU experts with automatic NUMA placement and runtime selection of AVX-512 BF16, AVX-512BW, AVX2 with FMA or generic kernels",
     "hybrid": "exclusive GPU and CPU experts, contiguous or spread placement, mapped experts, bounded SSD cache or frequency exchange",
     "kv": "BF16, FP8 or FP4 target KV, BF16 draft providers, host tier",
     "draft": "DFly2.1 single-request greedy verification, 1 to 7 candidates",
@@ -27,8 +27,8 @@
     "router": "routerIn",
     "draft": "correctLogits"
   },
-  "tests": {"host": "host", "pool": "pool", "ops": "grouped", "plan": "launch", "chat": "chat"},
-  "required": ["host", "plan", "pool", "chat"],
+  "tests": {"host": "host", "isa": "host_isa", "pool": "pool", "ops": "grouped", "plan": "launch", "chat": "chat"},
+  "required": ["host", "isa", "plan", "pool", "chat"],
   "extra": {"native": ["ops"]},
   "release": [],
   "smoke": [

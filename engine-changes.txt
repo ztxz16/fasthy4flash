@@ -88,5 +88,13 @@ Group dense GEMM blocks by token range on SM70 and SM75. Use one
 accumulator buffer per warp and reuse transposed FP32 operands when
 a BF16 slice cannot be represented exactly in half precision.
 
+Dispatch CPU experts at runtime across AVX-512 BF16, AVX-512BW,
+AVX2 with FMA and the generic backend. Group routed inputs on AVX2
+and AVX-512BW, and keep Q6_K zero-point correction local to each byte.
+
+Reuse expanded AVX2 activations for INT4 and NVFP4 tiles. Stage hot INT4
+experts in the existing prefill workspace with the host FMA order and
+BF16 rounding. Keep compact host sums for short CPU-only layers.
+
 The checkpoints, model-repository Python code and dependency build products
 are not distributed in this tree.

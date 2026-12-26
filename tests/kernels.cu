@@ -505,6 +505,43 @@ void checkExperts() {
     require(std::equal(grouped.ptr, grouped.ptr + batch * Routes * Width, wide.ptr), "W2 shard mismatch");
     require(std::equal(intermediate.ptr, intermediate.ptr + batch * Routes * Width, wideMid.ptr),
             "W1 shard mismatch");
+
+    // Stage two of three cold experts in a different order. Both have
+    // eight complete tiles and a tail. Leave all other route slots intact.
+    constexpr int resident = Experts - count, staged = 2;
+    Dispatch dispatch{};
+    dispatch.layout = stageLayout(e);
+    dispatch.stageLimit = staged;
+    dispatch.sum = grouped.ptr;
+    require(dispatch.staged(2047) == 0 && dispatch.compact(2047) && dispatch.staged(2048) == staged &&
+                !dispatch.compact(2048),
+            "Invalid staging boundary for a host-resident layer");
+    dispatch.keep = resident;
+    dispatch.sum = nullptr;
+    require(dispatch.staged(511) == 0 && dispatch.staged(512) == staged,
+            "Invalid staging boundary for a mixed layer");
+    HostTeam avx(8, batch, Format::Int4, 0, HostIsa::AVX2);
+    if (avx.isa() == HostIsa::AVX2) {
+        for (int t = 0; t < batch; ++t)
+            for (int &id : batchTasks[t].id)
+                if (id < count && (t != 0 || id != 0))
+                    id += resident;
+        std::vector<Task> copy(batchTasks.ptr, batchTasks.ptr + batch);
+        std::fill(host.begin(), host.end(), 0);
+        avx.run(e, resident, batch, batchTasks.ptr, host.data());
+        auto layout = dispatch.layout;
+        Buffer<Byte> window(layout.bytes(staged));
+        avx.stageHot(e, resident, batch, copy.data(), staged, window.ptr);
+        auto map = reinterpret_cast<const int *>(window.ptr);
+        require(map[resident] == -1 && map[resident + 1] == 0 && map[resident + 2] == 1,
+                "INT4 hot expert order");
+        std::fill_n(grouped.ptr, host.size(), 0);
+        avx.run(e, resident, batch, copy.data(), grouped.ptr);
+        work.stagedInt4(nullptr, batch, staged, layout.view(window.ptr, staged, e), batchTasks.ptr,
+                        intermediate.ptr, grouped.ptr, map);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(host.begin(), host.end(), grouped.ptr), "INT4 staging changed BF16 output");
+    }
 }
 void checkDecodeDispatch() {
     constexpr int maxRows = 8;

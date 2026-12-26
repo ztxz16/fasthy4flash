@@ -27,7 +27,15 @@ SM70 和 SM75 提供实验性兼容后端。用 `-DHY4_SM=75` 编译 Turing 版�
 
 原生 MLA 使用项目自带的 CUDA 代码。需要对照 FlashInfer 时，配置 CMake 加上 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party`，使用 FastLLM 的定制头文件，参考提交 `78e1317`。两条路径均不需要 Torch。
 
-依赖 [fastllm-runtime](https://github.com/ztxz16/fastllm-runtime) 0.2.0。CMake 依次检查显式指定的 `FASTLLM_RUNTIME_DIR`、本项目的 `third_party/fastllm-runtime`、同级源码、已安装 SDK，然后下载 [固定提交](cmake/Runtime.cmake)。离线构建可传 `-DFASTLLM_RUNTIME_FETCH=OFF`。非 MSVC 默认按本机 CPU 编译。跨机器部署前请检查 CPU 指令集，或用 `-DFASTLLM_PORTABLE=ON` 配合目标机器的编译参数。
+依赖 [fastllm-runtime](https://github.com/ztxz16/fastllm-runtime) 0.2.0。CMake 依次检查显式指定的 `FASTLLM_RUNTIME_DIR`、本项目的 `third_party/fastllm-runtime`、同级源码、已安装 SDK，然后下载 [固定提交](cmake/Runtime.cmake)。离线构建可传 `-DFASTLLM_RUNTIME_FETCH=OFF`。
+
+### 混推 CPU 后端
+
+x86-64 构建会分别编译工具链支持的专家算子。创建 CPU 线程池时，引擎按 AVX-512 BF16、AVX-512BW、AVX2 + FMA、通用实现的顺序选择可用后端。其他架构使用通用实现。混推启动日志中的 `HOST workers=... shards=... placement=... isa=avx2` 表示已启用 AVX2。可直接运行 `build/test_host_isa` 查看本机选择并检查各可用后端，此测试无需模型和 GPU。
+
+AVX2 混推长提示时，显存充足可先试 `--chunk 4096`。官方 INT4 的快速预填充会按路由热度临时把部分 CPU 专家交给 GPU，保留原始权重和 BF16 激活。部分驻卡层从 512 行开始，整层专家都在主存时从 2048 行开始。设备复用已有工作区，主机按线程数和分块大小额外预留最多约 334 MiB 锁页缓冲，96 个工作线程时最多约 111 MiB。没有第二份常驻专家权重。磁盘专家、PP、DP、关闭快速预填充或无法映射主存时仅启用 CPU 侧优化。
+
+跨机器部署可使用 `-DFASTLLM_PORTABLE=ON`，仍会保留专用 CPU 算子。请清除构建缓存中全局指定的 `-march=native`、`-march=x86-64-v3` 等指令集选项，以免通用代码也要求构建机的指令集。旧版二进制需重新构建。GPU 架构仍由 `HY4_SM` 和 `HY4_EXTRA_CUDA_ARCHITECTURES` 控制。
 
 ## 单卡起步
 
@@ -104,7 +112,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 - GGUF v3 仅支持 Hy4.1 Flash 布局。已验证 AngelSlim Q4_K_M 和 Maya-L IQ4_XS。每个目录只放一套完整的 `.gguf` 分片和官方 `config.json`、`tokenizer.json`。Maya-L 还需配套的 `.engram-scales.bf16`。可以使用软链接。支持单卡、TP、EP 和文本输入。Engram 可以用 `mmap`、`cpu` 或 `disk`，Maya-L 按行读盘时同时读取对应的 BF16 缩放。暂不支持 PP。
 - GGUF 推测解码已验证独立的 `Hy4.1-flash-DFly2.1-Q8_0.gguf`。将一个草稿文件放在目标目录或其 `dfly/` 子目录即可供 Hub 或命令行识别。命令行还可用 `--draft-model` 指定外部路径。只在启用推测解码时加载。不要混入其他模型的草稿。
 - GGUF 的 gate 和 up 必须同类型，down 可以不同。Engram 每行 96 个元素，需要由完整块组成。支持下表中的 33 种存储类型。内部重排格式和其他模型的分片布局不在支持范围内。
-- SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡、TP 或 EP 混推时，较长的预填充可按原格式临时调入高频 CPU 专家。编译 CPU 优化版时在目标机器上构建，`FASTLLM_PORTABLE=ON` 可用于兼容性构建。
+- SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡、TP 或 EP 混推时，较长的预填充可按原格式临时调入高频 CPU 专家。
 - 单卡或双卡 TP、单槽且每卡规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。其他情况为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
 
 双卡上可用下列原生 CLI 命令。设置 `M` 为对应模型目录。第一条按输出行切分，按热度动态交换专家。第二条让不同 GPU 持有不同的完整专家，静态混推，按行读取 Engram。两条都为主卡的 DFly2.1 预留约 1.59 GiB。GGUF 的独立草稿未放在模型目录或其 `dfly/` 中时，另加 `--draft-model "$DRAFT"`。
