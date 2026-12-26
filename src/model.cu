@@ -375,8 +375,8 @@ struct Engine::Impl {
             if (team->slots())
                 fprintf(stderr, "SSD expert_slots=%zu bytes=%zu\n", team->slots(),
                         team->slots() * expertBytes(store->model.format));
-            fprintf(stderr, "HOST workers=%d shards=%d placement=%s\n", team->workers(), team->shards(),
-                    team->shards() > 1 ? "numa" : "local");
+            fprintf(stderr, "HOST workers=%d shards=%d placement=%s isa=%s\n", team->workers(), team->shards(),
+                    team->shards() > 1 ? "numa" : "local", team->backend());
         }
         int mapped = 0;
         if (team)

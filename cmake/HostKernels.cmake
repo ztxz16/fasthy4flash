@@ -1,0 +1,46 @@
+# Compile only the expert arithmetic with ISA-specific flags. Neither the
+# scheduler nor the dispatcher should depend on the build machine's CPU.
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+    return()
+endif()
+include(CheckCXXSourceCompiles)
+
+function(hy_host_variant variant flags feature probe)
+    string(JOIN " " CMAKE_REQUIRED_FLAGS ${flags})
+    if(NOT MSVC)
+        string(APPEND probe "\nint cpu() { return __builtin_cpu_supports(\"${feature}\"); }")
+    endif()
+    check_cxx_source_compiles("#include <immintrin.h>\n${probe}\nint main() { return 0; }" HY4_CAN_${variant})
+    if(HY4_CAN_${variant})
+        set(target hy_host_${variant})
+        add_library(${target} OBJECT src/host_kernels.cpp)
+        set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(${target} PRIVATE include src)
+        target_link_libraries(${target} PRIVATE fastllm::host)
+        target_compile_options(${target} PRIVATE ${flags})
+        target_compile_definitions(${target} PRIVATE HY4_${variant})
+        target_compile_definitions(hy_host PRIVATE HY4_HAS_${variant})
+        target_sources(hy_host PRIVATE $<TARGET_OBJECTS:${target}>)
+    endif()
+endfunction()
+
+if(MSVC)
+    set(hy_avx2 /arch:AVX2)
+    set(hy_bw /arch:AVX512)
+    set(hy_bf16 /arch:AVX512)
+else()
+    set(hy_avx2 -mavx2 -mfma -fno-math-errno)
+    set(hy_bw ${hy_avx2} -mavx512f -mavx512bw)
+    set(hy_bf16 ${hy_bw} -mavx512bf16)
+endif()
+
+hy_host_variant(AVX2 "${hy_avx2}" avx2
+    "__m256 f(__m256 v) { return _mm256_fmadd_ps(v, v, v); }")
+if(HY4_CAN_AVX2)
+    hy_host_variant(BW "${hy_bw}" avx512bw
+        "__m512i f(__m512i v) { return _mm512_permutexvar_epi16(v, v); }")
+    if(HY4_CAN_BW)
+        hy_host_variant(BF16 "${hy_bf16}" avx512bf16
+            "__m512 f(__m512 a, __m512bh b) { return _mm512_dpbf16_ps(a, b, b); }")
+    endif()
+endif()

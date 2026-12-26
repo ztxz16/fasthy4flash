@@ -17,6 +17,10 @@ __device__ inline unsigned fp4pair(unsigned codes) {
     return __byte_perm(lo, hi, 0x5140) | ((codes & 8) << 12) | ((codes & 128) << 24);
 }
 } // namespace hy::quant
+#elif defined(HY4_AVX2) || defined(HY4_BW) || defined(HY4_BF16)
+// Do not let the linker pick an ISA-specific out-of-line copy of a
+// quantization helper (e.g. halfBits) for a call from the baseline CPU.
+#define HY4_SHARED static inline
 #else
 #define HY4_SHARED inline
 #endif
@@ -124,6 +128,9 @@ HY4_SHARED float halfBits(unsigned bits) {
 HY4_SHARED float halfValue(const u8 *p) {
     return halfBits(word(p));
 }
+// Share the CPU codebook with the 16-byte SIMD shuffle.
+inline constexpr int8_t iq4Levels[] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                       1,    13,   25,  38,  53,  69,  89,  113};
 HY4_SHARED int iq4Level(unsigned i) {
 #ifdef __CUDA_ARCH__
     // Two 8-byte halves of GGML's signed IQ4_XS codebook. PRMT keeps
@@ -132,8 +139,7 @@ HY4_SHARED int iq4Level(unsigned i) {
     auto hi = __byte_perm(0x26190d01u, 0x71594535u, i & 7);
     return int(int8_t(i & 8 ? hi : lo));
 #else
-    constexpr int levels[] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-    return levels[i];
+    return iq4Levels[i];
 #endif
 }
 HY4_SHARED int iqScale(const u8 *p, int g) {
