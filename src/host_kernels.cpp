@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #if defined(HY4_AVX2) || defined(HY4_BW) || defined(HY4_BF16)
 #include <immintrin.h>
 #endif
@@ -173,8 +174,8 @@ template <int N> inline void ggBatch(const void *weight, size_t row, int type, c
 #endif
 }
 
-template <Format F, int N, int Rows>
-inline void project(const void *weight, const B *scales, size_t row, int type, const B **x, float *dst) {
+template <Format F, int N, int Rows, class Input>
+inline void project(const void *weight, const B *scales, size_t row, int type, const Input &x, float *dst) {
     if constexpr (F == Format::GGUF) {
         ggBatch<N>(weight, row, type, x, dst);
     } else if constexpr (F == Format::NVFP4) {
@@ -214,6 +215,13 @@ template <Format F, int N> inline void tile(const Work &w, bool gate, const int 
 #else
     constexpr int rows = 1;
 #endif
+#ifdef HY4_AVX2
+    // Only the native 4-bit projections amortize expansion consistently.
+    constexpr bool pack = N >= 4 && (F == Format::Int4 || F == Format::NVFP4);
+    std::conditional_t<pack, PackedInput<N>, const B **> act(x);
+#else
+    auto act = x;
+#endif
     for (int j = col; j < col + HostTile; j += rows) {
         float a[rows * N], u[rows * N];
         if (gate) {
@@ -223,8 +231,8 @@ template <Format F, int N> inline void tile(const Work &w, bool gate, const int 
             else
 #endif
             {
-                project<F, N, rows>(e.gu, e.guScale, 2 * base + j, e.guType, x, a);
-                project<F, N, rows>(e.gu, e.guScale, 2 * base + Width + j, e.guType, x, u);
+                project<F, N, rows>(e.gu, e.guScale, 2 * base + j, e.guType, act, a);
+                project<F, N, rows>(e.gu, e.guScale, 2 * base + Width + j, e.guType, act, u);
             }
             for (int r = 0; r < rows; ++r)
                 for (int i = 0; i < N; ++i) {
@@ -233,7 +241,7 @@ template <Format F, int N> inline void tile(const Work &w, bool gate, const int 
                     y[i][j + r] = bf(f32(bf(v / (1 + std::exp(-v)))) * up);
                 }
         } else {
-            project<F, N, rows>(e.down, e.downScale, base + j, e.downType, x, a);
+            project<F, N, rows>(e.down, e.downScale, base + j, e.downType, act, a);
             for (int r = 0; r < rows; ++r)
                 for (int i = 0; i < N; ++i)
                     y[i][j + r] = bf(a[r * N + i]);
@@ -244,7 +252,9 @@ template <Format F, int N> inline void tile(const Work &w, bool gate, const int 
 constexpr int batchSize(Format f) {
 #ifdef HY4_BF16
     return f == Format::NVFP4 ? 8 : f == Format::BF16 ? 4 : 6;
-#elif defined(HY4_AVX2) || defined(HY4_BW)
+#elif defined(HY4_AVX2)
+    return f == Format::Int4 || f == Format::NVFP4 ? 6 : 4;
+#elif defined(HY4_BW)
     return 4;
 #else
     return 1;

@@ -188,6 +188,8 @@ void HostTeam::sumRoutes(int n, const Task *tasks, const B *out, B *sum) {
     parallelFor(n, &merge, [](void *ctx, int r) { (*static_cast<decltype(merge) *>(ctx))(r); });
 }
 StageLayout stageLayout(Expert e) {
+    if (e.guScale)
+        return {Matrix / 2, Matrix / 2, Width * Groups * sizeof(B)};
     auto bytes = [](int t) { return t < 0 ? NvMatrix : Matrix / gg::blockSize(t) * gg::blockBytes(t); };
     return {bytes(e.guType), bytes(e.downType)};
 }
@@ -218,14 +220,21 @@ void HostTeam::stageHot(Expert cold, int resident, int rows, Task *tasks, int co
     auto copy = [&](int index) {
         int j = index / parts / 3, proj = index / parts % 3;
         int id = order[resident + j] - resident;
-        auto size = proj == 2 ? unit.down : unit.gu;
-        auto src = static_cast<const Byte *>(proj == 2 ? cold.down : cold.gu) +
-                   (proj == 2 ? id : id * 2 + proj) * size;
-        auto dst = buffer + Experts * sizeof(int) +
-                   (proj == 2 ? count * 2 * unit.gu + j * unit.down : (j * 2 + proj) * unit.gu);
-        size_t slice = size / parts;
-        size_t offset = (index % parts) * slice;
-        std::memcpy(dst + offset, src + offset, slice);
+        bool down = proj == 2;
+        int source = down ? id : id * 2 + proj;
+        int target = down ? j : j * 2 + proj;
+        auto stripe = [&](const void *src, size_t base, size_t size) {
+            size_t slice = size / parts;
+            size_t offset = (index % parts) * slice;
+            std::memcpy(buffer + base + target * size + offset,
+                        static_cast<const Byte *>(src) + source * size + offset, slice);
+        };
+        if (down)
+            stripe(cold.down, unit.downOffset(count), unit.down);
+        else
+            stripe(cold.gu, StageLayout::Header, unit.gu);
+        if (unit.scale)
+            stripe(down ? cold.downScale : cold.guScale, unit.scaleOffset(count, down), unit.scale);
     };
     parallelFor(count * 3 * parts, &copy, [](void *p, int i) { (*static_cast<decltype(copy) *>(p))(i); });
 }

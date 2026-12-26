@@ -159,16 +159,29 @@ struct Store {
 // Reuse the normal device result buffer. Cap pinned scratch at the
 // 96-expert NVFP4 budget plus any reusable projection workspace.
 struct StageLayout {
-    size_t gu = NvMatrix, down = NvMatrix;
-    constexpr size_t bytes(int count) const { return Experts * sizeof(int) + count * (2 * gu + down); }
+    static constexpr size_t Header = Experts * sizeof(int);
+    size_t gu = NvMatrix, down = NvMatrix, scale = 0;
+    constexpr size_t downOffset(int count) const { return Header + 2 * count * gu; }
+    // INT4 has a separate scale plane after all three code matrices.
+    constexpr size_t scaleOffset(int count, bool isDown) const {
+        return downOffset(count) + count * down + (isDown ? 2 * count * scale : 0);
+    }
+    constexpr size_t bytes(int count) const { return scaleOffset(count, true) + count * scale; }
+    Expert view(const Byte *buffer, int count, const Expert &source) const {
+        auto scales = [&](bool isDown) {
+            return scale ? reinterpret_cast<const B *>(buffer + scaleOffset(count, isDown)) : nullptr;
+        };
+        return {buffer + Header, buffer + downOffset(count), scales(false), scales(true), source.guType,
+                source.downType};
+    }
     constexpr int slots(int rows, size_t spare = 0) const {
         if (rows < 512)
             return 0;
         size_t capacity = size_t(rows) * Routes * Width * sizeof(B);
         // Keep upload volume proportional to work in short batches.
         spare = spare < capacity ? spare : capacity;
-        size_t limit = Experts * sizeof(int) + 96 * 3 * NvMatrix;
-        return int(((capacity < limit ? capacity : limit) + spare - bytes(0)) / (2 * gu + down));
+        constexpr size_t limit = Header + 96 * 3 * NvMatrix;
+        return int(((capacity < limit ? capacity : limit) + spare - Header) / (bytes(1) - Header));
     }
 };
 StageLayout stageLayout(Expert e);

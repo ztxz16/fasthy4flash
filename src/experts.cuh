@@ -315,16 +315,22 @@ struct Dispatch {
     int layer;
     B *sum;
     Byte *stage = nullptr;
+    StageLayout layout{};
     size_t spare = 0;
+    int stageLimit = 0;
     int staged(int n) const {
-        int k = stage ? stageLayout(cold).slots(n, spare) : 0;
-        return k < Experts - keep ? k : Experts - keep;
+        // Short, fully host-resident chunks benefit more from compact
+        // route sums and running the next chunk's GPU prefix concurrently.
+        if (!stageLimit || (!keep && n < 2048))
+            return 0;
+        int k = layout.slots(n, spare);
+        return k < stageLimit ? k : stageLimit;
     }
     static void CUDART_CB pack(void *ctx) {
         auto &d = *static_cast<Dispatch *>(ctx);
         d.team->stageHot(d.cold, d.keep, d.rows, d.tasks, d.staged(d.rows), d.stage);
     }
-    bool compact(int n) const { return sum && n >= 128; }
+    bool compact(int n) const { return sum && n >= 128 && !staged(n); }
     static void CUDART_CB run(void *ctx) {
         auto &x = *static_cast<Dispatch *>(ctx);
         x.team->run(x.cold, x.keep, x.rows, x.tasks, x.out, x.layer);

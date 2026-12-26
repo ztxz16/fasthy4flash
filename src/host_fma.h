@@ -77,7 +77,34 @@ inline __m128i codes(const Byte *p) {
 inline __m128i extract(__m128i bytes, int shift, int mask = 15) {
     return _mm_and_si128(_mm_srl_epi16(bytes, _mm_cvtsi32_si128(shift)), _mm_set1_epi8(char(mask)));
 }
-template <int N> inline void int4Dot(const void *weight, const B *s, size_t row, const B **x, float *dst) {
+inline Pair activation(const B *const *x, int i, int r) {
+    return input(x[r] + i);
+}
+#ifdef HY4_AVX2
+// Expand once per output tile. Store halves separately in the order in
+// which the AVX2 dot products consume them, keeping paired FMA order.
+template <int N> struct PackedInput {
+    struct Group {
+        Vec high[N], low[N];
+    };
+    alignas(64) Group data[2][Width / 32];
+    explicit PackedInput(const B **x) {
+        for (int i = 0; i < Width; i += 32)
+            for (int h = 0; h < 2; ++h)
+                for (int r = 0; r < N; ++r) {
+                    auto a = input(x[r] + i + h * 16);
+                    data[h][i / 32].high[r] = a.high;
+                    data[h][i / 32].low[r] = a.low;
+                }
+    }
+};
+template <int N> inline Pair activation(const PackedInput<N> &x, int i, int r) {
+    const auto &g = x.data[(i / 16) % 2][i / 32];
+    return {g.low[r], g.high[r]};
+}
+#endif
+template <int N, class Input>
+inline void int4Dot(const void *weight, const B *s, size_t row, const Input &x, float *dst) {
     const auto *p = static_cast<const Byte *>(weight) + row * (Width / 2);
     Vec total[N]{};
     for (int half = 0; half < 32; half += step) {
@@ -97,7 +124,7 @@ template <int N> inline void int4Dot(const void *weight, const B *s, size_t row,
                 Pair w{center(_mm256_and_si256(q, _mm256_set1_epi32(15))), center(_mm256_srli_epi32(q, 4))};
 #endif
                 for (int r = 0; r < N; ++r)
-                    a[r] = accumulate(w, input(x[r] + i), a[r]);
+                    a[r] = accumulate(w, activation(x, i, r), a[r]);
             }
             Vec scale = broadcast(f32(s[row * Groups + g]));
             for (int r = 0; r < N; ++r)
@@ -127,7 +154,7 @@ template <int N> inline void bf16Dot(const void *weight, size_t row, const B **x
     for (int r = 0; r < N; ++r)
         dst[r] = reduce(total[r]);
 }
-template <int N> inline void nvDot(const void *weight, size_t row, const B **x, float *dst) {
+template <int N, class Input> inline void nvDot(const void *weight, size_t row, const Input &x, float *dst) {
     const auto [w, s, global] = NvRow(weight, row);
     const auto &table = nvScales();
     auto lut = load16(nvDigits.data());
@@ -146,7 +173,7 @@ template <int N> inline void nvDot(const void *weight, size_t row, const B **x, 
             };
             Pair d{val(0), val(4)};
             for (int r = 0; r < N; ++r)
-                a[r] = accumulate(d, input(x[r] + i), a[r]);
+                a[r] = accumulate(d, activation(x, i, r), a[r]);
         }
         for (int r = 0; r < N; ++r)
             total[r] = add(total[r], a[r]);

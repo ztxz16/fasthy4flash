@@ -387,34 +387,41 @@ struct Engine::Impl {
         }
         // With mapped host results, the normal H2D output buffer is free
         // for a bounded, per-layer window of heavily used CPU experts.
-        bool canStage = mapped && opts.fastPrefill &&
-                        (store->model.format == Format::NVFP4 || store->model.format == Format::GGUF) &&
-                        opts.pp == 1 && opts.dp == 1;
+        bool stageInt4 = store->model.format == Format::Int4 && team && !o.disk && !o.ssdCache &&
+                         team->isa() == HostIsa::AVX2;
+        // With fewer CPU workers, let the GPU take a larger share. At 96
+        // workers, staging beyond 32 experts costs more than it saves.
+        int stageLimit = stageInt4 ? std::clamp(32 * 96 / team->workers(), 32, 96) : Experts;
+        bool canStage =
+            mapped && opts.fastPrefill &&
+            (stageInt4 || store->model.format == Format::NVFP4 || store->model.format == Format::GGUF) &&
+            opts.pp == 1 && opts.dp == 1;
         size_t stageSize = 0;
         B *hostSum = nullptr;
         for (int i = first; i < end; ++i) {
             auto &l = store->model.layers[i];
             if (i && !l.resident && !hostSum && opts.fastPrefill && n >= 128)
                 hostSum = res.allocate<B>(n * Width, true);
-            dispatch[i] = {team.get(), l.cold,  l.resident, 0,
-                           cpuPacket,  hostOut, i,          l.resident ? nullptr : hostSum};
-            if (i && canStage && l.resident > 0 && l.resident < Experts) {
-                auto layout = stageLayout(l.cold);
+            auto &d = dispatch[i];
+            d = {team.get(), l.cold, l.resident, 0, cpuPacket, hostOut, i, l.resident ? nullptr : hostSum};
+            if (i && canStage && (stageInt4 || l.resident > 0) && l.resident < Experts) {
+                d.layout = stageLayout(l.cold);
                 // The transfer overlaps the shared FFN. Only plain BF16
                 // projections leave mm.scratch unused for that whole interval.
                 auto plain = [](MatrixView m) { return !m.scale && !m.tails; };
                 if (store->model.format == Format::GGUF && plain(l.gate) && plain(l.up) && plain(l.down))
-                    dispatch[i].spare = Matmul::ScratchElements * sizeof(B);
-                int slots = std::min(Experts - l.resident, layout.slots(n, dispatch[i].spare));
+                    d.spare = Matmul::ScratchElements * sizeof(B);
+                d.stageLimit = std::min(Experts - l.resident, stageLimit);
+                int slots = d.staged(n);
                 if (slots)
-                    stageSize = std::max(stageSize, layout.bytes(slots));
+                    stageSize = std::max(stageSize, d.layout.bytes(slots));
             }
         }
         if (stageSize) {
             res.enableUpload();
             auto stage = res.allocate<Byte>(stageSize, true);
             for (int i = std::max(1, first); i < end; ++i)
-                if (dispatch[i].keep > 0 && dispatch[i].keep < Experts)
+                if (dispatch[i].stageLimit)
                     dispatch[i].stage = stage;
         }
         if (overlap && store->model.layers[Layers - 1].resident == 0) {
@@ -646,9 +653,10 @@ struct Engine::Impl {
             routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(
                 l.router, l.in, x, scores, packets, l.gate, l.up, gu, counters, l.bias, l.map, l.counts,
                 verifying && l.map ? candidateRoutes + i * n * Routes : nullptr);
-        int kstage = dispatch[i].staged(n);
+        auto &d = dispatch[i];
+        int kstage = d.staged(n);
         auto map = kstage ? reinterpret_cast<int *>(cpuOut) : nullptr;
-        bool hostSum = dispatch[i].compact(n);
+        bool hostSum = d.compact(n);
         if (mapped) {
             int blocks = fuse ? 1 + n * Width / 8 : 1;
             postExperts<<<blocks, fuse ? 256 : 512, 0, s>>>(signals, i, packets, cpuPacket, n, l.gate, l.up, x,
@@ -662,16 +670,16 @@ struct Engine::Impl {
             // Fork the transfer from the callback stream after packing.
             // HostTeam then runs the remaining routes concurrently with DMA.
             if (kstage) {
-                GPU(cudaLaunchHostFunc(res.side, Dispatch::pack, &dispatch[i]));
+                GPU(cudaLaunchHostFunc(res.side, Dispatch::pack, &d));
                 GPU(cudaEventRecord(res.packed, res.side));
                 GPU(cudaStreamWaitEvent(res.upload, res.packed));
-                GPU(cudaMemcpyAsync(cpuOut, dispatch[i].stage, stageLayout(l.cold).bytes(kstage),
-                                    cudaMemcpyHostToDevice, res.upload));
+                GPU(cudaMemcpyAsync(cpuOut, d.stage, d.layout.bytes(kstage), cudaMemcpyHostToDevice,
+                                    res.upload));
                 GPU(cudaEventRecord(res.uploaded, res.upload));
             }
-            GPU(cudaLaunchHostFunc(res.side, Dispatch::run, &dispatch[i]));
+            GPU(cudaLaunchHostFunc(res.side, Dispatch::run, &d));
             if (!kstage)
-                GPU(cudaMemcpyAsync(cpuOut, hostSum ? dispatch[i].sum : hostOut,
+                GPU(cudaMemcpyAsync(cpuOut, hostSum ? d.sum : hostOut,
                                     n * (hostSum ? 1 : Routes) * Width * sizeof(B), cudaMemcpyHostToDevice,
                                     res.side));
             GPU(cudaEventRecord(res.finished, res.side));
@@ -698,15 +706,16 @@ struct Engine::Impl {
         // original slot numbers keep both writes to gpuOut disjoint.
         if (kstage) {
             GPU(cudaStreamWaitEvent(s, res.uploaded));
-            auto gu = reinterpret_cast<const Byte *>(map + Experts);
-            Expert e{
-                gu, gu + 2 * kstage * stageLayout(l.cold).gu, nullptr, nullptr, l.cold.guType, l.cold.downType};
-            group.quantized(s, n, kstage, e, packets, mid, gpuOut, map);
+            auto e = d.layout.view(reinterpret_cast<const Byte *>(map), kstage, l.cold);
+            if (e.guScale)
+                group.stagedInt4(s, n, kstage, e, packets, mid, gpuOut, map);
+            else
+                group.quantized(s, n, kstage, e, packets, mid, gpuOut, map);
         }
         // Only fully host-routed layers leave gpuOut available. The next
         // chunk cannot cross the first host layer, so it cannot touch the
         // active callback, host packet, CPU results or side-stream events.
-        if (ahead && !l.resident && ahead->done < prefix) {
+        if (ahead && !l.resident && !kstage && ahead->done < prefix) {
             // Large expert tiles leave room to advance more of the next
             // chunk when almost all experts are on the device.
             const int credit = n >= 1024 ? 4 : 3;
