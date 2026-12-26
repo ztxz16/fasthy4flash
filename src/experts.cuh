@@ -5,6 +5,17 @@
 #include <cfloat>
 
 namespace hy {
+__device__ inline int warpMin(int x) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_min_sync(0xffffffff, x);
+#else
+#pragma unroll
+    for (int delta = 16; delta; delta /= 2)
+        x = min(x, __shfl_xor_sync(0xffffffff, x, delta));
+    return x;
+#endif
+}
+
 // Shared gate and up are independent projections of the same normalized input.
 __device__ inline void sharedGateUp(MatrixView gate, MatrixView up, const B *input, B *out, int row) {
     float g = dotRow<false>(gate, input, row), u = dotRow<false>(up, input, row);
@@ -25,8 +36,22 @@ __global__ void activate(const B *gate, const B *up, B *out, int n) {
     if (i < n)
         out[i] = silu(f(gate[i]), f(up[i]), false);
 }
+// Candidate routes are logical expert IDs. Count the anchor and each
+// accepted input exactly once, using the same prefix rule as speculate().
+struct RouteCounters {
+    int *layer[Layers]{};
+};
+__global__ void commitRoutes(RouteCounters counters, const int *routes, const int *tokens, const int *pred) {
+    int *counts = counters.layer[blockIdx.x];
+    if (!counts)
+        return;
+    for (int t = 0; t < int(threadIdx.x) / Routes; ++t)
+        if (pred[t] != tokens[t + 1])
+            return;
+    atomicAdd(counts + routes[blockIdx.x * blockDim.x + threadIdx.x], 1);
+}
 __device__ inline void selectRoutes(const float *scores, const float *bias, Task &task, const int *map,
-                                    int *counts, bool logits) {
+                                    int *counts, bool logits, int *deferred = nullptr) {
     __shared__ int ids[8], picked[Routes];
     __shared__ float maxima[8], probability[Experts];
     int i = threadIdx.x, lane = i % 32, group = i / 32;
@@ -41,7 +66,7 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
     for (int r = 0; r < Routes; ++r) {
         float m = warp<true>(fmaxf(a, b1));
         int id = a == m ? i : b1 == m ? i + 256 : Experts;
-        int best = __reduce_min_sync(0xffffffff, id);
+        int best = warpMin(id);
         if (!lane) {
             ids[group] = best;
             maxima[group] = m;
@@ -50,7 +75,7 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
         if (!group) {
             float s = lane < 8 ? maxima[lane] : -CUDART_INF_F;
             float high = warp<true>(s);
-            int selected = __reduce_min_sync(0xffffffff, s == high && lane < 8 ? ids[lane] : Experts);
+            int selected = warpMin(s == high && lane < 8 ? ids[lane] : Experts);
             if (!lane)
                 picked[r] = selected;
         }
@@ -67,7 +92,9 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
             sum += probability[picked[r]];
         int id = picked[i];
         task.weight[i] = probability[id] * (3.998f / (sum + 1e-20f));
-        if (map)
+        if (deferred)
+            deferred[i] = id;
+        else if (map)
             atomicAdd(counts + id, 1);
         task.id[i] = map ? map[id] : id;
     }
@@ -80,7 +107,7 @@ __global__ void topRoutes(const float *scores, const float *bias, Task *tasks, c
 // the input, launch and dispatch packet, including for CPU-owned layers.
 __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *scores, Task *task,
                          MatrixView gate, MatrixView up, B *hidden, int *counter, const float *bias,
-                         const int *map, int *counts) {
+                         const int *map, int *counts, int *deferred = nullptr) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     x += blockIdx.y * Hidden;
     if (row < Experts) {
@@ -99,7 +126,8 @@ __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *sc
         }
         __syncthreads();
         if (last)
-            selectRoutes(scores + blockIdx.y * Experts, bias, task[blockIdx.y], map, counts, false);
+            selectRoutes(scores + blockIdx.y * Experts, bias, task[blockIdx.y], map, counts, false,
+                         deferred ? deferred + blockIdx.y * Routes : nullptr);
     } else if (row >= Experts + Width) {
         sharedGateUp(gate, up, x, hidden + blockIdx.y * Width, row - Experts - Width);
     } else {
@@ -109,10 +137,9 @@ __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *sc
             task[blockIdx.y].x[row] = b(v);
     }
 }
-__device__ inline float nvDotGPU(const void *data, const B *x, size_t row) {
-    auto p = static_cast<const Byte *>(data) + (row / Width) * NvMatrix;
-    auto w = p + (row % Width) * (Width / 2);
-    auto s = p + Matrix / 2 + (row % Width) * (Width / 16);
+__device__ inline float nvDotGPU(NvWeights weight, const B *x) {
+    auto w = weight.w;
+    auto s = weight.sc;
     float sum = 0;
 #pragma unroll
     for (int j = 0; j < Width / 16; j += 32) {
@@ -144,7 +171,35 @@ __device__ inline float nvDotGPU(const void *data, const B *x, size_t row) {
         }
         sum = fmaf(dot, mult, sum);
     }
-    return warp(sum) * *reinterpret_cast<const float *>(p + Matrix / 2 + Matrix / 16);
+    return warp(sum) * weight.global;
+}
+// A warp consumes one 256-value block in eight consecutive reductions.
+// Each lane reuses four packed bytes. The block header is warp-uniform.
+__device__ inline float q4Dot(const Byte *p, const B *x) {
+    const int lane = threadIdx.x % 32;
+    float sum = 0;
+#pragma unroll 1
+    for (int j = 0; j < Width; j += 256, p += gg::blockBytes(12)) {
+        uint4 h = *reinterpret_cast<const uint4 *>(p);
+        float d = gg::halfBits(h.x), m = gg::halfBits(h.x >> 16);
+        unsigned sc = (h.y & 0x3f3f3f3fu), mn = (h.z & 0x3f3f3f3fu);
+        unsigned sc1 = (h.w & 0x0f0f0f0fu) | ((h.y >> 2) & 0x30303030u);
+        unsigned mn1 = ((h.w >> 4) & 0x0f0f0f0fu) | ((h.z >> 2) & 0x30303030u);
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            unsigned q = p[16 + 32 * pair + lane];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int g = pair * 2 + r;
+                int shift = 8 * (g % 4);
+                unsigned a = ((g < 4 ? sc : sc1) >> shift) & 255;
+                unsigned b = ((g < 4 ? mn : mn1) >> shift) & 255;
+                float w = d * float(a * ((q >> (4 * r)) & 15)) - m * float(b);
+                sum = fmaf(w, f(x[j + g * 32 + lane]), sum);
+            }
+        }
+    }
+    return warp(sum);
 }
 // The block type is uniform across the matrix. Specializing before
 // the loop folds nibble offsets and scale selection into each lane.
@@ -152,8 +207,10 @@ template <int Type> __device__ inline float ggDotGPU(const void *data, const B *
     constexpr auto a = gg::layout(Type);
     int lane = threadIdx.x % 32;
     auto p = static_cast<const Byte *>(data) + row * (Width / a.count) * a.bytes;
+    if constexpr (Type == 12)
+        return q4Dot(p, x);
     float sum = 0;
-    constexpr int step = Type == 12 || Type == 13 || Type == 14 || Type == 23 ? 256 : 32;
+    constexpr int step = Type == 13 || Type == 14 || Type == 23 ? 256 : 32;
 #pragma unroll 1
     for (int j = 0; j < Width; j += step) {
 #pragma unroll
@@ -165,21 +222,23 @@ template <int Type> __device__ inline float ggDotGPU(const void *data, const B *
     }
     return warp(sum);
 }
-template <bool Packed, bool NV = false, bool GG = false>
-__device__ inline float expertDot(const void *data, const B *scales, const B *x, size_t row, int type = 0) {
-    if constexpr (GG) {
+template <Format F>
+__device__ inline float expertDot(const Expert &e, const B *x, int slot, int plane, int row, int width) {
+    const void *data = plane == 2 ? e.down : e.gu;
+    size_t index = (plane == 2 ? slot : slot * 2 + plane) * width + row;
+    if constexpr (F == Format::NVFP4) {
+        return nvDotGPU({data, slot, plane, row, width, e.nv}, x);
+    } else if constexpr (F == Format::GGUF) {
+        int type = plane == 2 ? e.downType : e.guType;
         float dot = 0;
-        gg::visit(type, [&](auto tag) { dot = ggDotGPU<decltype(tag)::value>(data, x, row); });
+        gg::visit(type, [&](auto tag) { dot = ggDotGPU<decltype(tag)::value>(data, x, index); });
         return dot;
-    }
-    if constexpr (NV)
-        return nvDotGPU(data, x, row);
-    if constexpr (!Packed) {
+    } else if constexpr (F == Format::BF16) {
         MatrixView matrix{data, nullptr, 0, Width};
-        return dotRow<false>(matrix, x, int(row));
+        return dotRow<false>(matrix, x, int(index));
     } else {
-        auto w = static_cast<const Byte *>(data) + row * (Width / 2);
-        const B *s = scales + row * Groups;
+        auto w = static_cast<const Byte *>(data) + index * (Width / 2);
+        const B *s = (plane == 2 ? e.downScale : e.guScale) + index * Groups;
         float sum = 0;
 #pragma unroll
         for (int i = 0; i < Width; i += 256) {
@@ -195,7 +254,7 @@ __device__ inline float expertDot(const void *data, const B *scales, const B *x,
         return warp(sum);
     }
 }
-template <bool Packed, bool Split = false, bool NV = false, bool GG = false>
+template <Format F, bool Split = false>
 __global__ void expertGate(Expert expert, int keep, const Task *tasks, B *mid, MatrixView shared = {},
                            const B *hidden = nullptr, B *out = nullptr, Partition part = {}) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -213,14 +272,14 @@ __global__ void expertGate(Expert expert, int keep, const Task *tasks, B *mid, M
     if (Split && id < part.begin)
         return;
     int width = Split ? part.width : Width;
-    int offset = (id - (Split ? part.begin : 0)) * 2 * width + row;
-    float a = expertDot<Packed, NV, GG>(expert.gu, expert.guScale, t.x, offset, expert.guType);
-    float u = expertDot<Packed, NV, GG>(expert.gu, expert.guScale, t.x, offset + width, expert.guType);
+    int slot = id - (Split ? part.begin : 0);
+    float a = expertDot<F>(expert, t.x, slot, 0, row, width);
+    float u = expertDot<F>(expert, t.x, slot, 1, row, width);
     if (!(threadIdx.x % 32))
         mid[(blockIdx.z * Routes + blockIdx.y) * Width + row + (Split ? part.col : 0)] =
             silu(roundB(a), roundB(u), true);
 }
-template <bool Packed, bool Split = false, bool NV = false, bool GG = false>
+template <Format F, bool Split = false>
 __global__ void expertDown(Expert expert, int keep, const Task *tasks, const B *mid, B *out,
                            Partition part = {}) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -230,8 +289,8 @@ __global__ void expertDown(Expert expert, int keep, const Task *tasks, const B *
     int pos = (blockIdx.z * Routes + blockIdx.y) * Width;
     if (Split && id < part.begin)
         return;
-    int wrow = (id - (Split ? part.begin : 0)) * (Split ? part.width : Width) + row;
-    float v = expertDot<Packed, NV, GG>(expert.down, expert.downScale, mid + pos, wrow, expert.downType);
+    int slot = id - (Split ? part.begin : 0), width = Split ? part.width : Width;
+    float v = expertDot<F>(expert, mid + pos, slot, 2, row, width);
     if (!(threadIdx.x % 32))
         out[pos + row + (Split ? part.col : 0)] = b(v);
 }

@@ -2,8 +2,7 @@
 #include "device.cuh"
 #include "quant_blocks.h"
 #include <cstring>
-#include <unistd.h>
-#include <cerrno>
+#include <fastllm_runtime/file.h>
 namespace hy {
 // NumPy PCG64(seed + 10007 * layer_id), compressed vocabulary of 92620.
 // These constants are part of the released tokenizer/checkpoint contract.
@@ -22,13 +21,28 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
         for (int j = 0; j < 8; ++j) {
             int h = (i - 1) * 8 + j;
             size_t row = mem.offset[h] + hash % mem.sizes[h];
-            if (mem.encoded) {
+            if (mem.rowBytes) {
+                alignas(16) Byte buffer[96 * sizeof(float)];
+                const Byte *p;
+                if (mem.mode == Engram::Disk) {
+                    require(
+                        flrt::io::readExact(mem.fd, buffer, mem.rowBytes, mem.fileOffset + row * mem.rowBytes),
+                        "Cannot read GGUF Engram vector");
+                    p = buffer;
+                } else
+                    p = mem.encoded + row * mem.rowBytes;
                 float scale = 1;
-                if (mem.rowScale) {
-                    uint32_t bits = uint32_t(mem.rowScale[row]) << 16;
+                if (mem.rowScale || mem.scaleFd >= 0) {
+                    B factor;
+                    if (mem.rowScale)
+                        factor = mem.rowScale[row];
+                    else
+                        require(flrt::io::readExact(mem.scaleFd, &factor, sizeof(B),
+                                                    mem.scaleOffset + row * sizeof(B)),
+                                "Cannot read GGUF Engram scale");
+                    uint32_t bits = uint32_t(factor) << 16;
                     std::memcpy(&scale, &bits, 4);
                 }
-                const Byte *p = mem.encoded + row * mem.rowBytes;
                 for (int k = 0; k < 96; ++k) {
                     float value =
                         (mem.tableType == 43 ? gg::e4m3(p[k]) : gg::element(p, mem.tableType, k)) * scale;
@@ -40,15 +54,9 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
                 auto idx = static_cast<uint32_t>(row);
                 std::memcpy(out + 2 * h, &idx, sizeof(idx));
             } else if (mem.mode == Engram::Disk) {
-                size_t bytes = 96 * sizeof(B), pos = 0;
-                auto *dst = reinterpret_cast<char *>(out + 96 * h);
-                while (pos < bytes) {
-                    ssize_t rc = pread(mem.fd, dst + pos, bytes - pos, mem.fileOffset + row * bytes + pos);
-                    if (rc < 0 && errno == EINTR)
-                        continue;
-                    require(rc > 0, "Cannot read Engram vector");
-                    pos += size_t(rc);
-                }
+                constexpr size_t bytes = 96 * sizeof(B);
+                require(flrt::io::readExact(mem.fd, out + 96 * h, bytes, mem.fileOffset + row * bytes),
+                        "Cannot read Engram vector");
             } else
                 std::memcpy(out + 96 * h, mem.embedding + row * 96, 96 * sizeof(B));
         }

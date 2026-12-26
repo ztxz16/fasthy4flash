@@ -4,6 +4,26 @@
 #include "kernel_support.cuh"
 
 namespace {
+void checkCommittedRoutes() {
+    constexpr int n = 5;
+    Buffer<int> counts(Experts), routes(Layers * n * Routes), tokens(n), pred(n);
+    RouteCounters c{};
+    c.layer[7] = counts.ptr;
+    for (int row = 0; row < n; ++row) {
+        tokens[row] = row;
+        for (int j = 0; j < Routes; ++j)
+            routes[(7 * n + row) * Routes + j] = row * Routes + j;
+    }
+    for (int accepted = 1; accepted <= n; ++accepted) {
+        for (int row = 0; row < n; ++row)
+            pred[row] = row == accepted - 1 ? -1 : row + 1;
+        GPU(cudaMemset(counts.ptr, 0, Experts * sizeof(int)));
+        commitRoutes<<<Layers, n * Routes>>>(c, routes.ptr, tokens.ptr, pred.ptr);
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i < Experts; ++i)
+            require(counts[i] == int(i < accepted * Routes), "Rejected route affected exchange");
+    }
+}
 void checkResidualDot() {
     constexpr int rows = 8, size = rows * 4 * Hidden;
     Buffer<B> y(rows * Hidden), shared(rows * Hidden), a(size), b(size), gamma(Hidden);
@@ -89,6 +109,18 @@ void checkParallelRoutes() {
     }
 }
 
+__global__ void checkQ4Dot(const Byte *matrix, const Task *tasks, int *mismatch) {
+    int row = blockIdx.x;
+    const B *x = tasks[row % 3].x;
+    unsigned offset = row * Width;
+    float ref = 0;
+    for (int j = threadIdx.x; j < Width; j += 32)
+        ref = fmaf(gg::element(matrix, 12, offset + j), f(x[j]), ref);
+    ref = warp(ref);
+    float actual = ggDotGPU<12>(matrix, x, row);
+    if (!threadIdx.x && __float_as_uint(ref) != __float_as_uint(actual))
+        atomicAdd(mismatch, 1);
+}
 void checkQuantizedExperts(int n, std::initializer_list<int> types) {
     constexpr int keep = 2;
     const int elems = n * Routes * Width;
@@ -101,8 +133,10 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < Routes; ++j)
             tasks[i].id[j] = (i + j) % Routes;
+        // Exercise BF16 inputs below the FP16 range in a full tile and its tail.
+        float scale = n == 67 && (i == 0 || i == n - 1) ? 0x1p-32f : 1.f;
         for (auto &v : tasks[i].x)
-            v = encodeB((int(rng() % 257) - 128) / 128.f);
+            v = encodeB((int(rng() % 257) - 128) * (scale / 128.f));
     }
     for (int type : types) {
         int bytes = gg::blockBytes(type);
@@ -163,6 +197,13 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
                     }
                 }
         }
+        if (type == 12) {
+            Buffer<int> mismatch(1);
+            mismatch[0] = 0;
+            checkQ4Dot<<<Width, 32>>>(data.ptr, tasks.ptr, mismatch.ptr);
+            GPU(cudaDeviceSynchronize());
+            require(!mismatch[0], "Q4_K decode changed the scalar dot product");
+        }
         Expert e{data.ptr, data.ptr + 2 * keep * size, nullptr, nullptr, type, type};
         GPU(cudaMemset(mid.ptr, 0, elems * 2));
         GPU(cudaMemset(ref.ptr, 0, elems * 2));
@@ -170,19 +211,80 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
         GPU(cudaMemset(refDown.ptr, 0, elems * 2));
         dim3 grid(Width / 8, Routes, n);
         if (type >= 0)
-            expertGate<false, false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
+            expertGate<Format::GGUF><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
         else
-            expertGate<false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
+            expertGate<Format::NVFP4><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
         group.quantized(nullptr, n, keep, e, tasks.ptr, mid.ptr, out.ptr);
         // The same W1 output feeds both W2 implementations.
         if (type >= 0)
-            expertDown<false, false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
+            expertDown<Format::GGUF><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
         else
-            expertDown<false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
+            expertDown<Format::NVFP4><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
         GPU(cudaDeviceSynchronize());
-        auto compare = [&](Buffer<B> &v, Buffer<B> &expected) {
+        // Keep only expert 1 and three 64-row stripes starting at a nonzero
+        // column. Exercise the partial paired W2 tile and both gate planes.
+        {
+            constexpr Partition part{1, 2, 64, 192};
+            const size_t pitch = type < 0 ? NvRowBytes * part.width : size / Width * part.width;
+            Buffer<Byte> stripe(3 * pitch);
+            Buffer<NvScale> scales(1);
+            for (int j = 0; j < 3; ++j) {
+                const Byte *src = data.ptr + (j == 2 ? 2 * keep + 1 : 2 + j) * size;
+                Byte *dst = stripe.ptr + j * pitch;
+                if (type < 0) {
+                    std::memcpy(dst, src + part.col * (Width / 2), part.width * (Width / 2));
+                    std::memcpy(dst + part.width * (Width / 2), src + Matrix / 2 + part.col * (Width / 16),
+                                part.width * (Width / 16));
+                    std::memcpy(&scales[0].v[j], src + Width * NvRowBytes, sizeof(float));
+                } else
+                    std::memcpy(dst, src + part.col * (size / Width), pitch);
+            }
+            Expert slice{stripe.ptr, stripe.ptr + 2 * pitch,         nullptr, nullptr, type,
+                         type,       type < 0 ? scales.ptr : nullptr};
+            Buffer<B> test(elems);
+            Buffer<int> identity(Experts);
+            for (int j = 0; j < Experts; ++j)
+                identity[j] = j;
+            auto check = [&](const B *expected) {
+                GPU(cudaDeviceSynchronize());
+                for (int i = 0; i < n * Routes; ++i) {
+                    bool live = tasks[i / Routes].id[i % Routes] == 1;
+                    for (int j = 0; j < Width; ++j) {
+                        int index = i * Width + j;
+                        bool active = live && j >= part.col && j < part.col + part.width;
+                        require(test[index] == (active ? expected[index] : B(0xabab)),
+                                "Quantized shard changed output");
+                    }
+                }
+            };
+            dim3 shardGrid(part.width / 8, Routes, n);
+            for (bool gatePhase : {true, false}) {
+                GPU(cudaMemset(test.ptr, 0xab, elems * sizeof(B)));
+                group.quantizedPhase(nullptr, n, part, slice, tasks.ptr, gatePhase ? test.ptr : mid.ptr,
+                                     test.ptr, gatePhase, identity.ptr);
+                check(gatePhase ? mid.ptr : out.ptr);
+                GPU(cudaMemset(test.ptr, 0xab, elems * sizeof(B)));
+                auto decode = [&](auto tag) {
+                    constexpr Format format = decltype(tag)::value;
+                    if (gatePhase)
+                        expertGate<format, true><<<shardGrid, 256>>>(slice, part.end, tasks.ptr, test.ptr, {},
+                                                                     nullptr, nullptr, part);
+                    else
+                        expertDown<format, true>
+                            <<<shardGrid, 256>>>(slice, part.end, tasks.ptr, mid.ptr, test.ptr, part);
+                };
+                if (type < 0)
+                    decode(std::integral_constant<Format, Format::NVFP4>{});
+                else
+                    decode(std::integral_constant<Format, Format::GGUF>{});
+                check(gatePhase ? ref.ptr : refDown.ptr);
+            }
+        }
+        auto compare = [&](Buffer<B> &v, Buffer<B> &expected, int row = -1) {
             double error = 0, norm = 0;
-            for (int i = 0; i < elems; ++i) {
+            int first = row < 0 ? 0 : row * Routes * Width;
+            int end = row < 0 ? elems : first + Routes * Width;
+            for (int i = first; i < end; ++i) {
                 double value = readB(expected[i]), diff = readB(v[i]) - value;
                 error += diff * diff;
                 norm += value * value;
@@ -190,6 +292,12 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
             return std::sqrt(error / norm);
         };
         double gate = compare(mid, ref), down = compare(out, refDown);
+        // A global norm is insensitive to losing the two smallest rows.
+        if (n == 67) {
+            for (int row : {0, n - 1})
+                require(compare(mid, ref, row) < 0.001 && compare(out, refDown, row) < 0.001,
+                        "Quantized projection lost small BF16 inputs");
+        }
         {
             // Remapping cold IDs must preserve the route slots across W1
             // and W2, including launches with more padding than live rows.
@@ -275,8 +383,8 @@ void checkExperts() {
     }
     Expert e{data.ptr, data.ptr + count * Matrix, scales.ptr, scales.ptr + 2 * count * Width * Groups};
     auto grid = dim3(Width / 8, Routes, rows);
-    expertGate<true><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr);
-    expertDown<true><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr, y.ptr);
+    expertGate<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr);
+    expertDown<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr, y.ptr);
     GPU(cudaDeviceSynchronize());
     auto scalar = [&](int row, const B *x) {
         float dot = 0;
@@ -334,8 +442,8 @@ void checkExperts() {
             batchTasks[t].id[j] = (j + t) % Routes;
     }
     auto batches = dim3(Width / 8, Routes, batch);
-    expertGate<true><<<batches, 256>>>(e, count, batchTasks.ptr, intermediate.ptr);
-    expertDown<true><<<batches, 256>>>(e, count, batchTasks.ptr, intermediate.ptr, reference.ptr);
+    expertGate<Format::Int4><<<batches, 256>>>(e, count, batchTasks.ptr, intermediate.ptr);
+    expertDown<Format::Int4><<<batches, 256>>>(e, count, batchTasks.ptr, intermediate.ptr, reference.ptr);
     Grouped{slots.ptr, tiles.ptr, total.ptr}.launch<true, 1>(nullptr, batch, count, e, batchTasks.ptr,
                                                              intermediate.ptr, grouped.ptr);
     GPU(cudaDeviceSynchronize());
@@ -490,6 +598,7 @@ void checkRouter() {
 } // namespace
 
 void testExperts() {
+    checkCommittedRoutes();
     checkHyperDot();
     checkResidualDot();
     checkParallelRoutes();

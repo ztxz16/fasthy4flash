@@ -387,6 +387,20 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
             emit(std::string_view(out.text).substr(sent), false, nullptr);
         sent = out.text.size();
     };
+    std::function<bool(int)> mayStop;
+    if (opt.exchange && opt.dfly && (!r.ignoreEos || !r.tools.functions.empty() || !r.stop.empty())) {
+        mayStop = [&](int token) {
+            if ((!r.ignoreEos && token == chat::EndTurn) ||
+                (!r.tools.functions.empty() && token == chat::CallsEnd))
+                return true;
+            // Stop strings can cross token boundaries. A token containing
+            // their last byte is a conservative end for this verification.
+            for (const auto &end : r.stop)
+                if (end.empty() || tok.piece(token).find(end.back()) != std::string_view::npos)
+                    return true;
+            return false;
+        };
+    }
     int block[8], n = 0, pos = 0;
     for (int i = 0; i < r.maxTokens; ++i) {
         if (i) {
@@ -399,7 +413,7 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
                 double start = now(), draftTime = 0;
                 if (useDraft)
                     n = slot.exclusive([&](Engine &engine) {
-                        return engine.speculate(id, r.maxTokens - i, block, drafts, &draftTime);
+                        return engine.speculate(id, r.maxTokens - i, block, drafts, &draftTime, mayStop);
                     });
                 else {
                     block[0] = sample.choose(r, slot.decode(id, logits), tok, out);

@@ -211,21 +211,27 @@ struct GGWeights {
                Experts;
     }
     size_t tableOffset = 0;
-    template <class Copy> void memory(Memory &e, int rows, Engram mode, Copy copy) {
+    template <class Copy, class Open> void memory(Memory &e, int rows, Engram mode, Copy copy, Open open) {
         size_t start = tableOffset;
         auto &v = manifest.get("per_layer_token_embd.weight");
         require(start + rows <= v.dims[1], "Bad GGUF Engram layout");
         bool mapped = mode == Engram::Mmap;
         e.tableType = v.type;
         e.rowBytes = int(v.bytes / v.dims[1]);
-        e.encoded = copy(
-            Tensor{
-                ptr(v) + e.rowBytes * start, "GGUF", {rows, 96}, size_t(rows) * e.rowBytes, &files.at(v.file)},
-            0, mapped);
+        require(e.rowBytes > 0 && size_t(e.rowBytes) <= 96 * sizeof(float), "Invalid GGUF Engram row size");
+        Tensor table{
+            ptr(v) + e.rowBytes * start, "GGUF", {rows, 96}, size_t(rows) * e.rowBytes, &files.at(v.file)};
+        if (mode == Engram::Disk)
+            open(table, e.fd, e.fileOffset);
+        else
+            e.encoded = copy(table, 0, mapped);
         if (!manifest.scales.empty()) {
             auto &scales = files.at(manifest.scales);
-            e.rowScale = reinterpret_cast<const B *>(
-                copy(Tensor{scales.data + 2 * start, "BF16", {rows}, size_t(rows) * 2, &scales}, 0, mapped));
+            Tensor t{scales.data + 2 * start, "BF16", {rows}, size_t(rows) * 2, &scales};
+            if (mode == Engram::Disk)
+                open(t, e.scaleFd, e.scaleOffset);
+            else
+                e.rowScale = reinterpret_cast<const B *>(copy(t, 0, mapped));
         }
         e.lookup = manifest.lookup.data();
         e.mode = mode;

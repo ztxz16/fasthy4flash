@@ -107,6 +107,8 @@ struct Engine::Impl {
     Dispatch dispatch[Layers]{};
     DecodeSignals *signals = nullptr;
     bool capturingDecode = false;
+    int *candidateRoutes = nullptr;
+    RouteCounters routeCounters;
     Stripes stripes;
     Resources res;
     std::unique_ptr<DecodeService> service;
@@ -354,9 +356,20 @@ struct Engine::Impl {
         if (!resident)
             owned = std::make_unique<Store>(path, opts, first, end);
         store = resident ? resident : owned.get();
+        if (store->model.format == Format::NVFP4)
+            for (auto &r : stripes.ranks) {
+                GPU(cudaSetDevice(r->device));
+                r->nv = r->alloc<NvScale>(Experts);
+                GPU(cudaSetDevice(device));
+            }
         if (opts.fastPrefill && initProjection(device)) {
             mm.fusedW8 = store->projectionScalesFit;
             mm.splitKV = true;
+        }
+        if (o.exchange && o.dfly && store->stats.hostLayers) {
+            candidateRoutes = res.allocate<int>(Layers * MaxVerifyRows * Routes);
+            for (int i = first; i < end; ++i)
+                routeCounters.layer[i] = store->model.layers[i].counts;
         }
         if (store->stats.hostLayers) {
             team = std::make_unique<HostTeam>(
@@ -371,8 +384,7 @@ struct Engine::Impl {
         int mapped = 0;
         if (team)
             GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device));
-        if (mapped && o.graph && o.batch == 1 && o.tp == 1 && o.pp == 1 && o.dp == 1 && !o.disk &&
-            !o.exchange) {
+        if (mapped && o.graph && o.batch == 1 && o.pp == 1 && o.dp == 1 && !o.disk) {
             signals = res.allocate<DecodeSignals>(1, true);
             service = std::make_unique<DecodeService>(signals, dispatch);
         }
@@ -380,7 +392,7 @@ struct Engine::Impl {
         // for a bounded, per-layer window of heavily used CPU experts.
         bool canStage = mapped && opts.fastPrefill &&
                         (store->model.format == Format::NVFP4 || store->model.format == Format::GGUF) &&
-                        opts.pp == 1 && opts.dp == 1 && opts.tp == 1;
+                        opts.pp == 1 && opts.dp == 1;
         size_t stageSize = 0;
         B *hostSum = nullptr;
         for (int i = first; i < end; ++i) {
@@ -598,14 +610,25 @@ struct Engine::Impl {
         }
         mm.run(n, {l.down, gu, shared});
     }
-    template <bool Packed, bool NV = false, bool GG = false> void expertGPU(const Layer &l, int n) {
+    template <Format F> void expertGPU(const Layer &l, int n) {
+        bool tiled = n >= 32 && opts.fastPrefill;
+        if (opts.tp > 1) {
+            stripes.run<F>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1);
+            return;
+        }
+        if (tiled) {
+            if constexpr (F == Format::GGUF || F == Format::NVFP4)
+                group.quantized(s, n, l.resident, l.experts, packets, mid, gpuOut);
+            else
+                group.run(s, n, l.resident, l.experts, packets, mid, gpuOut, F == Format::Int4);
+            return;
+        }
         dim3 grid(Width / 8, Routes, n);
         dim3 first = grid;
         if (n <= 8)
             first.y += 2;
-        expertGate<Packed, false, NV, GG>
-            <<<first, 256, 0, s>>>(l.experts, l.resident, packets, mid, l.down, gu, shared);
-        expertDown<Packed, false, NV, GG><<<grid, 256, 0, s>>>(l.experts, l.resident, packets, mid, gpuOut);
+        expertGate<F><<<first, 256, 0, s>>>(l.experts, l.resident, packets, mid, l.down, gu, shared);
+        expertDown<F><<<grid, 256, 0, s>>>(l.experts, l.resident, packets, mid, gpuOut);
     }
     void moe(const Layer &l, int i, int n, Lookahead *ahead) {
         // With mapped CPU dispatch, publish the routes before completing
@@ -626,8 +649,9 @@ struct Engine::Impl {
                              sizeof(Task) / sizeof(B), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
             topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, true);
         } else
-            routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(l.router, l.in, x, scores, packets, l.gate, l.up, gu,
-                                                       counters, l.bias, l.map, l.counts);
+            routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(
+                l.router, l.in, x, scores, packets, l.gate, l.up, gu, counters, l.bias, l.map, l.counts,
+                verifying && l.map ? candidateRoutes + i * n * Routes : nullptr);
         int kstage = dispatch[i].staged(n);
         auto map = kstage ? reinterpret_cast<int *>(cpuOut) : nullptr;
         bool hostSum = dispatch[i].compact(n);
@@ -661,25 +685,20 @@ struct Engine::Impl {
         if (!fuse)
             dense(l, n);
         if (l.resident) {
-            bool packed = store->model.format == Format::Int4;
-            bool tiled = n >= 32 && opts.fastPrefill;
-            if (opts.tp > 1) {
-                if (packed)
-                    stripes.run<true>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1);
-                else
-                    stripes.run<false>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1);
-            } else if (tiled && (store->model.format == Format::GGUF || store->model.format == Format::NVFP4)) {
-                group.quantized(s, n, l.resident, l.experts, packets, mid, gpuOut);
-            } else if (store->model.format == Format::GGUF) {
-                expertGPU<false, false, true>(l, n);
-            } else if (store->model.format == Format::NVFP4) {
-                expertGPU<false, true>(l, n);
-            } else if (tiled) {
-                group.run(s, n, l.resident, l.experts, packets, mid, gpuOut, packed);
-            } else if (packed)
-                expertGPU<true>(l, n);
-            else
-                expertGPU<false>(l, n);
+            switch (store->model.format) {
+            case Format::Int4:
+                expertGPU<Format::Int4>(l, n);
+                break;
+            case Format::BF16:
+                expertGPU<Format::BF16>(l, n);
+                break;
+            case Format::NVFP4:
+                expertGPU<Format::NVFP4>(l, n);
+                break;
+            case Format::GGUF:
+                expertGPU<Format::GGUF>(l, n);
+                break;
+            }
         }
         // Reuse the resident route scratch after its W2 finishes. The
         // original slot numbers keep both writes to gpuOut disjoint.
@@ -769,6 +788,8 @@ struct Engine::Impl {
             else
                 head<<<Vocab / 8, 256, 0, s>>>(m.head, x + (n - 1) * Hidden, logits);
             argmax<<<rows, 1024, 0, s>>>(logits, result);
+            if (verifying && candidateRoutes)
+                commitRoutes<<<Layers, n * Routes, 0, s>>>(routeCounters, candidateRoutes, input + 1, result);
             GPU(cudaMemcpyAsync(answer, result, rows * sizeof(int), cudaMemcpyDeviceToHost, s));
         }
         GPU(cudaGetLastError());
@@ -934,7 +955,8 @@ struct Engine::Impl {
             next->seal();
         GPU(cudaSetDevice(device));
     }
-    int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds) {
+    int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
+                  const std::function<bool(int)> &mayStop) {
         auto &used = seq().used;
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
@@ -951,10 +973,16 @@ struct Engine::Impl {
         else
             propose();
         GPU(cudaStreamSynchronize(s));
+        // Never verify across a placement change. The next token must
+        // see the same CPU/GPU owners as in a one-row greedy step.
+        if (opts.exchange)
+            limit = std::min(limit, store->exchangeWindow());
         int block[8] = {anchor};
         proposed = 0;
         while (proposed < width && proposed + 1 < limit && hostConfidence[proposed] >= opts.confidence &&
                unsigned(predictions[proposed]) < Vocab) {
+            if (mayStop && mayStop(predictions[proposed]))
+                break;
             block[proposed + 1] = predictions[proposed];
             ++proposed;
         }
@@ -974,6 +1002,8 @@ struct Engine::Impl {
             out[count] = answer[count];
             ++count;
         } while (count <= proposed && answer[count - 1] == block[count]);
+        if (opts.exchange && proposed)
+            store->update(count);
         store->stats.draft += proposed;
         store->stats.accepted += count - 1;
         used = before + count;
@@ -1041,7 +1071,7 @@ struct Engine::Impl {
                     GPU(cudaMemcpyAsync(batchLogits[t], logits + t * Vocab, sizeof(float) * Vocab,
                                         cudaMemcpyDeviceToHost, s));
         GPU(cudaStreamSynchronize(s));
-        if (opts.exchange)
+        if (opts.exchange && !verifying)
             store->update(n);
         if (batching || verifying || (n == 1 && seq().used > 0))
             store->stats.lastBatch = batching ? n : 1;
@@ -1084,7 +1114,7 @@ Engine::Engine(const std::string &dir, Options opts, Store *resident) {
     require(opts.dp >= 1 && opts.dp <= opts.batch && opts.tp % opts.dp == 0 &&
                 (opts.dp == 1 || (opts.gpu && opts.ep == opts.tp && !opts.kvmem)),
             "DP requires GPU experts, full EP, batch >= DP, DP dividing TP and KVMem off");
-    require(opts.tp == 1 || (opts.pp == 1 && !opts.exchange), "TP cannot combine with PP or dynamic exchange");
+    require(opts.tp == 1 || opts.pp == 1, "TP cannot combine with PP");
     require(opts.deviceCache.empty() || opts.deviceCache.size() == size_t(std::max(opts.pp, opts.tp)),
             "Expected one expert budget per device");
     for (auto cap : opts.deviceCache)
@@ -1097,8 +1127,8 @@ Engine::Engine(const std::string &dir, Options opts, Store *resident) {
     require(opts.ssdCache >= 0 && opts.ssdCache <= 2048, "Invalid SSD cache size");
     require(!opts.ssdCache || (opts.disk && !opts.gpu && !opts.exchange && opts.pp == 1 && opts.tp == 1),
             "SSD cache requires single GPU, --disk and no exchange");
-    require(!opts.spread || (!opts.disk && !opts.gpu && !opts.exchange && opts.pp == 1 && opts.tp == 1),
-            "--spread requires fixed single-device CPU/GPU placement");
+    require(!opts.spread || (!opts.disk && !opts.gpu && !opts.exchange && opts.pp == 1),
+            "--spread requires static CPU/GPU placement without PP or disk experts");
     require(!opts.exchange || (!opts.disk && !opts.gpu),
             "Exclusive exchange requires writable CPU expert storage");
     require(opts.batch >= 1 && opts.batch <= 8 && opts.batch <= std::min(opts.context, opts.chunk),
@@ -1238,7 +1268,11 @@ void Engine::rewind(int length) {
     }
 }
 int Engine::speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds) {
-    return p->speculate(anchor, limit, out, proposed, draftSeconds);
+    return p->speculate(anchor, limit, out, proposed, draftSeconds, {});
+}
+int Engine::speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
+                      const std::function<bool(int)> &mayStop) {
+    return p->speculate(anchor, limit, out, proposed, draftSeconds, mayStop);
 }
 int Engine::append(const int *ids, int count, float *logits) {
     require(ids && count > 0 && count <= p->opts.context - p->seq().used, "Input exceeds context");

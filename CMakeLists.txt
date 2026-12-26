@@ -166,6 +166,8 @@ if(BUILD_TESTING)
     add_test(NAME launch COMMAND launch_test)
     add_executable(grouped_test tests/kernels.cu tests/test_attention.cu tests/test_projection.cu
         tests/test_mla.cu tests/test_index.cu)
+    add_executable(exchange_test tests/exchange.cpp)
+    target_link_libraries(exchange_test PRIVATE hy_support)
     add_executable(pipeline_test tests/pipeline.cpp)
     target_link_libraries(pipeline_test PRIVATE hy4_engine)
     add_executable(hy_probe bench/probe.cpp)

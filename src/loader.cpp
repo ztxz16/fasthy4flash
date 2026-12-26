@@ -252,8 +252,7 @@ class Readers {
         if (fd >= 0)
             close(fd);
     }
-    void read(void *out, const Tensor &t, size_t pos, size_t n, size_t tile = 0, DenseEncoder *pack = nullptr,
-              size_t interleave = 0) {
+    size_t position(const Tensor &t) {
         if (active != t.file) {
             if (fd >= 0)
                 close(fd);
@@ -261,7 +260,15 @@ class Readers {
             fd = t.file->reopen();
             active = t.file;
         }
-        const size_t from = size_t(t.data - t.file->data) + pos;
+        return size_t(t.data - t.file->data);
+    }
+    void direct(void *out, const Tensor &t) {
+        size_t pos = position(t);
+        require(flrt::io::readExact(fd, out, t.bytes, pos), "Cannot read expert");
+    }
+    void read(void *out, const Tensor &t, size_t pos, size_t n, size_t tile = 0, DenseEncoder *pack = nullptr,
+              size_t interleave = 0) {
+        const size_t from = position(t) + pos;
         if (!pack && n < (512u << 10)) {
             require(flrt::io::readExact(fd, out, n, from), "Cannot read weight");
             return;
@@ -321,23 +328,117 @@ class Transfers {
                                 slot.stream));
         }
     }
-    // Convert the on-disk [projection, expert, row] order to the
-    // runtime [expert, projection, row] order without a full layer copy.
-    void experts(Byte *gpu, Byte *cpu, const Tensor &t, size_t bytes, int keep, bool gate) {
-        size_t limit = Window / bytes;
-        require(limit > 0, "Oversized expert matrix");
-        for (size_t id = 0; id < size_t(keep); id += limit) {
-            size_t count = std::min(limit, keep - id);
-            auto buf = upload.acquire(bytes * count);
-            readers.read(buf.data, t, id * bytes, bytes * count);
-            size_t pitch = gate ? 2 * bytes : bytes;
-            GPU(cudaMemcpy2DAsync(gpu + id * pitch, pitch, buf.data, bytes, bytes, count,
-                                  cudaMemcpyHostToDevice, buf.stream));
+    using Destinations = std::array<Byte *, 8>;
+    // The source contains a window of matrices. Each rank takes its
+    // contiguous output rows, with interleaved gate/up at the destination.
+    static void stripes(const std::vector<Shard> &ranks, const Destinations &dst, const char *src, size_t pitch,
+                        int first, int count, int planes, int step = 1, int index = 0, bool nv = false) {
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            auto p = ranks[r].part;
+            int lo = std::max(first, p.begin * planes);
+            int hi = std::min(first + count, p.end * planes);
+            if (hi <= lo)
+                continue;
+            auto from = src + (lo - first) * pitch;
+            size_t bytes = nv ? NvRowBytes : pitch / Width;
+            size_t stripe = bytes * p.width;
+            auto to = dst[r] + ((lo - p.begin * planes) * step + index) * stripe;
+            GPU(cudaSetDevice(r));
+            // Finish all reads before handing the window back to the loader.
+            auto copy = [&](size_t row, size_t before) {
+                auto rc =
+                    cudaMemcpy2D(to + before * p.width, stripe * step, from + before * Width + p.col * row,
+                                 pitch, p.width * row, hi - lo, cudaMemcpyHostToDevice);
+                if (rc != cudaSuccess) {
+                    cudaSetDevice(0);
+                    GPU(rc);
+                }
+            };
+            if (nv) {
+                copy(Width / 2, 0);
+                copy(Width / 16, Width / 2);
+            } else
+                copy(bytes, 0);
+            GPU(cudaSetDevice(0));
+        }
+    }
+    void shards(const Tensor &t, int keep, int planes, const std::vector<Shard> &ranks, const Destinations &dst,
+                int step = 1, int index = 0) {
+        size_t pitch = t.bytes / (Experts * planes);
+        int limit = Window / pitch;
+        require(limit > 0, "Oversized projection");
+        for (int first = 0; first < keep * planes; first += limit) {
+            int count = std::min(keep * planes - first, limit);
+            auto slot = upload.acquire(count * pitch);
+            readers.read(slot.data, t, first * pitch, count * pitch);
+            stripes(ranks, dst, slot.data, pitch, first, count, planes, step, index);
+        }
+    }
+    void gguf(const Tensor &t, int keep, int planes, int index, Byte *cpu, const std::vector<Shard> &ranks,
+              const Destinations &dst) {
+        size_t bytes = t.bytes / Experts;
+        if (!ranks.empty())
+            shards(t, keep, 1, ranks, dst, planes, index);
+        else if (keep) {
+            size_t limit = Window / bytes;
+            require(limit > 0, "Oversized expert matrix");
+            for (size_t id = 0; id < size_t(keep); id += limit) {
+                size_t count = std::min(limit, keep - id);
+                auto buf = upload.acquire(bytes * count);
+                readers.read(buf.data, t, id * bytes, bytes * count);
+                size_t pitch = planes * bytes;
+                GPU(cudaMemcpy2DAsync(dst[0] + id * pitch + index * bytes, pitch, buf.data, bytes, bytes, count,
+                                      cudaMemcpyHostToDevice, buf.stream));
+            }
         }
         if (keep < Experts) {
             size_t tile = bytes / Width * HostTile;
-            readers.read(cpu, t, keep * bytes, (Experts - keep) * bytes, tile, nullptr, gate ? bytes : 0);
+            readers.read(cpu + index * bytes, t, keep * bytes, (Experts - keep) * bytes, tile, nullptr,
+                         planes == 2 ? bytes : 0);
         }
+    }
+    // Each NVFP4 expert has three separately named tensors per projection.
+    // Read only the resident window or the final cold slot. Never fault the
+    // whole checkpoint into the process to extract the packed weights.
+    void nv(IndexFiles &files, const string &prefix, int keep, int planes, Byte *cpu,
+            const std::vector<Shard> &ranks, const Destinations &dst, std::vector<NvScale> &scales) {
+        size_t unit = planes * NvMatrix;
+        auto fill = [&](int id, Byte *dest) {
+            for (int j = 0; j < planes; ++j) {
+                int plane = planes == 1 ? 2 : j;
+                string key = prefix + to_string(id) +
+                             (plane == 2 ? ".down_proj."
+                              : plane    ? ".up_proj."
+                                         : ".gate_proj.");
+                auto &w = files.get(key + "weight", "U8", {Width, Width / 2});
+                auto &sc = files.get(key + "weight_scale", "F8_E4M3", {Width, Width / 16});
+                auto &sc2 = files.get(key + "weight_scale_2", "F32", {});
+                float global;
+                readers.direct(dest, w);
+                readers.direct(dest + w.bytes, sc);
+                readers.direct(&global, sc2);
+                require(std::isfinite(global) && global > 0, "Invalid NVFP4 multiplier");
+                if (!ranks.empty() && id < keep)
+                    scales[id].v[plane] = global;
+                else
+                    std::memcpy(dest + w.bytes + sc.bytes, &global, sizeof(global));
+                dest += NvMatrix;
+            }
+        };
+        int limit = Window / unit;
+        for (int first = 0; first < keep; first += limit) {
+            int count = std::min(keep - first, limit);
+            auto slot = upload.acquire(count * unit);
+            for (int j = 0; j < count; ++j)
+                fill(first + j, reinterpret_cast<Byte *>(slot.data) + j * unit);
+            if (ranks.empty())
+                GPU(cudaMemcpyAsync(dst[0] + first * unit, slot.data, count * unit, cudaMemcpyHostToDevice,
+                                    slot.stream));
+            else
+                stripes(ranks, dst, slot.data, NvMatrix, first * planes, count * planes, planes, 1, 0, true);
+        }
+        for (int id = keep; id < Experts; ++id)
+            fill(id, cpu + (id - keep) * unit);
     }
     void finish() { upload.finish(); }
     void encode(DenseEncoder &pack, const Tensor &t) { readers.read(nullptr, t, 0, t.bytes, 0, &pack); }
@@ -444,13 +545,12 @@ Store::Store(const string &dir, const Options &o, int first, int end)
         const auto &q = field(config, "quantization");
         require(!quant && text(field(q, "quant_algo")) == "NVFP4" && integer(field(q, "group_size")) == 16,
                 "Expected ModelOpt NVFP4 group size 16");
-        require(!o.disk && !o.exchange && o.tp == 1, "NVFP4 supports static GPU/CPU expert placement and PP");
+        require(!o.disk, "NVFP4 requires in-memory CPU experts");
     }
     auto *gguf = files.gguf.get();
     if (gguf)
-        require(!o.disk && !o.exchange && o.tp == 1 && o.pp == 1 && !o.vision && o.engram != Engram::Cuda &&
-                    o.engram != Engram::Disk,
-                "GGUF requires a single GPU, static CPU/GPU placement, CPU or mapped Engram and no vision");
+        require(!o.disk && o.pp == 1 && !o.vision && o.engram != Engram::Cuda,
+                "GGUF does not support PP, disk experts, GPU Engram or vision");
     require(o.draftModel.empty() || (gguf && o.dfly), "--draft-model requires GGUF and --dfly 1..7");
     if (o.dfly && gguf)
         gguf->loadDraft(o.draftModel.empty() ? gguf->manifest.findDraft(dir) : Path(o.draftModel));
@@ -491,6 +591,12 @@ Store::Store(const string &dir, const Options &o, int first, int end)
         auto &b = mem->host.emplace_back(std::make_unique<HostArena>(bytes));
         transfers.host(b->base, t, offset, o.threads, tileBytes);
         return b->base;
+    };
+    auto diskTable = [&](const Tensor &t, int &fd, size_t &offset) {
+        mem->openFiles.emplace_back(-1);
+        fd = mem->openFiles.back() = t.file->reopen();
+        offset = t.data - t.file->data;
+        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     };
     auto bf = [&](const string &k, int n) { return static_cast<const B *>(device(files.get(k, "BF16", {n}))); };
     auto fp = [&](const string &k, int n, int w = 0) {
@@ -622,8 +728,8 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             }
             e.gamma = bf(b + "unified_pre_gamma", Hidden);
             if (gguf) {
-                gguf->memory(e, total, o.engram, host);
-                stats.tableBytes += size_t(total) * (e.rowBytes + (e.rowScale ? 2 : 0));
+                gguf->memory(e, total, o.engram, host, diskTable);
+                stats.tableBytes += size_t(total) * (e.rowBytes + (e.rowScale || e.scaleFd >= 0 ? 2 : 0));
                 continue;
             }
             e.lookup =
@@ -632,13 +738,9 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             e.mode = o.engram;
             if (o.engram == Engram::Cuda)
                 e.embedding = static_cast<const B *>(device(table));
-            else if (o.engram == Engram::Disk) {
-                e.fd = -1;
-                mem->openFiles.emplace_back(-1);
-                e.fd = mem->openFiles.back() = table.file->reopen();
-                e.fileOffset = table.data - table.file->data;
-                posix_fadvise(e.fd, 0, 0, POSIX_FADV_RANDOM);
-            } else
+            else if (o.engram == Engram::Disk)
+                diskTable(table, e.fd, e.fileOffset);
+            else
                 e.embedding = reinterpret_cast<const B *>(host(table, 0, o.engram == Engram::Mmap));
             stats.tableBytes += table.bytes;
         }
@@ -740,9 +842,14 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     size_t free = 0, total = 0;
     GPU(cudaMemGetInfo(&free, &total));
     constexpr size_t GiB = 1ul << 30;
-    const size_t stride = gguf ? 0 : expertBytes(model.format);
-    if (gguf)
+    const size_t fixedStride = gguf ? 0 : expertBytes(model.format);
+    if (gguf) {
         std::vector<uint32_t>().swap(gguf->temp);
+        // The dense projections are resident. Release their file pages
+        // before allocating the cold expert partition. Engram is read on demand.
+        for (auto &[_, m] : files.files)
+            madvise(const_cast<Byte *>(m.data), m.bytes, MADV_DONTNEED);
+    }
     size_t draftBytes = stats.deviceBytes - targetBytes;
     auto allowance = [&](double limit, size_t avail, size_t draft) {
         if (limit < 0)
@@ -752,13 +859,12 @@ Store::Store(const string &dir, const Options &o, int first, int end)
         return proposed - draft;
     };
     size_t budget = allowance(o.cache, free, draftBytes);
-    PlacementPlan plan{o.tp, o.ep > 1, stride};
-    size_t expertCount = size_t(end - std::max(1, first)) * Experts;
+    PlacementPlan plan{o.tp, o.ep > 1, fixedStride};
     // GGUF may mix expert types across layers. Budget their actual sizes.
     auto expertBudget = [&](int stop) {
         size_t bytes = 0;
         for (int i = std::max(1, first); i < stop; ++i)
-            bytes += (gguf ? gguf->stride(i) : stride) * Experts;
+            bytes += (gguf ? gguf->stride(i) : fixedStride) * Experts;
         return bytes;
     };
     size_t allExperts = expertBudget(end);
@@ -772,11 +878,10 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             GPU(cudaMemGetInfo(&avail, &total));
             double request = o.deviceCache.empty() ? o.cache : o.deviceCache[rank];
             size_t bytes = allowance(request, avail, rank ? 0 : draftBytes);
-            size_t maxUnits = (Experts + o.tp - 1) / o.tp * (Layers - 1);
             if (o.gpu)
-                bytes = o.ep > 1 ? maxUnits * stride : expertCount * stride / o.tp;
-            require(std::min(bytes, expertCount * stride) <= avail, "Expert budget exceeds rank memory");
-            plan.free[rank] = std::min(bytes, expertCount * stride);
+                bytes = allExperts / o.tp;
+            require(std::min(bytes, allExperts) <= avail, "Expert budget exceeds rank memory");
+            plan.free[rank] = std::min(bytes, allExperts);
             budget += plan.free[rank];
         }
         GPU(cudaSetDevice(0));
@@ -792,18 +897,20 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     size_t remaining = allExperts / Experts;
     for (int i = firstExpert; i < end; i++) {
         Layer &layer = model.layers[i];
-        const size_t stride = gguf ? gguf->stride(i) : expertBytes(model.format);
+        const size_t stride = gguf ? gguf->stride(i) : fixedStride;
         int keep = std::min<size_t>(Experts, budget / ((spread && i >= lastDense) ? remaining : stride));
         remaining -= stride;
-        if (o.tp > 1)
+        if (o.tp > 1) {
+            plan.stride = stride;
             keep = plan.split(keep, layer.ranks);
+        }
         require(keep == Experts || (!o.gpu && i >= lastDense),
                 "Not enough aligned slices to hold GPU-only layers");
         budget -= stride * keep;
         layer.resident = keep;
         if (o.exchange && keep > 0 && keep < Experts) {
             auto &hot = mem->hot.emplace_back(std::make_unique<HotSet>(i, keep));
-            mem->transit.resize(stride);
+            mem->transit.resize(std::max(mem->transit.size(), stride));
             Tensor map{
                 reinterpret_cast<const Byte *>(hot->physical.data()), "I32", {Experts}, Experts * sizeof(int)};
             Tensor counts{
@@ -812,6 +919,29 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             layer.counts = static_cast<int *>(const_cast<void *>(device(counts)));
         }
         auto prefix = "model.layers." + to_string(i) + ".mlp.experts.";
+        auto allocateShards = [&](int planes, size_t rowBytes, bool scale = false) {
+            Transfers::Destinations destinations{};
+            for (int r = 0; r < o.tp; ++r) {
+                auto &shard = layer.ranks[r];
+                auto &w = shard.weights;
+                auto p = shard.part;
+                if (p.begin == p.end)
+                    continue;
+                size_t bytes = rowBytes * p.width * planes * (p.end - p.begin);
+                GPU(cudaSetDevice(r));
+                auto &buf = mem->remote.emplace_back(r, nullptr).second;
+                auto rc = cudaMalloc(&buf, bytes);
+                GPU(cudaSetDevice(0));
+                GPU(rc);
+                destinations[r] = static_cast<Byte *>(buf);
+                if (scale)
+                    (planes == 1 ? w.downScale : w.guScale) = static_cast<const B *>(buf);
+                else
+                    (planes == 1 ? w.down : w.gu) = buf;
+                stats.deviceBytes += bytes;
+            }
+            return destinations;
+        };
         auto loadExpert = [&](string suffix, int n, bool scale = false) -> const void * {
             int k = scale ? Groups : quant ? Width / 8 : Width;
             auto &t = files.get(prefix + suffix +
@@ -837,112 +967,51 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             }
             if (o.tp == 1)
                 return keep ? device(t, 0, bytes) : nullptr;
-            size_t rowBytes = t.bytes / (Experts * n);
-            for (int r = 0; r < o.tp; ++r) {
-                auto &shard = layer.ranks[r];
-                auto &w = shard.weights;
-                auto p = shard.part;
-                if (p.begin == p.end)
-                    continue;
-                size_t pitch = rowBytes * Width;
-                size_t stripe = rowBytes * p.width;
-                size_t height = (p.end - p.begin) * (n / Width);
-                const auto *src = t.data + (size_t(p.begin) * n + p.col) * rowBytes;
-                GPU(cudaSetDevice(r));
-                auto &buf = mem->remote.emplace_back(r, nullptr).second;
-                GPU(cudaMalloc(&buf, stripe * height));
-                GPU(cudaMemcpy2D(buf, stripe, src, pitch, stripe, height, cudaMemcpyHostToDevice));
-                if (n == Width) {
-                    if (scale)
-                        w.downScale = static_cast<const B *>(buf);
-                    else
-                        w.down = buf;
-                } else {
-                    if (scale)
-                        w.guScale = static_cast<const B *>(buf);
-                    else
-                        w.gu = buf;
-                }
-                stats.deviceBytes += stripe * height;
-            }
-            GPU(cudaSetDevice(0));
+            auto destinations = allocateShards(n / Width, t.bytes / (Experts * n), scale);
+            transfers.shards(t, keep, n / Width, layer.ranks, destinations);
             return nullptr;
         };
-        if (gguf) {
-            auto pack = [&](bool gu, const void *&hot, const void *&cold) {
+        if (gguf || nv) {
+            std::vector<NvScale> scales(nv && o.tp > 1 ? keep : 0);
+            for (int planes : {2, 1}) {
+                bool gu = planes == 2;
                 auto base = "blk." + to_string(i) + ".ffn_";
-                auto &v = gguf->manifest.get(base + (gu ? "gate" : "down") + "_exps.weight");
-                auto &u = gguf->manifest.get(base + (gu ? "up" : "down") + "_exps.weight");
-                if (gu)
-                    layer.cold.guType = layer.experts.guType = v.type;
-                else
-                    layer.cold.downType = layer.experts.downType = v.type;
-                size_t bytes = v.bytes / Experts, unit = gu ? bytes * 2 : bytes;
-                Byte *gpu = nullptr;
-                if (keep) {
-                    mem->gpu.push_back(nullptr);
-                    GPU(cudaMalloc(&mem->gpu.back(), unit * keep));
-                    hot = gpu = static_cast<Byte *>(mem->gpu.back());
-                }
+                auto key = base + (gu ? "gate" : "down") + "_exps.weight";
+                size_t bytes = gguf ? gguf->manifest.get(key).bytes / Experts : NvMatrix;
+                size_t unit = planes * bytes;
+                Transfers::Destinations dst{};
+                if (o.tp > 1)
+                    dst = allocateShards(planes, nv ? NvRowBytes : bytes / Width);
+                else if (keep)
+                    (gu ? layer.experts.gu : layer.experts.down) = dst[0] = allocateDevice(keep * unit);
                 Byte *cpu = nullptr;
                 if (keep < Experts) {
-                    cpu = mem->host.emplace_back(std::make_unique<HostArena>((Experts - keep) * unit))->base;
-                    cold = cpu;
-                }
-                for (int part = 0; part < (gu ? 2 : 1); ++part) {
-                    auto &view = part ? u : v;
-                    Tensor t{gguf->ptr(view), "GGUF", {}, view.bytes, &files.files.at(view.file)};
-                    transfers.experts(gpu ? gpu + part * bytes : nullptr, cpu ? cpu + part * bytes : nullptr, t,
-                                      bytes, keep, gu);
-                }
-            };
-            pack(true, layer.experts.gu, layer.cold.gu);
-            pack(false, layer.experts.down, layer.cold.down);
-        } else if (nv) {
-            // Only a bounded upload tile is staged. The CPU and GPU own
-            // disjoint ranges, in the same order as the router IDs.
-            auto pack = [&](bool gu, const void *&hot, const void *&cold) {
-                int projections = gu ? 2 : 1;
-                size_t unit = projections * NvMatrix;
-                Byte *gpu = nullptr, *cpu = nullptr;
-                if (keep) {
-                    mem->gpu.push_back(nullptr);
-                    GPU(cudaMalloc(&mem->gpu.back(), keep * unit));
-                    gpu = static_cast<Byte *>(mem->gpu.back());
-                    hot = gpu;
-                }
-                if (keep < Experts) {
                     auto &buf = mem->host.emplace_back(std::make_unique<HostArena>((Experts - keep) * unit));
-                    cold = cpu = buf->base;
-                    transfers.placeNV(*buf, o.threads);
+                    (gu ? layer.cold.gu : layer.cold.down) = cpu = buf->base;
+                    if (nv)
+                        transfers.placeNV(*buf, o.threads);
                 }
-                constexpr int tile = 8;
-                std::vector<Byte> stage(std::min(keep, tile) * unit);
-                for (int id = 0; id < Experts; ++id) {
-                    Byte *dest = id < keep ? stage.data() + (id % tile) * unit : cpu + (id - keep) * unit;
-                    for (int j = 0; j < projections; ++j) {
-                        string key =
-                            prefix + to_string(id) + (gu ? (j ? ".up_proj." : ".gate_proj.") : ".down_proj.");
-                        auto &w = files.get(key + "weight", "U8", {Width, Width / 2});
-                        auto &sc = files.get(key + "weight_scale", "F8_E4M3", {Width, Width / 16});
-                        auto &sc2 = files.get(key + "weight_scale_2", "F32", {});
-                        float global;
-                        std::memcpy(&global, sc2.data, sizeof(global));
-                        require(std::isfinite(global) && global > 0, "Invalid NVFP4 multiplier");
-                        std::memcpy(dest, w.data, w.bytes);
-                        std::memcpy(dest + w.bytes, sc.data, sc.bytes);
-                        std::memcpy(dest + w.bytes + sc.bytes, &global, sizeof(global));
-                        dest += NvMatrix;
-                    }
-                    if (id < keep && (id % tile == tile - 1 || id == keep - 1)) {
-                        int start = id - id % tile;
-                        GPU(cudaMemcpy(gpu + start * unit, stage.data(), (id + 1 - start) * unit,
-                                       cudaMemcpyHostToDevice));
-                    }
+                if (nv) {
+                    transfers.nv(files, prefix, keep, planes, cpu, layer.ranks, dst, scales);
+                    continue;
                 }
-            };
-            pack(true, layer.experts.gu, layer.cold.gu);
-            pack(false, layer.experts.down, layer.cold.down);
+                auto type = gu ? &Expert::guType : &Expert::downType;
+                layer.cold.*type = layer.experts.*type = gguf->manifest.get(key).type;
+                for (auto &shard : layer.ranks)
+                    shard.weights.*type = layer.cold.*type;
+                for (int j = 0; j < planes; ++j) {
+                    auto &v = gguf->manifest.get(j ? base + "up_exps.weight" : key);
+                    Tensor t{gguf->ptr(v), "GGUF", {}, v.bytes, &files.files.at(v.file)};
+                    transfers.gguf(t, keep, planes, j, cpu, layer.ranks, dst);
+                }
+            }
+            if (!scales.empty()) {
+                auto *table = reinterpret_cast<NvScale *>(allocateDevice(keep * sizeof(NvScale)));
+                GPU(cudaMemcpy(table, scales.data(), keep * sizeof(NvScale), cudaMemcpyHostToDevice));
+                layer.experts.nv = table;
+                for (auto &shard : layer.ranks)
+                    shard.weights.nv = table + shard.part.begin;
+            }
         } else {
             layer.experts.gu = loadExpert("gate_up_proj", 2 * Width);
             layer.experts.down = loadExpert("down_proj", Width);
@@ -951,8 +1020,6 @@ Store::Store(const string &dir, const Options &o, int first, int end)
                 layer.experts.downScale = static_cast<const B *>(loadExpert("down_proj", Width, true));
             }
         }
-        if (gguf || nv)
-            stats.deviceBytes += stride * keep;
         stats.expertBytes += stride * keep;
         stats.hostBytes += (Experts - keep) * stride;
         stats.hostLayers += keep < Experts;
@@ -986,16 +1053,80 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             : o.engram == Engram::Mmap ? "mmap"
                                        : "cpu");
 }
+namespace {
+constexpr int ExchangePeriod = 128;
+
+// TP holds one stripe of each plane per rank. EP holds all planes on
+// the slot owner. CPU slots contain contiguous gate and up matrices.
+void exchangeStripe(const Layer &l, const Expert &e, Partition p, int hot, int cold, Format format,
+                    std::vector<Byte> &transit) {
+    size_t bytes = format == Format::Int4 ? Matrix / 2 : Matrix * sizeof(B);
+    auto swap = [&](const void *d, const void *c, size_t plane, int planes) {
+        // A full NVFP4 matrix also has a 128-byte multiplier trailer.
+        size_t stripe = plane * p.width / Width;
+        auto gpu = static_cast<Byte *>(const_cast<void *>(d)) + stripe * planes * (hot - p.begin);
+        auto cpu = static_cast<Byte *>(const_cast<void *>(c)) + plane * planes * cold + (plane / Width) * p.col;
+        GPU(cudaMemcpy(transit.data(), gpu, stripe * planes, cudaMemcpyDeviceToHost));
+        GPU(cudaMemcpy2D(gpu, stripe, cpu, plane, stripe, planes, cudaMemcpyHostToDevice));
+        for (int j = 0; j < planes; ++j)
+            std::memcpy(cpu + j * plane, transit.data() + j * stripe, stripe);
+    };
+    if (format == Format::GGUF) {
+        auto layout = stageLayout(l.cold);
+        swap(e.gu, l.cold.gu, layout.gu, 2);
+        swap(e.down, l.cold.down, layout.down, 1);
+        return;
+    }
+    if (format == Format::NVFP4) {
+        if (!e.nv) {
+            // Single-device and PP slots have the same padded layout as the CPU.
+            swap(e.gu, l.cold.gu, NvMatrix, 2);
+            swap(e.down, l.cold.down, NvMatrix, 1);
+            return;
+        }
+        auto move = [&](const void *d, const void *c, int planes) {
+            size_t stripe = p.width * NvRowBytes;
+            auto gpu = static_cast<Byte *>(const_cast<void *>(d)) + stripe * planes * (hot - p.begin);
+            auto cpu = static_cast<Byte *>(const_cast<void *>(c)) + NvMatrix * planes * cold;
+            GPU(cudaMemcpy(transit.data(), gpu, stripe * planes, cudaMemcpyDeviceToHost));
+            auto section = [&](size_t offset, size_t row) {
+                auto src = cpu + Width * offset + p.col * row;
+                GPU(cudaMemcpy2D(gpu + p.width * offset, stripe, src, NvMatrix, p.width * row, planes,
+                                 cudaMemcpyHostToDevice));
+                for (int j = 0; j < planes; ++j)
+                    std::memcpy(src + j * NvMatrix, transit.data() + j * stripe + p.width * offset,
+                                p.width * row);
+            };
+            section(0, Width / 2);
+            section(Width / 2, Width / 16);
+        };
+        move(e.gu, l.cold.gu, 2);
+        move(e.down, l.cold.down, 1);
+        return;
+    }
+    swap(e.gu, l.cold.gu, bytes, 2);
+    swap(e.down, l.cold.down, bytes, 1);
+    if (format == Format::Int4) {
+        constexpr size_t scale = Width * Groups * sizeof(B);
+        swap(e.guScale, l.cold.guScale, scale, 2);
+        swap(e.downScale, l.cold.downScale, scale, 1);
+    }
+}
+} // namespace
+int Store::exchangeWindow() const {
+    return ExchangePeriod - mem->period;
+}
 // Change ownership only at a completed step. Unlike a mirrored cache, both
 // payload and scales are exchanged in the checkpoint's exact representation.
 // The graph sees stable addresses and a refreshed logical -> physical map.
 void Store::update(int rows) {
+    if (mem->hot.empty())
+        return;
     mem->period += rows;
-    if (mem->hot.empty() || mem->period < 128)
+    if (mem->period < ExchangePeriod)
         return;
     int period = mem->period;
     mem->period = 0;
-    size_t bytes = model.format == Format::Int4 ? Matrix / 2 : Matrix * 2;
     for (auto &entry : mem->hot) {
         auto &h = *entry;
         auto &l = model.layers[h.layer];
@@ -1021,18 +1152,38 @@ void Store::update(int rows) {
             if (a.slot < 0)
                 continue;
             int cold = h.physical[id], hot = a.slot;
-            auto swap = [&](const void *d, const void *p, size_t stride) {
-                auto gpu = static_cast<Byte *>(const_cast<void *>(d)) + stride * hot;
-                auto cpu = static_cast<Byte *>(const_cast<void *>(p)) + stride * (cold - l.resident);
-                GPU(cudaMemcpy(mem->transit.data(), gpu, stride, cudaMemcpyDeviceToHost));
-                GPU(cudaMemcpy(gpu, cpu, stride, cudaMemcpyHostToDevice));
-                std::memcpy(cpu, mem->transit.data(), stride);
+            auto exchange = [&](const Expert &e, Partition p) {
+                exchangeStripe(l, e, p, hot, cold - l.resident, model.format, mem->transit);
             };
-            swap(l.experts.gu, l.cold.gu, bytes * 2);
-            swap(l.experts.down, l.cold.down, bytes);
-            if (model.format == Format::Int4) {
-                swap(l.experts.guScale, l.cold.guScale, 2 * Width * Groups * sizeof(B));
-                swap(l.experts.downScale, l.cold.downScale, Width * Groups * sizeof(B));
+            if (l.ranks.empty())
+                exchange(l.experts, {});
+            else {
+                for (size_t r = 0; r < l.ranks.size(); ++r) {
+                    const auto &shard = l.ranks[r];
+                    if (hot < shard.part.begin || hot >= shard.part.end)
+                        continue;
+                    GPU(cudaSetDevice(r));
+                    exchange(shard.weights, shard.part);
+                    // Finish pageable uploads before the next replay on
+                    // the worker's nonblocking stream.
+                    if (r)
+                        GPU(cudaStreamSynchronize(nullptr));
+                }
+                GPU(cudaSetDevice(0));
+            }
+            if (l.experts.nv) {
+                // One shared table on rank zero, swapped once per expert.
+                NvScale incoming, outgoing;
+                auto slot = const_cast<NvScale *>(l.experts.nv) + hot;
+                GPU(cudaMemcpy(&outgoing, slot, sizeof(outgoing), cudaMemcpyDeviceToHost));
+                for (int j = 0; j < 3; ++j) {
+                    auto cpu = static_cast<Byte *>(const_cast<void *>(j == 2 ? l.cold.down : l.cold.gu));
+                    size_t matrix = j == 2 ? cold - l.resident : 2 * (cold - l.resident) + j;
+                    auto scale = cpu + matrix * NvMatrix + Width * NvRowBytes;
+                    std::memcpy(&incoming.v[j], scale, sizeof(float));
+                    std::memcpy(scale, &outgoing.v[j], sizeof(float));
+                }
+                GPU(cudaMemcpy(slot, &incoming, sizeof(incoming), cudaMemcpyHostToDevice));
             }
             h.policy.Admit(0, a);
             std::swap(h.physical[h.owner[hot]], h.physical[id]);
@@ -1045,5 +1196,6 @@ void Store::update(int rows) {
             stats.exchanged += moved;
         }
     }
+    GPU(cudaStreamSynchronize(nullptr));
 }
 } // namespace hy

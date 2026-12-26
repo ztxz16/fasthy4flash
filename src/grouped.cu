@@ -5,17 +5,29 @@
 namespace hy {
 void Grouped::quantized(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *mid, B *out,
                         const int *map) const {
+    quantizedPhase(s, n, {0, keep}, e, p, mid, out, true, map);
+    quantizedPhase(s, n, {0, keep}, e, p, mid, out, false, map);
+}
+// Reuse the same tile lists for W1 and W2. TP gathers the intermediate
+// projections between the phases, EP keeps them on the owning rank.
+void Grouped::quantizedPhase(cudaStream_t s, int n, Partition part, Expert e, const Task *p, B *mid, B *out,
+                             bool gate, const int *map) const {
     auto dispatch = [&](auto size) {
         constexpr int packs = decltype(size)::value, rows = packs * 8;
-        route<packs>(s, n, {0, keep}, p, map);
+        if (gate)
+            route<packs>(s, n, part, p, map);
+        int keep = part.end - part.begin;
         int limit = keep + (n * Routes + rows - 1) / rows;
-        quant::launch<true, packs>(s, limit, *this, e, p, mid, out);
-        quant::launch<false, packs>(s, limit, *this, e, p, mid, out);
-        if constexpr (packs == 8) {
-            auto tail = tails(n);
-            quant::launch<true, 4>(s, keep, tail, e, p, mid, out);
-            quant::launch<false, 4>(s, keep, tail, e, p, mid, out);
-        }
+        auto project = [&](auto phase) {
+            constexpr bool Gate = decltype(phase)::value;
+            quant::launch<Gate, packs>(s, limit, part, *this, e, p, mid, out);
+            if constexpr (packs == 8)
+                quant::launch<Gate, 4>(s, keep, part, tails(n), e, p, mid, out);
+        };
+        if (gate)
+            project(std::true_type{});
+        else
+            project(std::false_type{});
     };
     // A tile spans both projections, even for mixed W1/W2 encodings.
     // Large groups amortize unpacking over 64 routed tokens.

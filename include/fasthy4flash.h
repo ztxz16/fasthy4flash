@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -69,6 +70,10 @@ class Engine {
     // Verify up to seven DFly2.1 candidates. Returns the accepted prefix
     // followed by a target prediction. Call only after a successful append.
     int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds = nullptr);
+    // A possible stop must be predicted by the target, never passed back
+    // as an input in the same block. This keeps exchange heat on visible rows.
+    int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
+                  const std::function<bool(int)> &mayStop);
     // Append tokens and return the last predicted token. Optionally read logits.
     int append(const int *tokens, int count, float *logits = nullptr);
 

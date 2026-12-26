@@ -17,15 +17,8 @@ struct Scale {
 // Every finite E2M1 * E4M3 product is exactly representable in BF16.
 // Multiply in pairs before the MMA so its FP32 accumulator stays live
 // over the entire projection. The FP32 global multiplier stays outside.
-struct NvRow {
-    const Byte *w, *sc;
-    float global;
-    __device__ NvRow(const void *data, int row) {
-        auto p = static_cast<const Byte *>(data) + size_t(row / Width) * NvMatrix;
-        w = p + row % Width * (Width / 2);
-        sc = p + Matrix / 2 + row % Width * (Width / 16);
-        global = *reinterpret_cast<const float *>(p + Matrix / 2 + Matrix / 16);
-    }
+struct NvRow : NvWeights {
+    using NvWeights::NvWeights;
     __device__ uint4 fragment(int k) const {
         unsigned code = sc[k / 16 + threadIdx.x % 4 / 2];
 #if defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ == 1200
@@ -68,12 +61,13 @@ struct NvRow {
     }
 };
 template <bool Gate, int Packs>
-__device__ inline void nvProject(const void *data, int row, const B *(&input)[Packs], Acc (&y)[Packs],
-                                 Acc (&z)[Packs]) {
+__device__ inline void nvProject(const void *data, int slot, int row, int width, const NvScale *scale,
+                                 const B *(&input)[Packs], Acc (&y)[Packs], Acc (&z)[Packs]) {
     // For W1 the pair is gate and up. For W2 it is two adjacent
     // groups of 16 output channels using the same routed inputs.
-    NvRow a(data, row), c(data, row + 8), u(data, row + (Gate ? Width : 16)),
-        v(data, row + (Gate ? Width : 16) + 8);
+    NvRow a(data, slot, Gate ? 0 : 2, row, width, scale), c(data, slot, Gate ? 0 : 2, row + 8, width, scale),
+        u(data, slot, Gate ? 1 : 2, row + (Gate ? 0 : 16), width, scale),
+        v(data, slot, Gate ? 1 : 2, row + (Gate ? 8 : 24), width, scale);
 #pragma unroll 1
     for (int k = 0; k < Width; k += 32) {
         uint4 p = a.fragment(k), q = c.fragment(k);
@@ -163,6 +157,22 @@ template <int Type> struct KRow {
         return {__byte_perm(lo, hi, 0x5140), __byte_perm(lo, hi, 0x7362)};
     }
 
+    // Q4_K and Q5_K use one byte per unsigned code after unpacking.
+    __device__ uint2 codes(int k) const {
+        static_assert(Type == 12 || Type == 13);
+        int lane = threadIdx.x % 4, g = k % 256 / 32;
+        auto p = w + k / 256 * gg::blockBytes(Type);
+        auto d = *reinterpret_cast<const uint2 *>(p + (Type == 12 ? 16 : 48) + g / 2 * 32 + lane * 8);
+        auto extract = [&](unsigned q, int b) {
+            unsigned bits = (q >> (4 * (g % 2))) & 0x0f0f0f0fu;
+            if constexpr (Type == 13) {
+                auto high = *reinterpret_cast<const unsigned *>(p + 16 + lane * 8 + b);
+                bits |= ((high >> g) & 0x01010101) << 4;
+            }
+            return bits;
+        };
+        return {extract(d.x, 0), extract(d.y, 4)};
+    }
     __device__ uint4 fragment(int k) const {
         int lane = threadIdx.x % 4, g = k % 256 / 32;
         auto p = w + k / 256 * gg::blockBytes(Type);
@@ -174,17 +184,8 @@ template <int Type> struct KRow {
             uint2 x = iq4(d.x >> (lane / 2 * 4)), y = iq4(d.y >> (lane / 2 * 4));
             return {x.x, x.y, y.x, y.y};
         } else {
-            auto d = *reinterpret_cast<const uint2 *>(p + (Type == 12 ? 16 : 48) + g / 2 * 32 + lane * 8);
-            auto convert = [&](unsigned q, int b) {
-                unsigned bits = (q >> (4 * (g % 2))) & 0x0f0f0f0fu;
-                if constexpr (Type == 13) {
-                    auto high = *reinterpret_cast<const unsigned *>(p + 16 + lane * 8 + b);
-                    bits |= ((high >> g) & 0x01010101) << 4;
-                }
-                return uint2{integer(bits), integer(bits >> 16)};
-            };
-            uint2 x = convert(d.x, 0), y = convert(d.y, 4);
-            return {x.x, x.y, y.x, y.y};
+            auto u = codes(k);
+            return {integer(u.x), integer(u.x >> 16), integer(u.y), integer(u.y >> 16)};
         }
     }
 };
@@ -259,16 +260,16 @@ __host__ __device__ constexpr bool kQuant(int type) {
 constexpr bool wide(int type) {
     return type == NV || kQuant(type);
 }
-template <int Type, bool Pair, int Packs, int Stride>
-__device__ inline void kProject(const void *data, int row, const B *(&input)[Packs], Acc (&y)[Packs],
-                                Acc (&z)[Packs]) {
+template <int Type, bool Pair, int Packs>
+__device__ inline void kProject(const void *data, int row, int stride, const B *(&input)[Packs],
+                                Acc (&y)[Packs], Acc (&z)[Packs]) {
     static_assert(kQuant(Type));
     constexpr bool q6 = Type == 14;
     constexpr bool affine = Type == 12 || Type == 13;
     constexpr int span = gg::span(Type);
     int lane = threadIdx.x % 4;
-    KRow<Type> a(data, row), c(data, row + 8), h(data, row + (Pair ? Stride : 0)),
-        j(data, row + (Pair ? Stride : 0) + 8);
+    KRow<Type> a(data, row), c(data, row + 8), h(data, row + (Pair ? stride : 0)),
+        j(data, row + (Pair ? stride : 0) + 8);
     // Paired 64-token tiles already keep two banks of FP32
     // accumulators live. Unroll only where the register file allows it.
     constexpr int unrollK = Packs == 4 || q6 || (!Pair && Type == 23) ? 2 : 1;
@@ -344,7 +345,169 @@ __device__ inline void kProject(const void *data, int row, const B *(&input)[Pac
 // Keep both outputs in registers, just like the two W1 matrices.
 template <int Type, bool Gate, int Packs>
 constexpr bool pairedDown = !Gate && (Type == NV || (Packs == 8 && (Type == 12 || Type == 13 || Type == 14)));
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+template <int Type> constexpr bool simtTile = Type == NV || Type == 12 || Type == 13 || Type == 23;
+
+// On SM70/75 each thread keeps a 4x4 to 8x8 FP32 output tile.
+// Transpose one group into shared memory once for all four warps.
+// Stage pairs in legacy8 order (0,1,8,9,16,17,24,25, then 2,3,10,11,
+// etc.). This preserves every FMA, including the Q4_K/Q5_K correction.
+template <int Tokens, int Rows, bool Affine> struct SimtTile {
+    alignas(16) float x[32][Tokens + 4], w[32][Rows + 4];
+    float scale[Rows], bias[Affine ? Rows : 1];
+
+    // Neighboring lanes stage eight adjacent values each. A pad of four
+    // floats avoids bank conflicts when writing the transposed pairs.
+    __device__ static int index(int i) { return i / 2 * 8 + (threadIdx.x % 4) * 2 + i % 2; }
+    template <int Stride> __device__ static void stage(float (&dst)[32][Stride], int r, uint4 v) {
+        unsigned pair[] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int k = index(i * 2);
+            dst[k][r] = bfLow(pair[i]);
+            dst[k + 1][r] = bfHigh(pair[i]);
+        }
+    }
+    template <int Step, int Size> __device__ static void load(const float *p, float (&values)[Size]) {
+#pragma unroll
+        for (int i = 0; i < Size; i += 4) {
+            auto v = *reinterpret_cast<const float4 *>(p + i / 4 * Step);
+            values[i] = v.x;
+            values[i + 1] = v.y;
+            values[i + 2] = v.z;
+            values[i + 3] = v.w;
+        }
+    }
+};
+
+template <int Type, bool Gate, int Packs>
+__device__ inline void simtProject(const void *data, const Task *tasks, const int *slots, Tile tile,
+                                   const B *input, B *out, Partition part, const NvScale *scale) {
+    constexpr bool nv = Type == NV, affine = Type == 12 || Type == 13;
+    static_assert(nv || affine || Type == 23);
+    constexpr int rows = Gate || pairedDown<Type, Gate, Packs> ? 128 : 64;
+    constexpr int tokens = Packs * 8, channels = rows / 16;
+    using TileData = SimtTile<tokens, rows, affine>;
+    __shared__ TileData s;
+
+    int tid = threadIdx.x, lane = tid % 4;
+    int expert = tile.expert - part.begin;
+    int start = blockIdx.x * (Gate ? 64 : rows);
+    int col = tid % 16 * 4, token = tid / 16 * 4;
+    // Paired W2 on an odd number of stripes still needs the entire
+    // CTA at the barriers. Duplicate the last stripe only in scratch.
+    bool tail = !Gate && rows == 128 && start + 64 >= part.width;
+    auto weightRow = [&](int r) {
+        return expert * (Gate ? 2 : 1) * part.width + start + r % 64 +
+               (tail ? 0 : r / 64 * (Gate ? part.width : 64));
+    };
+    float y[Packs][channels]{};
+#pragma unroll 1
+    for (int k = 0; k < Width; k += 32) {
+        __syncthreads();
+#pragma unroll
+        for (int r = tid / 4; r < tokens; r += 32) {
+            int id = slots[min(r, tile.valid - 1)];
+            auto x = Gate ? tasks[id / Routes].x : input + id * Width;
+            TileData::stage(s.x, r, *reinterpret_cast<const uint4 *>(x + k + lane * 8));
+        }
+#pragma unroll
+        for (int r = tid / 4; r < rows; r += 32) {
+            if constexpr (nv) {
+                // E2M1 * E4M3 is exactly representable in BF16. Decode
+                // directly to FP32 instead of emulating BF16x2 arithmetic.
+                NvWeights w(data, expert, Gate ? r / 64 : 2, start + (Gate || tail ? r % 64 : r), part.width,
+                            scale);
+                unsigned raw = *reinterpret_cast<const unsigned *>(w.w + k / 2 + lane * 4);
+                float factor = gg::e4m3(w.sc[k / 16 + lane / 2]) * 0.5f;
+#pragma unroll
+                for (int i = 0; i < 8; i++)
+                    s.w[TileData::index(i)][r] = gg::e2m1x2((raw >> (4 * i)) & 15) * factor;
+            } else if constexpr (affine) {
+                auto bytes = KRow<Type>(data, weightRow(r)).codes(k);
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    unsigned v = i < 4 ? bytes.x : bytes.y;
+                    s.w[TileData::index(i)][r] = float((v >> (8 * (i % 4))) & 31);
+                }
+            } else {
+                KRow<Type> w(data, weightRow(r));
+                TileData::stage(s.w, r, w.fragment(k));
+            }
+        }
+        if constexpr (!nv) {
+            if (tid < rows) {
+                auto m = KRow<Type>(data, weightRow(tid)).scale(k);
+                s.scale[tid] = m.s;
+                if constexpr (affine)
+                    s.bias[tid] = -m.m;
+            }
+        }
+        __syncthreads();
+        float dot[Packs][channels]{}, sum[Packs]{};
+#pragma unroll
+        for (int j = 0; j < 32; j++) {
+            float x[Packs], w[channels];
+            TileData::template load<64>(&s.w[j][col], w);
+            TileData::template load<32>(&s.x[j][token], x);
+#pragma unroll
+            for (int i = 0; i < Packs; i++) {
+                if constexpr (affine)
+                    sum[i] += x[i];
+#pragma unroll
+                for (int a = 0; a < channels; a++) {
+                    auto &v = nv ? y[i][a] : dot[i][a];
+                    v = fmaf(w[a], x[i], v);
+                }
+            }
+        }
+        if constexpr (!nv) {
+#pragma unroll
+            for (int a = 0; a < channels; a++) {
+                int r = col + a % 4 + a / 4 * 64;
+#pragma unroll
+                for (int i = 0; i < Packs; i++) {
+                    y[i][a] = fmaf(dot[i][a], s.scale[r], y[i][a]);
+                    if constexpr (affine)
+                        y[i][a] = fmaf(sum[i], s.bias[r], y[i][a]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Packs; i++) {
+        int t = token + i % 4 + i / 4 * 32;
+        if (t >= tile.valid)
+            continue;
+        auto dst = out + slots[t] * Width + part.col + start + col;
+        if constexpr (nv) {
+#pragma unroll
+            for (int a = 0; a < channels; a++)
+                y[i][a] *= NvWeights(data, expert, Gate ? a / 4 : 2, 0, part.width, scale).global;
+        }
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+            if constexpr (Gate)
+                dst[a] = silu(roundB(y[i][a]), roundB(y[i][a + 4]), true);
+            else {
+                dst[a] = b(y[i][a]);
+                if constexpr (channels == 8) {
+                    if (!tail)
+                        dst[64 + a] = b(y[i][a + 4]);
+                }
+            }
+        }
+    }
+}
+
+#endif
+
 template <int Type, bool Gate, int Packs> constexpr int groupedBlocks() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if (simtTile<Type>)
+        return 2;
+#endif
     if (!kQuant(Type))
         return 1;
     if (Type == 14 && Packs == 8)
@@ -360,16 +523,27 @@ template <int Type, bool Gate, int Packs> constexpr int groupedBlocks() {
 template <int Type, bool Gate, int Packs>
 __global__ __launch_bounds__(128, (groupedBlocks<Type, Gate, Packs>())) void grouped(
     const void *data, const Task *tasks, const int *slots, const Tile *tiles, const int *total, const B *input,
-    B *out) {
+    B *out, Partition part, const NvScale *scale) {
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
     slots += tile.first;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if constexpr (simtTile<Type>) {
+        simtProject<Type, Gate, Packs>(data, tasks, slots, tile, input, out, part, scale);
+        return;
+    }
+#endif
     int lane = threadIdx.x % 32;
     constexpr bool dual = pairedDown<Type, Gate, Packs>;
-    constexpr int delta = dual ? 16 : Width;
+    int delta = dual ? 16 : part.width;
     int col = (blockIdx.x * 4 + threadIdx.x / 32) * (dual ? 32 : 16) + lane / 4;
-    int row = tile.expert * (Gate ? Width * 2 : Width) + col;
+    // Paired W2 tiles span two stripes. Only the last two warps may
+    // be outside an odd-sized partition.
+    if (dual && col >= part.width)
+        return;
+    int slot = tile.expert - part.begin;
+    int row = slot * (Gate ? 2 : 1) * part.width + col;
     const B *in[Packs];
 #pragma unroll
     for (int i = 0; i < Packs; ++i) {
@@ -378,17 +552,17 @@ __global__ __launch_bounds__(128, (groupedBlocks<Type, Gate, Packs>())) void gro
     }
     Acc y[Packs]{}, z[Packs]{};
     if constexpr (Type == NV)
-        nvProject<Gate, Packs>(data, row, in, y, z);
+        nvProject<Gate, Packs>(data, slot, col, part.width, scale, in, y, z);
     else if constexpr (kQuant(Type))
-        kProject<Type, Gate || dual, Packs, delta>(data, row, in, y, z);
+        kProject<Type, Gate || dual, Packs>(data, row, delta, in, y, z);
     else {
         project<Type, Packs>(data, row, in, y);
         if constexpr (Gate)
-            project<Type, Packs>(data, row + Width, in, z);
+            project<Type, Packs>(data, row + part.width, in, z);
     }
     auto write = [&](int t, int c, float v, float u) {
         if (t < tile.valid) {
-            B *p = out + slots[t] * Width + col + c;
+            B *p = out + slots[t] * Width + part.col + col + c;
             *p = Gate ? silu(roundB(v), roundB(u), true) : b(v);
             if constexpr (dual)
                 p[delta] = b(u);
@@ -409,7 +583,7 @@ __global__ __launch_bounds__(128, (groupedBlocks<Type, Gate, Packs>())) void gro
 // and eight independent tokens, with a broadcast of each activation.
 template <bool Gate, int Type>
 __global__ void blockProject(const Byte *data, const Task *tasks, const int *slots, const Tile *tiles,
-                             const int *total, const B *input, B *out) {
+                             const int *total, const B *input, B *out, Partition shard) {
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
@@ -427,7 +601,8 @@ __global__ void blockProject(const Byte *data, const Task *tasks, const int *slo
     constexpr auto a = gg::layout(Type);
     size_t stride = Width / a.count * a.bytes;
     for (int part = 0; part < (Gate ? 2 : 1); ++part) {
-        const Byte *base = data + ((tile.expert * (Gate ? 2 : 1) + part) * Width + first) * stride;
+        const Byte *base =
+            data + (((tile.expert - shard.begin) * (Gate ? 2 : 1) + part) * shard.width + first) * stride;
         float sum[8] = {};
         for (int k = 0; k < Width; k += 16) {
             int j = tid % 16;
@@ -451,23 +626,25 @@ __global__ void blockProject(const Byte *data, const Task *tasks, const int *slo
             if (Gate && !part)
                 gate[i] = roundB(sum[i]);
             else if (token + i < tile.valid)
-                out[slots[token + i] * Width + row] = Gate ? silu(gate[i], roundB(sum[i]), true) : b(sum[i]);
+                out[slots[token + i] * Width + shard.col + row] =
+                    Gate ? silu(gate[i], roundB(sum[i]), true) : b(sum[i]);
         }
     }
 }
 template <bool Gate, int Packs>
-void launch(cudaStream_t s, int limit, Grouped group, Expert e, const Task *p, B *mid, B *out) {
+void launch(cudaStream_t s, int limit, Partition part, Grouped group, Expert e, const Task *p, B *mid, B *out) {
     int type = Gate ? e.guType : e.downType;
     auto data = static_cast<const Byte *>(Gate ? e.gu : e.down);
     auto run = [&](auto tag) {
         constexpr int T = decltype(tag)::value;
         if constexpr (T == 0 || T == 1)
-            blockProject<Gate, T><<<dim3(Width / 64, limit), 256, 0, s>>>(data, p, group.slots, group.tiles,
-                                                                          group.total, mid, Gate ? mid : out);
-        else if constexpr (Packs == 4 || wide(T))
-            grouped<T, Gate, Packs>
-                <<<dim3(Width / (pairedDown<T, Gate, Packs> ? 128 : 64), limit), 128, 0, s>>>(
-                    data, p, group.slots, group.tiles, group.total, mid, Gate ? mid : out);
+            blockProject<Gate, T><<<dim3(part.width / 64, limit), 256, 0, s>>>(
+                data, p, group.slots, group.tiles, group.total, mid, Gate ? mid : out, part);
+        else if constexpr (Packs == 4 || wide(T)) {
+            constexpr int columns = pairedDown<T, Gate, Packs> ? 128 : 64;
+            grouped<T, Gate, Packs><<<dim3((part.width + columns - 1) / columns, limit), 128, 0, s>>>(
+                data, p, group.slots, group.tiles, group.total, mid, Gate ? mid : out, part, e.nv);
+        }
     };
     if (type == NV)
         return run(std::integral_constant<int, NV>{});

@@ -19,6 +19,8 @@ struct Grouped {
     void project(cudaStream_t stream, int n, Partition part, Expert e, const Task *p, B *mid, B *out) const;
     template <bool Packed = true, int Packs = Packed ? 4 : 1>
     void launch(cudaStream_t stream, int n, int keep, Expert e, const Task *p, B *mid, B *out) const;
+    void quantizedPhase(cudaStream_t s, int n, Partition part, Expert e, const Task *p, B *mid, B *out,
+                        bool gate, const int *map = nullptr) const;
     void quantized(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *mid, B *out,
                    const int *map = nullptr) const;
     void run(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *mid, B *out, bool packed) const;

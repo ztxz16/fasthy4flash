@@ -1,5 +1,6 @@
 #pragma once
 #include "weights.h"
+#include "quant_blocks.h"
 #include "check.h"
 #include "mma.cuh"
 #include <cuda_bf16.h>
@@ -7,6 +8,20 @@
 #include <math_constants.h>
 
 namespace hy {
+// Full CPU, single-GPU and transient prefill matrices carry their own
+// multiplier in the trailer. Shards use a common per-layer scale table.
+struct NvWeights {
+    const Byte *w, *sc;
+    float global;
+    __device__ NvWeights(const void *data, int slot, int plane, int row, int width, const NvScale *scale) {
+        size_t matrix = plane == 2 ? slot : 2 * slot + plane;
+        size_t bytes = scale ? size_t(width) * NvRowBytes : NvMatrix;
+        auto p = static_cast<const Byte *>(data) + matrix * bytes;
+        w = p + row * (Width / 2);
+        sc = p + width * (Width / 2) + row * (Width / 16);
+        global = scale ? scale[slot].v[plane] : *reinterpret_cast<const float *>(p + Matrix / 2 + Matrix / 16);
+    }
+};
 using BF = __nv_bfloat16;
 __device__ inline float f(B v) {
     return __bfloat162float(__ushort_as_bfloat16(v));
@@ -66,12 +81,22 @@ __device__ inline float f8(Byte x) {
     return __half2float(__nv_cvt_fp8_to_halfraw(x, __NV_E4M3));
 }
 __device__ inline void unpack4(unsigned bits, float (&values)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    // Pre-Ada CUDA normalizes each subnormal in a loop. Decode directly
+    // to FP32 and preserve the canonical NaN of the packed conversion.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned code = (bits >> (8 * i)) & 255;
+        values[i] = (code & 127) == 127 ? __uint_as_float(0x7fffffff) : gg::e4m3(code);
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         auto pair = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits >> (16 * i), __NV_E4M3)));
         values[2 * i] = pair.x;
         values[2 * i + 1] = pair.y;
     }
+#endif
 }
 
 // Reassemble a lane's eight BF16s. The common high exponent bits

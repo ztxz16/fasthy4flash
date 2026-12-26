@@ -32,11 +32,18 @@ struct MatrixView {
     int n = 0, k = 0;
     const unsigned *tails = nullptr;
 };
+// NVFP4 stripes share one FP32 multiplier per projection. The packed
+// E2M1 codes and block scales follow output-row ownership.
+struct NvScale {
+    float v[3]; // gate, up, down
+};
+constexpr size_t NvRowBytes = Width / 2 + Width / 16;
 struct Expert {
     const void *gu = nullptr, *down = nullptr;
     const B *guScale = nullptr, *downScale = nullptr;
     // Serialized ggml IDs include F32 (0). Native matrices have no ggml type.
     int guType = -1, downType = -1;
+    const NvScale *nv = nullptr;
 };
 struct Partition {
     int begin = 0, end = Experts, col = 0, width = Width;
@@ -62,8 +69,8 @@ struct Memory {
     int rowBytes = 0, tableType = 0;
     const B *rowScale = nullptr;
     Engram mode;
-    int fd;
-    size_t fileOffset;
+    int fd = -1, scaleFd = -1;
+    size_t fileOffset = 0, scaleOffset = 0;
     const B *norm[16], *bias[5], *kn[4], *qn[4], *branch[4], *gamma;
     MatrixView proj[5];
 };
@@ -140,6 +147,7 @@ struct Store {
     bool projectionScalesFit = true;
     Store(const std::string &, const Options &, int first, int end);
     ~Store();
+    int exchangeWindow() const;
     void update(int rows);
     Store(const Store &) = delete;
     Store &operator=(const Store &) = delete;
