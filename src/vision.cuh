@@ -122,7 +122,7 @@ struct Encoder {
                                            Heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         }
     }
-    void run(Matmul mm, const Vision &model, const Image &image) {
+    void run(Matmul mm, const Vision &model, const Image &image, int offset) {
         int rows = image.height / 16, cols = image.width / 16, n = rows * cols;
         auto s = mm.stream;
         require(n <= capacity && image.tokens() <= 8192, "Image exceeds visual workspace");
@@ -149,7 +149,8 @@ struct Encoder {
         mm.gemm({model.merge.weight, x, up}, n / 4);
         gelu<<<n / 4, 256, 0, s>>>(up, model.merge.bias, 4608);
         mm.gemm({model.project.weight, up, q}, n / 4);
-        arrange<<<image.tokens(), 256, 0, s>>>(q, model.project.bias, model.newline, output, cols / 2);
+        arrange<<<image.tokens(), 256, 0, s>>>(q, model.project.bias, model.newline,
+                                               output + size_t(offset) * Hidden, cols / 2);
         GPU(cudaGetLastError());
         GPU(cudaStreamSynchronize(s));
     }

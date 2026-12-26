@@ -84,17 +84,16 @@ struct Server {
     Tokenizer &tokenizer;
     const Options &options;
     std::string_view modelId;
-    fhv1::Meter meter;
+    fhv1::Meter meter{};
     std::atomic<uint64_t> counter{0};
     void chat(Client &client, const string &body, bool plain = false) {
         auto doc = meta::parse(body);
         require(meta::text(meta::field(doc, "model")) == modelId, "Unknown model");
-        require(doc.HasMember(plain ? "prompt" : "messages") && !doc.HasMember("tools") &&
-                    !doc.HasMember("tool_choice"),
-                "Expected text chat");
+        require(doc.HasMember(plain ? "prompt" : "messages"), "Missing prompt or messages");
+        require(!plain || (!doc.HasMember("tools") && !doc.HasMember("tool_choice")), "Tools require chat");
+        require(!doc.HasMember("functions") && !doc.HasMember("function_call"), "Use tools and tool_choice");
         if (doc.HasMember("n"))
             require(meta::integer(doc["n"]) == 1, "Only one choice is supported");
-        require(!doc.HasMember("stop") && !doc.HasMember("response_format"), "Unsupported generation option");
         bool stream = false, usage = false;
         if (doc.HasMember("stream")) {
             require(doc["stream"].IsBool(), "Invalid stream flag");
@@ -110,8 +109,7 @@ struct Server {
         }
         auto request = parse(doc, Request{});
         if (plain) {
-            require(!request.prompt.empty() && !request.think && !doc.HasMember("echo") &&
-                        !doc.HasMember("logprobs"),
+            require(!request.prompt.empty() && !request.think && !doc.HasMember("echo"),
                     "Expected a nonempty text prompt");
             request.raw = std::move(request.prompt);
         }
@@ -120,13 +118,16 @@ struct Server {
             client.reply(R"({"error":{"message":"Model busy"}})", "503 Service Unavailable");
             return;
         }
-        auto prefix = string("{\"id\":\"") + (plain ? "cmpl-" : "chatcmpl-") + std::to_string(++counter) +
+        auto sequence = ++counter;
+        auto prefix = string("{\"id\":\"") + (plain ? "cmpl-" : "chatcmpl-") + std::to_string(sequence) +
                       "\",\"model\":" + json(modelId) + ",\"created\":" + std::to_string(std::time(nullptr)) +
                       ",\"object\":" +
                       json(plain    ? "text_completion"
                            : stream ? "chat.completion.chunk"
                                     : "chat.completion") +
                       ",\"choices\":";
+        vector<Score> pendingScores;
+        size_t offset = 0;
         auto chunk = [&](string data, string finish = "null") {
             if (!client.started) {
                 client.started = true;
@@ -138,13 +139,16 @@ struct Server {
                         "[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
             }
             client.write("data: " + prefix + "[{\"index\":0," + (plain ? "\"text\":" : "\"delta\":") + data +
+                         probabilities(tokenizer, pendingScores, plain, offset) +
                          ",\"finish_reason\":" + finish + "}]}\n\n");
         };
         string pending;
-        auto emit = [&](std::string_view piece, bool thought) {
+        auto emit = [&](std::string_view piece, bool thought, const Score *score) {
             run.timing.token();
             if (!stream)
                 return;
+            if (score)
+                pendingScores.push_back(*score);
             pending += piece;
             size_t end = pending.size();
             while (end && ((unsigned char)pending[end - 1] & 192) == 128)
@@ -160,25 +164,32 @@ struct Server {
             else
                 chunk(string(thought ? "{\"reasoning_content\":" : "{\"content\":") + json(pending) + "}");
             pending.clear();
+            pendingScores.clear();
         };
         auto out = generate(scheduler, tokenizer, options, request, emit);
-        auto finish = json(out.eos ? "stop" : "length");
+        auto calls = out.toolCalls(request, sequence);
+        auto finish = out.finishReason(calls);
         auto stats = "\"usage\":{\"prompt_tokens\":" + std::to_string(out.input) +
                      ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(out.cached) + "}" +
                      ",\"completion_tokens\":" + std::to_string(out.ids.size()) +
                      ",\"total_tokens\":" + std::to_string(out.input + out.ids.size()) + "}";
         if (stream) {
+            pendingScores.clear();
+            for (size_t i = 0; i < calls.size(); ++i)
+                chunk("{\"tool_calls\":[" + calls[i].wire(int(i)) + "]}");
             chunk(plain ? "\"\"" : "{}", finish);
             if (usage)
                 client.write("data: " + prefix + "[]," + stats + "}\n\n");
             client.write("data: [DONE]\n\n");
         } else if (plain) {
-            client.reply(prefix + "[{\"index\":0,\"text\":" + json(out.text) + ",\"finish_reason\":" + finish +
+            client.reply(prefix + "[{\"index\":0,\"text\":" + json(out.text) +
+                         probabilities(tokenizer, out.scores, true, offset) + ",\"finish_reason\":" + finish +
                          "}]," + stats + "}");
         } else {
             client.reply(prefix + "[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
                          json(out.text) + ",\"reasoning_content\":" + json(out.thinking) +
-                         "},\"finish_reason\":" + finish + "}]," + stats + "}");
+                         chat::toolField(calls) + "}" + probabilities(tokenizer, out.scores, false, offset) +
+                         ",\"finish_reason\":" + finish + "}]," + stats + "}");
         }
         run.finish(out.input, out.cached, out.ids.size());
     }

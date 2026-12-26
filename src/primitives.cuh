@@ -141,16 +141,37 @@ __device__ inline unsigned pairB(const B *p) {
     return *reinterpret_cast<const unsigned *>(p);
 }
 
+// Compact per-request layout. M-RoPE compresses each preceding grid into
+// max(rows,cols) positions. Encoder outputs are packed without text gaps.
 struct ImageSpan {
-    int begin, rows, cols;
-    __device__ bool contains(int pos) const { return pos >= begin && pos < begin + rows * cols; }
+    int count, used;
+    struct Grid {
+        int begin, rows, cols, offset;
+    } grids[8];
+    __device__ int pixel(int pos) const {
+        for (int j = 0; j < count; ++j) {
+            const auto &g = grids[j];
+            if (pos < g.begin)
+                break;
+            if (pos - g.begin < g.rows * g.cols)
+                return g.offset + pos - g.begin;
+        }
+        return -1;
+    }
     __device__ int position(int pos, int channel) const {
-        if (!rows || pos < begin)
-            return pos;
-        if (!contains(pos))
-            return pos - rows * cols + max(rows, cols);
-        int pair = channel / 2, axis = pair < 30 ? pair % 3 : 0;
-        return begin + (axis == 1 ? (pos - begin) / cols : axis == 2 ? (pos - begin) % cols : 0);
+        int shift = 0;
+        for (int j = 0; j < count; ++j) {
+            const auto &g = grids[j];
+            if (pos < g.begin)
+                break;
+            int relative = pos - g.begin;
+            if (relative < g.rows * g.cols) {
+                int pair = channel / 2, axis = pair < 30 ? pair % 3 : 0;
+                return g.begin - shift + (axis == 1 ? relative / g.cols : axis == 2 ? relative % g.cols : 0);
+            }
+            shift += g.rows * g.cols - max(g.rows, g.cols);
+        }
+        return pos - shift;
     }
 };
 } // namespace hy

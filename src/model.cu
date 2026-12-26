@@ -156,6 +156,7 @@ struct Engine::Impl {
     bool hasHidden = false;
     B *hostOut;
     ImageSpan *span = nullptr;
+    ImageSpan imageLayout{};
     vision::Encoder encoder;
     ColdWorkspace cold;
     MlaWorkspace mla;
@@ -1197,8 +1198,15 @@ void Engine::setImage(const Image &image, int firstToken) {
                 firstToken <= p->opts.context - image.tokens(),
             "Invalid image size or position");
     GPU(cudaSetDevice(0));
-    p->encoder.run(p->mm, p->store->model.vision, image);
-    ImageSpan layout{firstToken, image.height / 32, image.width / 32 + 1};
+    auto &layout = p->imageLayout;
+    require(layout.count < 8 && layout.used + image.tokens() <= 8192, "Too many visual tokens");
+    if (layout.count) {
+        const auto &prev = layout.grids[layout.count - 1];
+        require(prev.begin + prev.rows * prev.cols <= firstToken, "Overlapping images");
+    }
+    p->encoder.run(p->mm, p->store->model.vision, image, layout.used);
+    layout.grids[layout.count++] = {firstToken, image.height / 32, image.width / 32 + 1, layout.used};
+    layout.used += image.tokens();
     for (auto stage = p.get(); stage; stage = stage->next.get()) {
         GPU(cudaSetDevice(stage->device));
         GPU(cudaMemcpyAsync(stage->span, &layout, sizeof(layout), cudaMemcpyHostToDevice, stage->s));
@@ -1222,6 +1230,7 @@ void Engine::rewind(int length) {
         if (!length) {
             stage->seq().highWater = 0;
             if (stage->span) {
+                stage->imageLayout = {};
                 GPU(cudaSetDevice(stage->device));
                 GPU(cudaMemsetAsync(stage->span, 0, sizeof(ImageSpan), stage->s));
             }

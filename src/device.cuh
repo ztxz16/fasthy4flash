@@ -7,8 +7,9 @@ __global__ void embed(MatrixView tokens, const int *input, B *streams, const Ima
     int i = blockIdx.x * 256 + threadIdx.x;
     B v = static_cast<const B *>(tokens.w)[input[blockIdx.y] * Hidden + i];
     int pos = input[-1] + blockIdx.y;
-    if (span && span->contains(pos))
-        v = pixels[(pos - span->begin) * Hidden + i];
+    int pixel = span ? span->pixel(pos) : -1;
+    if (pixel >= 0)
+        v = pixels[pixel * Hidden + i];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
         streams[(blockIdx.y * 4 + j) * Hidden + i] = v;

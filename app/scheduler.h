@@ -17,7 +17,7 @@ class Scheduler {
         float *logits;
         bool done = false;
         int result = -1;
-        std::exception_ptr error;
+        std::exception_ptr error{};
     };
     Engine &engine;
     int limit;

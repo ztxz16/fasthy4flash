@@ -3,6 +3,7 @@
 #include "launch_policy.h"
 #include <iostream>
 #include <future>
+#include <sstream>
 #include <cuda_profiler_api.h>
 #include "check.h"
 namespace hy {
@@ -16,7 +17,7 @@ void help() {
   --describe-json | --inspect-json MODEL | --plan-json MODEL | MODEL --hub --dry-run
   --prompt TEXT | --raw TEXT | --suite FILE   JSONL prompt/messages/raw/ids
   With no prompt, suite or port, read JSONL requests from stdin.
-  --image PATH | --vision (enable one inline image per chat request)
+  --image PATH | --vision (enable up to 8 inline images per chat request)
   --max-tokens N --repeat N --no-eos --think --system TEXT --warm FILE
   --temperature F --top-p F --top-k N --seed N
   --context N --chunk N --batch N --history --kv bf16|fp8|fp4 --kvmem N --threads N --load-threads N --pp N --tp N --ep N --dp N --cache GiB[,GiB...] --engram cpu|mmap|disk|cuda
@@ -245,12 +246,7 @@ int run(int argc, char **argv) {
     double start = now();
     Tokenizer tok(dir.c_str());
     if (tokenize) {
-        auto show = [&](const Request &r) {
-            Image image;
-            if (!r.image.empty())
-                image = loadImage(r.image);
-            std::cout << list(encode(r, tok, image.width ? &image : nullptr)) << std::endl;
-        };
+        auto show = [&](const Request &r) { std::cout << list(encode(r, tok, imagesFor(r))) << std::endl; };
         if (interactive) {
             string line;
             while (std::getline(std::cin, line))
@@ -289,7 +285,10 @@ int run(int argc, char **argv) {
         serve(engine, tok, opt, port, modelName);
         return 0;
     }
+    uint64_t sequence = 0;
     auto report = [&](const Request &r, const Output &o) {
+        auto calls = o.toolCalls(r, ++sequence);
+        size_t textOffset = 0;
         std::cout << "RESULT {\"name\":" << json(r.name) << ",\"in\":" << o.input << ",\"out\":" << o.ids.size()
                   << ",\"ttft\":" << o.ttft
                   << ",\"prefill_tps\":" << (o.input - o.cached) / std::max(1e-9, o.ttft)
@@ -314,9 +313,10 @@ int run(int argc, char **argv) {
                 std::cout << "]";
             }
         }
+        std::cout << chat::toolField(calls) << probabilities(tok, o.scores, !r.raw.empty(), textOffset);
         std::cout << ",\"ids\":" << list(o.ids) << ",\"text\":" << json(o.text)
-                  << ",\"reasoning\":" << json(o.thinking)
-                  << ",\"finish_reason\":" << json(o.eos ? "stop" : "length") << "}" << std::endl;
+                  << ",\"reasoning\":" << json(o.thinking) << ",\"finish_reason\":" << o.finishReason(calls)
+                  << "}" << std::endl;
     };
     if (interactive) {
         string line;

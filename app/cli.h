@@ -2,19 +2,24 @@
 #include "fasthy4flash.h"
 #include "metadata.h"
 #include "scheduler.h"
+#include "chat.h"
 #include "weights.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <numeric>
 #include <random>
-#include <sstream>
 #include <chrono>
 #include <rapidjson/writer.h>
 #include <rapidjson/stringbuffer.h>
 namespace hy {
 using std::string;
 using std::vector;
+namespace chat {
+// Shared by prompt construction, logprobs and the output parser.
+inline constexpr int EndTurn = 120025, ThinkBegin = 120029, ThinkEnd = 120030;
+inline constexpr int CallBegin = 120033, CallsBegin = 120035, CallsEnd = 120036;
+} // namespace chat
 inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -32,94 +37,21 @@ inline string json(std::string_view s) {
     }
     return "\"\"";
 }
-struct Request {
-    string name = "chat", prompt, system, raw, image;
-    vector<int> ids;
-    vector<std::pair<string, string>> messages;
-    int maxTokens = 64, k = 0, seed = 42;
-    float temperature = 0, p = 1;
-    bool ignoreEos = false, think = false, timings = false;
-};
-inline Request parse(const meta::Value &doc, Request r) {
-    using namespace meta;
-    require(doc.IsObject(), "Expected JSON object");
-    if (doc.HasMember("timings")) {
-        require(doc["timings"].IsBool(), "Expected boolean timings");
-        r.timings = doc["timings"].GetBool();
-    }
-    if (doc.HasMember("name"))
-        r.name = string(text(doc["name"]));
-    if (doc.HasMember("max_tokens"))
-        r.maxTokens = integer(doc["max_tokens"]);
-    if (doc.HasMember("seed"))
-        r.seed = integer(doc["seed"]);
-    if (doc.HasMember("top_k"))
-        r.k = integer(doc["top_k"]);
-    for (auto name : {"temperature", "top_p", "frequency_penalty", "presence_penalty"}) {
-        if (!doc.HasMember(name))
-            continue;
-        require(doc[name].IsNumber(), "Expected numeric sampling value");
-        double v = doc[name].GetDouble();
-        if (string(name) == "temperature")
-            r.temperature = v;
-        else if (string(name) == "top_p")
-            r.p = v;
-        else
-            require(v == 0, "Unsupported penalty");
-    }
-    if (doc.HasMember("reasoning_effort")) {
-        auto s = text(doc["reasoning_effort"]);
-        require(s == "no_think" || s == "high", "Expected no_think or high");
-        r.think = s == "high";
-    }
-    require(int(doc.HasMember("prompt")) + doc.HasMember("raw") + doc.HasMember("ids") +
-                    doc.HasMember("messages") ==
-                1,
-            "Set one of prompt/raw/ids/messages");
-    if (doc.HasMember("prompt"))
-        r.prompt = string(text(doc["prompt"]));
-    if (doc.HasMember("raw"))
-        r.raw = string(text(doc["raw"]));
-    if (doc.HasMember("ids"))
-        for (auto &id : array(doc["ids"]))
-            r.ids.push_back(integer(id));
-    if (doc.HasMember("ids"))
-        require(!r.ids.empty(), "Empty token list");
-    if (doc.HasMember("messages")) {
-        for (auto &m : array(doc["messages"])) {
-            auto role = text(field(m, "role"));
-            const auto &body = field(m, "content");
-            string content;
-            if (body.IsArray()) {
-                for (auto &part : array(body)) {
-                    auto type = text(field(part, "type"));
-                    if (type == "text")
-                        content += text(field(part, "text"));
-                    else {
-                        require(type == "image_url" && role == "user" && content.empty() && r.image.empty() &&
-                                    r.messages.empty(),
-                                "Expected one image before the first user text");
-                        r.image = string(text(field(field(part, "image_url"), "url")));
-                        require(r.image.rfind("data:image/", 0) == 0, "Expected inline image data");
-                    }
-                }
-            } else
-                content = string(text(body));
-            if (role == "system" && r.messages.empty() && r.system.empty())
-                r.system = content;
-            else {
-                require(role == (r.messages.size() % 2 ? "assistant" : "user"),
-                        "Expected alternating user and assistant");
-                r.messages.emplace_back(role, content);
-            }
-        }
-        require(r.messages.size() % 2 == 1, "Expected final user message");
-    }
-    return r;
-}
 Image loadImage(const string &source);
-inline vector<int> encode(const Request &r, Tokenizer &tok, const Image *image = nullptr,
-                          int *first = nullptr) {
+inline vector<Image> imagesFor(const Request &r) {
+    vector<Image> images;
+    if (!r.image.empty())
+        images.emplace_back(loadImage(r.image));
+    size_t total = 0;
+    for (auto &url : r.images) {
+        images.emplace_back(loadImage(url));
+        total += images.back().tokens();
+        require(total <= 8192, "Image tokens exceed visual workspace");
+    }
+    return images;
+}
+inline vector<int> encode(const Request &r, Tokenizer &tok, const vector<Image> &images = {},
+                          vector<int> *positions = nullptr) {
     if (!r.ids.empty())
         return r.ids;
     vector<int> ids;
@@ -140,43 +72,134 @@ inline vector<int> encode(const Request &r, Tokenizer &tok, const Image *image =
             add(s);
             ids.push_back(120001);
         };
-        bool inserted = false;
-        auto msg = [&](const string &type, const string &s) {
-            role(type);
-            if (image && !inserted && type == "user") {
-                ids.push_back(120118);
-                if (first)
-                    *first = ids.size();
-                ids.insert(ids.end(), image->tokens(), 120120);
-                ids.push_back(120119);
-                inserted = true;
-            }
-            if (type == "assistant") {
-                ids.push_back(120029);
-                ids.push_back(120030);
-            }
-            add(s);
-            ids.push_back(120025);
+        size_t imageIndex = 0;
+        auto insert = [&] {
+            require(imageIndex < images.size(), "Missing inline image");
+            ids.push_back(120118);
+            if (positions)
+                positions->push_back(int(ids.size()));
+            ids.insert(ids.end(), images[imageIndex++].tokens(), 120120);
+            ids.push_back(120119);
         };
         role("system");
+        auto preamble = r.tools.prompt();
+        if (!preamble.empty())
+            add(preamble + (r.system.empty() ? "" : "\n\n"), true);
         add(r.system);
         ids.push_back(120039);
         add(r.think ? "reasoning_effort:high" : "reasoning_effort:no_think");
-        ids.push_back(120025);
-        if (r.messages.empty())
-            msg("user", r.prompt);
-        else
-            for (auto &[type, s] : r.messages)
-                msg(type, s);
+        ids.push_back(chat::EndTurn);
+        if (r.messages.empty()) {
+            role("user");
+            if (!images.empty())
+                insert();
+            add(r.prompt);
+            ids.push_back(chat::EndTurn);
+        } else {
+            size_t last = 0;
+            for (size_t i = 0; i < r.messages.size(); ++i)
+                if (r.messages[i].role == "user")
+                    last = i;
+            for (size_t i = 0; i < r.messages.size(); ++i) {
+                auto &t = r.messages[i];
+                role(t.role);
+                if (t.role == "assistant") {
+                    ids.push_back(chat::ThinkBegin);
+                    if (r.think && (r.preserve || i > last))
+                        add(t.reasoning);
+                    ids.push_back(chat::ThinkEnd);
+                }
+                if (!r.image.empty() && t.role == "user" && !imageIndex)
+                    insert();
+                for (size_t j = 0; j < t.parts.size(); ++j) {
+                    if (j)
+                        insert();
+                    add(t.parts[j], t.role == "tool");
+                }
+                add(t.calls, true);
+                ids.push_back(chat::EndTurn);
+            }
+        }
+        require(imageIndex == images.size(), "Unplaced chat image");
         role("assistant");
-        ids.push_back(120029);
+        ids.push_back(chat::ThinkBegin);
         if (!r.think)
-            ids.push_back(120030);
+            ids.push_back(chat::ThinkEnd);
+        if (r.tools.required) {
+            ids.push_back(chat::CallsBegin);
+            if (!r.tools.forced.empty()) {
+                ids.push_back(chat::CallBegin);
+                add(r.tools.forced);
+            }
+        }
     }
     return ids;
 }
+struct Score {
+    int id;
+    float logp;
+    vector<std::pair<int, float>> top;
+};
+inline string probabilities(const Tokenizer &tok, const vector<Score> &scores, bool plain, size_t &offset) {
+    if (scores.empty())
+        return {};
+    auto number = [](float p) { return std::to_string(std::isfinite(p) ? p : -9999.f); };
+    auto detail = [&](int id, float p) {
+        auto piece = tok.piece(id);
+        string bytes;
+        for (unsigned char b : piece) {
+            if (!bytes.empty())
+                bytes += ",";
+            bytes += std::to_string(b);
+        }
+        return "{\"token\":" + json(piece) + ",\"logprob\":" + number(p) + ",\"bytes\":[" + bytes + "]";
+    };
+    string tokens, logp, top, positions, content;
+    for (auto &entry : scores) {
+        if (!plain) {
+            if (!content.empty())
+                content += ",";
+            content += detail(entry.id, entry.logp) + ",\"top_logprobs\":[";
+            bool comma = false;
+            for (auto [id, p] : entry.top) {
+                if (comma)
+                    content += ",";
+                content += detail(id, p) + "}";
+                comma = true;
+            }
+            content += "]}";
+        } else {
+            auto piece = tok.piece(entry.id);
+            if (!tokens.empty()) {
+                tokens += ",";
+                logp += ",";
+                top += ",";
+                positions += ",";
+            }
+            positions += std::to_string(offset);
+            for (unsigned char c : piece)
+                offset += (c & 192) != 128;
+            tokens += json(piece);
+            logp += number(entry.logp);
+            top += "{";
+            bool comma = false;
+            for (auto [id, p] : entry.top) {
+                if (comma)
+                    top += ",";
+                top += json(tok.piece(id)) + ":" + number(p);
+                comma = true;
+            }
+            top += "}";
+        }
+    }
+    if (!plain)
+        return ",\"logprobs\":{\"content\":[" + content + "]}";
+    return ",\"logprobs\":{\"tokens\":[" + tokens + "],\"token_logprobs\":[" + logp + "],\"top_logprobs\":[" +
+           top + "],\"text_offset\":[" + positions + "]}";
+}
 struct Output {
-    string text, thinking;
+    vector<Score> scores;
+    string text, thinking, toolText;
     vector<int> ids;
     int input = 0, cached = 0, rounds = 0, verify = 0, draft = 0, accepted = 0;
     double roundSeconds = 0, draftSeconds = 0;
@@ -196,14 +219,72 @@ struct Output {
     }
     double ttft = 0, tps = 0;
     bool eos = false;
+    vector<chat::Call> toolCalls(const Request &r, uint64_t sequence) const {
+        if (toolText.empty() || !eos)
+            return {};
+        return chat::decode(toolText, r.tools, "call_" + std::to_string(sequence));
+    }
+    string finishReason(const vector<chat::Call> &calls) const {
+        return json(!calls.empty() ? "tool_calls" : eos ? "stop" : "length");
+    }
 };
 struct Sampler {
     std::mt19937 rng;
     vector<float> logits;
     vector<int> ranks;
     explicit Sampler(const Request &r)
-        : rng(r.seed), logits(r.temperature > 0 ? Vocab : 0), ranks(logits.size()) {}
-    int choose(const Request &r, int greedy) {
+        : rng(r.seed), logits(r.temperature > 0 || r.grammar || r.topLogs >= 0 ? Vocab : 0),
+          ranks(logits.size()) {}
+    int constrain(int greedy, const Tokenizer &tok, const chat::Grammar &g, const string &current) {
+        string candidate = current;
+        auto valid = [&](int i) {
+            auto piece = tok.piece(i);
+            if (piece.empty() || i >= 120000)
+                return false;
+            candidate.resize(current.size());
+            candidate.append(piece);
+            return g.test(candidate) != chat::Grammar::Bad;
+        };
+        if (valid(greedy))
+            return greedy;
+        std::iota(ranks.begin(), ranks.end(), 0);
+        auto below = [&](int a, int b) { return logits[a] < logits[b]; };
+        std::make_heap(ranks.begin(), ranks.end(), below);
+        for (auto end = ranks.end(); end != ranks.begin(); --end) {
+            if (valid(ranks.front()))
+                return ranks.front();
+            std::pop_heap(ranks.begin(), end, below);
+        }
+        throw std::runtime_error("No valid JSON token");
+    }
+    int choose(const Request &r, int greedy, Tokenizer &tok, Output &out) {
+        if (r.grammar)
+            return constrain(greedy, tok, *r.grammar, out.text);
+        if (r.topLogs < 0)
+            return sample(r, greedy);
+        // Return log probabilities from the unmodified target distribution.
+        double total = 0;
+        for (float v : logits)
+            total += std::exp(double(v) - logits[greedy]);
+        double z = std::log(total) + logits[greedy];
+        std::iota(ranks.begin(), ranks.end(), 0);
+        std::partial_sort(ranks.begin(), ranks.begin() + r.topLogs, ranks.end(),
+                          [&](int a, int b) { return logits[a] > logits[b]; });
+        Score score{};
+        for (int j = 0; j < r.topLogs; ++j)
+            score.top.emplace_back(ranks[j], float(logits[ranks[j]] - z));
+        // Sampling mutates logits, so preserve the selected logit when needed.
+        if (r.temperature)
+            original = logits;
+        int id = sample(r, greedy);
+        score.id = id;
+        score.logp = float((r.temperature ? original : logits)[id] - z);
+        if (id != chat::EndTurn && id != chat::ThinkBegin && id != chat::ThinkEnd)
+            out.scores.push_back(std::move(score));
+        return id;
+    }
+    vector<float> original;
+    int sample(const Request &r, int greedy) {
         if (!r.temperature)
             return greedy;
         std::iota(ranks.begin(), ranks.end(), 0);
@@ -262,18 +343,15 @@ struct DraftPolicy {
         }
     }
 };
-using Stream = std::function<void(std::string_view, bool)>;
+using Stream = std::function<void(std::string_view, bool, const Score *)>;
 inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt, const Request &r,
                        const Stream &emit = {}) {
     Scheduler::Lease slot(scheduler);
-    Image image;
-    int firstToken = 0;
-    if (!r.image.empty()) {
-        require(opt.vision && r.raw.empty() && r.ids.empty(), "Use --vision and a chat prompt for images");
-        image = loadImage(r.image);
-    }
-    auto ids =
-        slot.exclusive([&](Engine &) { return encode(r, tok, image.width ? &image : nullptr, &firstToken); });
+    require((r.image.empty() && r.images.empty()) || (opt.vision && r.raw.empty() && r.ids.empty()),
+            "Use --vision and a chat prompt for images");
+    auto images = imagesFor(r);
+    vector<int> positions;
+    auto ids = slot.exclusive([&](Engine &) { return encode(r, tok, images, &positions); });
     require(!ids.empty() && r.maxTokens > 0 && ids.size() + r.maxTokens - 1 <= size_t(opt.context),
             "Context exceeded");
     require(r.temperature >= 0 && r.temperature <= 2 && r.k >= 0 && r.k <= Vocab && r.p > 0 && r.p <= 1,
@@ -289,21 +367,33 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
         if (opt.history)
             return engine.prefill(ids.data(), ids.size(), out.cached, logits);
         engine.reset();
-        if (image.width)
-            engine.setImage(image, firstToken);
+        for (size_t i = 0; i < images.size(); ++i)
+            engine.setImage(images[i], positions[i]);
         return engine.append(ids.data(), ids.size(), logits);
-    }));
+    }),
+                           tok, out);
     double first = now();
     out.ttft = first - t;
     DraftPolicy policy;
     bool reasoning = r.think;
+    if (r.tools.required) {
+        out.toolText = "<tool_calls:opensource>";
+        if (!r.tools.forced.empty())
+            out.toolText += "<tool_call:opensource>" + r.tools.forced;
+    }
+    size_t sent = 0;
+    auto flushText = [&] {
+        if (emit && sent < out.text.size())
+            emit(std::string_view(out.text).substr(sent), false, nullptr);
+        sent = out.text.size();
+    };
     int block[8], n = 0, pos = 0;
     for (int i = 0; i < r.maxTokens; ++i) {
         if (i) {
             if (pos == n) {
                 int drafts = 0;
-                bool autoMode = opt.automatic && opt.dfly && r.temperature == 0;
-                bool useDraft = opt.dfly && r.temperature == 0 && r.maxTokens - i >= 2 &&
+                bool autoMode = opt.automatic && opt.dfly && !logits;
+                bool useDraft = opt.dfly && !logits && r.maxTokens - i >= 2 &&
                                 ids.size() + i - 1 + opt.dfly < size_t(opt.context) &&
                                 (!autoMode || policy.tryDraft());
                 double start = now(), draftTime = 0;
@@ -312,7 +402,7 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
                         return engine.speculate(id, r.maxTokens - i, block, drafts, &draftTime);
                     });
                 else {
-                    block[0] = sample.choose(r, slot.decode(id, logits));
+                    block[0] = sample.choose(r, slot.decode(id, logits), tok, out);
                     n = 1;
                 }
                 double elapsed = now() - start;
@@ -328,19 +418,54 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
                 ++out.accepted;
         }
         out.ids.push_back(id);
-        if (id == 120025 && !r.ignoreEos) {
+        if (id == chat::EndTurn && !r.ignoreEos) {
             out.eos = true;
             break;
         }
-        if (id == 120030 || id == 120029) {
-            reasoning = id == 120029;
+        if (id == chat::ThinkEnd || id == chat::ThinkBegin) {
+            reasoning = id == chat::ThinkBegin;
             continue;
         }
         auto piece = tok.piece(id);
-        (reasoning ? out.thinking : out.text).append(piece);
-        if (emit)
-            emit(piece, reasoning);
+        if (!reasoning && !r.tools.functions.empty() && (id == chat::CallsBegin || !out.toolText.empty())) {
+            flushText();
+            out.toolText.append(piece);
+            if (id == chat::CallsEnd) {
+                out.eos = true;
+                break;
+            }
+        } else if (reasoning) {
+            out.thinking.append(piece);
+            if (emit)
+                emit(piece, true, nullptr);
+        } else {
+            out.text.append(piece);
+            size_t keep = 0, stop = string::npos;
+            auto tail = std::string_view(out.text).substr(sent);
+            for (auto &end : r.stop) {
+                stop = std::min(stop, tail.find(end));
+                for (size_t k = std::min(tail.size(), end.size() - 1); k > keep; --k)
+                    if (tail.substr(tail.size() - k) == std::string_view(end).substr(0, k)) {
+                        keep = k;
+                        break;
+                    }
+            }
+            if (stop != string::npos) {
+                out.text.resize(sent + stop);
+                out.eos = true;
+                break;
+            }
+            if (emit && tail.size() > keep)
+                emit(tail.substr(0, tail.size() - keep), false,
+                     out.scores.empty() ? nullptr : &out.scores.back());
+            sent = out.text.size() - keep;
+            if (r.grammar && r.grammar->test(out.text) == chat::Grammar::Complete) {
+                out.eos = true;
+                break;
+            }
+        }
     }
+    flushText();
     out.tps = (out.ids.size() - 1) / std::max(now() - first, 1e-9);
     return out;
 }
