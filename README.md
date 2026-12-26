@@ -8,7 +8,7 @@
 
 ## 构建
 
-已实测 SM120。需要 CMake 3.25+、C++17 编译器、CUDA Toolkit 13、PCRE2 的 8 位库和 RapidJSON。安装 libpng 和 libjpeg 开发包可开启图片解码。安装包中的 `bin/fasthy4flash` 和相对路径 `bin/engine/libhy4_engine.so` 一起使用。
+已实测 SM120。需要 CMake 3.25+、C++17 编译器、CUDA Toolkit 12.8 或更高版本、PCRE2 的 8 位库和 RapidJSON。安装 libpng 和 libjpeg 开发包可开启图片解码。安装包中的 `bin/fasthy4flash` 和相对路径 `bin/engine/libhy4_engine.so` 一起使用。
 
 本版为 `hy::Options` 增加了 `draftModel` 字段。直接使用 C++ 接口的程序需要用配套头文件重新编译，并与同一版本的引擎库一起部署。更新 GGUF 加载或量化布局后，请重启常驻权重的 `hy_iter` 进程。
 
@@ -21,7 +21,9 @@ cmake --install build --prefix "$PWD/out"
 
 日常调整 CUDA 内核时，可单独构建 `fasthy4flash`。启用 `-DHY4_DEVELOPMENT=ON` 后，还可用 `hy_iter` 保留单卡权重并加载新编译的引擎。用法和计时范围见[开发迭代](bench/ITERATION.md)。
 
-主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real;121-real"`。原生注意力需要 SM80 及以上的 BF16 Tensor Core。`--describe-json` 的 `supported_sms` 列出显式编译的目标。配套 Hub 可匹配其中任一架构。旧版 Hub 仅识别主架构。
+主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real;121-real"`。SM80 及以上使用原生 BF16 Tensor Core。`--describe-json` 的 `supported_sms` 列出显式编译的目标。配套 Hub 可匹配其中任一架构。旧版 Hub 仅识别主架构。
+
+SM70 和 SM75 提供实验性兼容后端。用 `-DHY4_SM=75` 编译 Turing 版本。Volta 需要单独选用 CUDA 12.8 或 12.9 并传入 `-DHY4_SM=70`，CUDA 13 已移除该目标的离线编译支持。多个目标包含 SM70 时也有此限制。请使用 `--mla native`。可选的 FlashInfer MLA 仍要求 SM80 及以上。请按实际显存设置 `--cache` 和 `--chunk`。这两条路径已做目标编译和新卡上的 PTX 执行测试，尚待原生设备验收。
 
 原生 MLA 使用项目自带的 CUDA 代码。需要对照 FlashInfer 时，配置 CMake 加上 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party`，使用 FastLLM 的定制头文件，参考提交 `78e1317`。两条路径均不需要 Torch。
 
@@ -57,10 +59,10 @@ M=/models/Hy4.1-flash-INT4
 | --- | --- |
 | `--cache GiB[,GiB...]` | 每卡路由专家和草稿权重上限。可用小数。稠密层、视觉塔、Engram、KV、工作区和驱动占用另计。单卡 `--cache 0` 可将全部路由专家放在 CPU，需关闭草稿 |
 | `--layers N` | 最后 N 个 MoE 层可混推，默认 41。更早的专家层必须全部放在 GPU。空间不足时退出 |
-| `--spread` | 单卡静态混推，将 GPU 专家名额均分到允许混推的层，默认关闭。优先优化解码，关闭跨分块流水。不能与动态交换、磁盘专家、纯 GPU、TP 或 PP 组合。调整放置可能改变输出 |
+| `--spread` | 静态混推时把 GPU 专家名额均分到允许混推的层，支持单卡、TP 和 EP。默认关闭。启用后关闭跨分块流水。不能与动态交换、磁盘专家、纯 GPU 或 PP 组合。调整放置可能改变输出 |
 | `--threads N` / `--load-threads N` | 主机专家线程数和加载线程上限，默认 64 和 48。每阶段读取线程数取两者较小值。Runtime 自动选择可用 NUMA 节点，普通主机使用本地布局 |
-| `--exchange off\|auto\|N` | 默认关闭。每累计至少 128 个计算行，按访问频次交换 GPU 和 CPU 专家。auto 每个混合层至多交换 2 个，正整数指定上限。需可写 CPU 权重，不能和 TP 或磁盘映射专家组合 |
-| `--disk` | 映射冷专家，可降低启动时的拷贝和驻留要求。随机缺页会影响性能 |
+| `--exchange off\|auto\|N` | 默认关闭。官方 INT4、BF16、RadixArk NVFP4 和 GGUF 均可用，支持 TP 和 EP。每累计至少 128 行按访问频次交换 GPU 和 CPU 专家。DFly 只计确认的行。auto 每个混合层至多交换 2 个，正整数指定上限。需可写 CPU 权重，与 `--disk`、`--gpu` 和 `--spread` 互斥 |
+| `--disk` | 仅官方 INT4、BF16 可映射冷专家，降低启动时的拷贝和驻留要求。随机缺页会影响性能 |
 | `--ssd-cache GiB` | 单卡模式下隐含 `--disk`。用固定大小的主存缓存最近用过的专家。按整份专家向下取整。此预算不含文件页缓存、Engram、工作区和 KV。关闭动态交换后可用 |
 | `--host-mb N` / `--device-mb N` | 前者为预热后可执行程序 C++ 分配池的 MiB 上限，默认 512。后者是每卡 CUDA 计算工作区的 MiB 上限，默认 0 按实际形状预分配。权重、KV 和锁页区另计。启动时 `WORKSPACE` 显示实占和预留 |
 | `--engram cpu\|mmap\|disk\|cuda` | 默认将约 118 GiB 表复制到主存。mmap 按需映射，disk 使用按行读取，cuda 将完整表放在所属层的显卡上。全表上卡需要足够总显存和合理的 PP 分布 |
@@ -80,6 +82,8 @@ M=/models/Hy4.1-flash-INT4
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 24,26 --engram mmap --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 26,26 --threads 96 --exchange auto \
+  --engram mmap --context 8192 --chunk 4096 --mla native --suite bench/throughput.jsonl
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --pp 2 --gpu --engram mmap --suite bench/chat.jsonl
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --gpu --tp 2 --ep 2 --dp 2 --batch 4 --engram mmap --suite bench/throughput.jsonl
 CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite bench/chat.jsonl
@@ -90,14 +94,29 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 - `--tp N` 切分专家 W1 和 W2 的输出行，稠密层与投影保留在主卡。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
+双卡混推时，先给主卡留足稠密层、KV 和工作区空间，再用 `--cache` 按卡分配预算。比如官方 INT4 的路由专家共约 71.35 GiB，`--cache 26,26 --dfly 0` 时约 19.35 GiB 留在主存。直连 CLI 启用 DFly2.1 时可改用 `--cache 27.1899603,26 --dfly 4`，为主卡的草稿另加约 1.19 GiB，保持主模型专家分配不变。
+
+静态混推和动态交换都只常驻一份专家权重。提高驻卡总量可以减少主存用量。`--exchange auto` 已包含按层均分，交换会产生搬运开销，也可能因归约顺序变化而改变生成结果。希望固定放置时使用 `--spread`。可用 `--engram disk` 减少进程中映射的 Engram 文件页，仍会使用系统文件缓存，冷读性能取决于存储设备。该选项与 `--disk` 映射冷专家相互独立。
+
 ## 其他权重格式
 
-- [RadixArk NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) 使用完整的 ModelOpt 分片和 `hf_quant_config.json`。路由专家保留 E2M1 权重、每 16 个值一个 E4M3 缩放和 FP32 全局系数，使用 BF16 激活。固定分配常驻权重，单卡预填充可临时调入高频专家，支持 DFly2.1。多卡仅支持 PP，暂不支持专家交换和 SSD 专家缓存。
-- GGUF v3 仅支持 Hy4.1 Flash 布局。已验证 AngelSlim Q4_K_M 和 Maya-L IQ4_XS。每个目录只放一套完整的 `.gguf` 分片和官方 `config.json`、`tokenizer.json`。Maya-L 还需配套的 `.engram-scales.bf16`。可以使用软链接。限单卡静态混推和文本输入。可以用 `--engram mmap` 或 `--engram cpu`。
+- [RadixArk NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) 使用完整的 ModelOpt 分片和 `hf_quant_config.json`。路由专家保留 E2M1 权重、每 16 个值一个 E4M3 缩放和 FP32 全局系数，使用 BF16 激活。支持单卡、TP、EP 和 PP。内置 DFly2.1 可用于单卡或 TP、EP 单槽解码。
+- GGUF v3 仅支持 Hy4.1 Flash 布局。已验证 AngelSlim Q4_K_M 和 Maya-L IQ4_XS。每个目录只放一套完整的 `.gguf` 分片和官方 `config.json`、`tokenizer.json`。Maya-L 还需配套的 `.engram-scales.bf16`。可以使用软链接。支持单卡、TP、EP 和文本输入。Engram 可以用 `mmap`、`cpu` 或 `disk`，Maya-L 按行读盘时同时读取对应的 BF16 缩放。暂不支持 PP。
 - GGUF 推测解码已验证独立的 `Hy4.1-flash-DFly2.1-Q8_0.gguf`。将一个草稿文件放在目标目录或其 `dfly/` 子目录即可供 Hub 或命令行识别。命令行还可用 `--draft-model` 指定外部路径。只在启用推测解码时加载。不要混入其他模型的草稿。
 - GGUF 的 gate 和 up 必须同类型，down 可以不同。Engram 每行 96 个元素，需要由完整块组成。支持下表中的 33 种存储类型。内部重排格式和其他模型的分片布局不在支持范围内。
-- SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡混推时，较长的预填充会把部分高频 CPU 专家按原格式临时调入显卡。编译 CPU 优化版时在目标机器上构建，`FASTLLM_PORTABLE=ON` 可用于兼容性构建。
-- 单卡单槽且规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。其他情况为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
+- SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡、TP 或 EP 混推时，较长的预填充可按原格式临时调入高频 CPU 专家。编译 CPU 优化版时在目标机器上构建，`FASTLLM_PORTABLE=ON` 可用于兼容性构建。
+- 单卡或双卡 TP、单槽且每卡规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。其他情况为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
+
+双卡上可用下列原生 CLI 命令。设置 `M` 为对应模型目录。第一条按输出行切分，按热度动态交换专家。第二条让不同 GPU 持有不同的完整专家，静态混推，按行读取 Engram。两条都为主卡的 DFly2.1 预留约 1.59 GiB。GGUF 的独立草稿未放在模型目录或其 `dfly/` 中时，另加 `--draft-model "$DRAFT"`。
+
+```bash
+dual=(--tp 2 --threads 96 --context 8192 --chunk 4096 --mla native
+      --dfly 4 --confidence 0.60 --suite bench/throughput.jsonl)
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" "${dual[@]}" --cache 27.58718862,26 --exchange auto --engram mmap
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" "${dual[@]}" --ep 2 --cache 31.58718862,38 --spread --engram disk
+```
+
+关闭草稿时使用 `--dfly 0`，移除 `--draft-model`，并将两例的主卡预算分别改为 26 和 30，保持主模型专家放置不变。NVFP4 和 GGUF 均须让未上卡的专家驻留主存，不支持 `--disk` 和 `--ssd-cache`。若显存充足，可以把预算和放置选项一起换成 `--gpu`。
 
 以单卡 GGUF 和外部草稿文件为例，先把 `M` 和 `DRAFT` 分别设置为目标模型目录和草稿文件路径。将草稿放入目标目录后可省略 `--draft-model "$DRAFT"`。推测解码使用贪心验证，阈值可按负载调整。
 
@@ -174,7 +193,7 @@ fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency
 
 Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
-启动规划默认使用 BF16 KV 和原生 MLA，显存不足时允许专家混推。单卡、单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单卡、单槽、贪心解码。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+启动规划默认使用 BF16 KV 和原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，先确认设备支持 P2P。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
 
 ```bash
 "$BIN" --hub-help

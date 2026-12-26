@@ -67,5 +67,26 @@ values in registers.
 Overlap mapped CPU dispatch with the shared gate and up projections for
 partially resident decode layers, including DFly verification blocks.
 
+Decode packed E4M3 directly on pre-Ada devices and reuse the Q4_K
+block header across each warp in the generic GGUF expert decoder.
+Add experimental SM70 and SM75 native MLA, dense projection and INT4
+expert paths with exact input conversion checks and FP32 fallback.
+
+Load TP and EP expert shards through bounded pinned windows. Support
+static spread and exclusive CPU/GPU exchange across ranks. Count only
+committed DFly rows and keep verification inside each exchange window.
+
+Support NVFP4 and GGUF TP, EP and exclusive expert exchange. Keep
+the original block encodings and per-matrix scales, stage NVFP4 reads
+in bounded windows and support on-demand GGUF Engram reads. Exchange
+W1 stripes directly on two peers and enable two-device TP draft plans.
+
+Stage NVFP4, Q4_K, Q5_K and IQ4_XS expert tiles in shared memory for
+SM70 and SM75 prefill. Preserve BF16 input range and FP32 FMA order.
+
+Group dense GEMM blocks by token range on SM70 and SM75. Use one
+accumulator buffer per warp and reuse transposed FP32 operands when
+a BF16 slice cannot be represented exactly in half precision.
+
 The checkpoints, model-repository Python code and dependency build products
 are not distributed in this tree.

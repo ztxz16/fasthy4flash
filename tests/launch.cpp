@@ -8,7 +8,7 @@ int main() {
             auto doc = parse(std::string(R"({"schema":1,"sm":)") + std::to_string(id) + "}");
             require(hy::meta::integer(doc["sm"]) == HyFlash::sm, "Compiled target rejected");
         }
-        auto badTarget = parse(R"({"schema":1,"sm":75})");
+        auto badTarget = parse(R"({"schema":1,"sm":61})");
         require(hy::meta::integer(badTarget["sm"]) != HyFlash::sm, "Unsupported target accepted");
         Weights w;
         w.fixed = 10283;
@@ -61,7 +61,33 @@ int main() {
                 "Short quantized prefill tile");
         auto capped = plan(R"("concurrency":1,"resident":512,"speculative":"off")");
         require(!capped.empty() && capped[0].chunk <= 512, "Resident cap ignored");
+        auto dual = [&] {
+            auto tp = plan(R"("cards":2,"parallel":"tp","speculative":"dfly")");
+            require(!tp.empty() && tp.front().width == 4 && has(tp[0], "--tp") && has(tp[0], "--gpu"),
+                    "Quantized TP draft rejected");
+            auto large = w.experts;
+            w.experts = 110000;
+            auto mixed = plan(R"("cards":2,"parallel":"tp","speculative":"dfly")");
+            w.experts = large;
+            require(!mixed.empty() && mixed[0].hybrid && has(mixed[0], "--spread") &&
+                        has(mixed[0], "--cache") && has(mixed[0], "--tp"),
+                    "Missing mixed TP placement");
+            auto &args = mixed[0].args;
+            auto it = std::find(args.begin(), args.end(), "--cache");
+            require(++it != args.end() && it->find(',') != std::string::npos, "Draft charged to both ranks");
+        };
+        dual();
+        auto pp = plan(R"("cards":2,"parallel":"pp","speculative":"off")");
+        require(!pp.empty() && has(pp[0], "--pp") && !has(pp[0], "--spread"), "NVFP4 PP regression");
         hy::checkpoint = hy::Checkpoint::GGUF;
+        dual();
+        bool ppRejected = false;
+        try {
+            plan(R"("cards":2,"parallel":"pp","speculative":"off")");
+        } catch (const std::exception &) {
+            ppRejected = true;
+        }
+        require(ppRejected, "GGUF accepted PP");
         auto draft = plan(R"("concurrency":1,"speculative":"dfly")");
         require(!draft.empty() && draft[0].width == 4 && draft[0].draft >= w.draft && has(draft[0], "--dfly"),
                 "GGUF companion ignored");

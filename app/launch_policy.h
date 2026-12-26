@@ -133,12 +133,10 @@ struct HyFlash : LaunchDefaults {
     }
     static void check(const Request &r, const Weights &w) {
         if (hy::checkpoint == hy::Checkpoint::GGUF) {
-            require(r.cards == 1, "GGUF requires a single GPU");
+            require(r.parallel != "pp", "GGUF requires TP on two GPUs");
             require(w.draftLimit || (!r.width && r.spec != "mtp" && r.threshold == "auto"),
                     "GGUF DFly2.1 requires a companion GGUF");
         }
-        if (hy::checkpoint == hy::Checkpoint::NVFP4)
-            require(r.cards == 1 || r.parallel != "tp", "NVFP4 multi-GPU requires PP");
         if (hy::launchVision)
             require(w.vision && r.batch == 1 && r.prefix != "on" && (r.spec == "off" || r.spec == "auto") &&
                         !r.width && r.threshold == "auto",
@@ -149,19 +147,21 @@ struct HyFlash : LaunchDefaults {
         require(r.batch <= 8 && r.chunk <= 16384, "Batch or chunk above engine limit");
         require(!r.resident || r.resident >= std::max(256, r.chunk), "Resident KV must cover a prefill chunk");
         if (r.width || r.threshold != "auto" || r.spec == "mtp")
-            require(r.cards == 1 && r.batch <= 1, "DFly requires a single device and one sequence");
+            require(r.parallel != "pp" && r.batch <= 1, "DFly requires one sequence without PP");
     }
     static int draftLimit(const Request &r, const Weights &w) {
-        return !hy::launchVision && r.cards == 1 && r.batch <= 1 ? w.draftLimit : 0;
+        return !hy::launchVision && r.parallel != "pp" && r.batch <= 1 ? w.draftLimit : 0;
     }
     static void fit(Plan &p, const Request &r, const Weights &w) {
-        if (r.cards > 1 && hy::checkpoint == hy::Checkpoint::NVFP4)
+        // Preserve automatic PP on NVFP4 for devices without P2P. A
+        // requested draft or explicit TP uses the shared-KV TP path.
+        if (r.cards > 1 && r.parallel == "auto" && !p.width && hy::checkpoint == hy::Checkpoint::NVFP4)
             p.parallel = "pp";
         if (!r.chunk) {
             // Larger groups amortize per-expert unpacking when there is
             // room for the working set. Respect resident and planner caps.
-            const bool wide =
-                hy::checkpoint != hy::Checkpoint::Native && r.budget >= 65536 && r.cards == 1 && p.batch == 1;
+            const bool wide = hy::checkpoint != hy::Checkpoint::Native && r.budget >= 65536 &&
+                              p.parallel != "pp" && p.batch == 1;
             int cap = wide ? 4096 : 512;
             p.chunk = std::min({p.chunk, cap, r.resident ? r.resident : p.context});
         }
@@ -206,7 +206,9 @@ struct HyFlash : LaunchDefaults {
             p.workspace += 224 + (p.width ? 280 : 0);
         p.graphs = 512 + p.batch * 96;
         p.extra = 1536;
-        Size full = r.cards == 1 ? w.experts : (w.experts * 21 + 40) / 41;
+        Size full = r.cards == 1         ? w.experts
+                    : p.parallel == "pp" ? (w.experts * 21 + 40) / 41
+                                         : (w.experts + 1) / 2;
         Size room = std::max<Size>(0, r.budget - p.peak());
         p.hybrid = full > room && r.offload != "deny";
         p.experts = p.hybrid ? room / 1024 * 1024 : full;
@@ -214,11 +216,14 @@ struct HyFlash : LaunchDefaults {
         p.host = 6144 + cold + (r.engram == "cpu" ? w.table : 0) + mib(rows * (p.context - hot) * p.batch);
         if (r.cards > 1)
             p.arg("--" + p.parallel, r.cards);
-        if (p.hybrid)
-            p.arg("--cache", std::to_string((p.experts + (p.width ? w.draft : 0)) / 1024.0));
-        else
+        if (p.hybrid) {
+            auto cache = std::to_string((p.experts + (p.width ? w.draft : 0)) / 1024.0);
+            if (r.cards > 1 && p.width)
+                cache += "," + std::to_string(p.experts / 1024.0);
+            p.arg("--cache", cache);
+        } else
             p.args.push_back("--gpu");
-        if (p.hybrid && r.cards == 1 && p.batch == 1 &&
+        if (p.hybrid && p.parallel != "pp" && p.batch == 1 &&
             (p.context <= 8192 || hy::checkpoint == hy::Checkpoint::NVFP4 ||
              (hy::checkpoint == hy::Checkpoint::GGUF && r.budget >= 65536)))
             p.args.push_back("--spread");
