@@ -16,7 +16,17 @@ struct DecodeSignals {
 };
 using SystemSignal = cuda::atomic_ref<int, cuda::thread_scope_system>;
 
-__global__ void postExperts(DecodeSignals *signals, int layer, const Task *tasks, Task *dst, int rows) {
+__global__ void postExperts(DecodeSignals *signals, int layer, const Task *tasks, Task *dst, int rows,
+                            MatrixView gate, MatrixView up, const B *x, B *hidden) {
+    // CTA zero publishes the complete packet as soon as routing is ready.
+    // The remaining CTAs do independent shared-expert work while the CPU
+    // starts on cold routes. The next kernel consumes the gated output.
+    if (blockIdx.x) {
+        int row = ((blockIdx.x - 1) * blockDim.x + threadIdx.x) / 32;
+        int token = row / Width;
+        sharedGateUp(gate, up, x + token * Hidden, hidden + token * Width, row % Width);
+        return;
+    }
     static_assert(sizeof(Task) % sizeof(Vec) == 0);
     for (int i = threadIdx.x; i < rows * (sizeof(Task) / sizeof(Vec)); i += blockDim.x)
         reinterpret_cast<Vec *>(dst)[i] = reinterpret_cast<const Vec *>(tasks)[i];

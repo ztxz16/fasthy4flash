@@ -88,7 +88,7 @@ struct MlaWorkspace {
     std::vector<MlaPlan> plans;
     Byte *partials;
 #endif
-    template <class Pool> void init(Pool &r, int n, Mla backend) {
+    template <class Pool> void init(Pool &r, [[maybe_unused]] int n, Mla backend) {
         if (backend == Mla::Native) {
             initNativeMla();
             split = r.template allocate<float>(MaxVerifyRows * MlaDecodeSplits * 32 * 514);

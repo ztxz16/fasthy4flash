@@ -40,6 +40,16 @@ void Matmul::gemm(Op o, int n) {
         expand<<<(w.k * w.n + 2047) / 2048, 256, 0, stream>>>(w, scratch);
         w.w = scratch;
     }
+    // Two sets of 32 sliding heads share the same latent input. Keep
+    // the original token stride and the full 512-element reduction.
+    // On SM12x this avoids a slower wide GEMM for long chunks.
+    if (splitKV && n >= 8192 && w.n == 64 * 448 && w.k == 512) {
+        constexpr int half = 32 * 448;
+        GPU(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, half, n, 512, &one, w.w, CUDA_R_16BF,
+                                       512, half * 512, o.x, CUDA_R_16BF, 512, 0, &zero, o.y, CUDA_R_16BF, w.n,
+                                       half, 2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        return;
+    }
     GPU(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, w.n, n, w.k, &one, w.w, CUDA_R_16BF, w.k, o.x,
                      CUDA_R_16BF, w.k, &zero, o.y, CUDA_R_16BF, w.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 }

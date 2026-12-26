@@ -299,6 +299,7 @@ struct Engine::Impl {
         // expert output. Keep the asynchronous host results separate.
         constexpr size_t headSize = 64 * 256, kvSize = 64 * 448, dense = 13824;
         constexpr size_t elements = 3 * headSize + kvSize;
+        static_assert(2 * Width <= dense);
         static_assert(2 * (dense + Routes * Width) <= elements && 5 * Hidden <= headSize);
         q = res.allocate<B>(n * elements);
         kv = q + n * headSize;
@@ -352,7 +353,10 @@ struct Engine::Impl {
         if (!resident)
             owned = std::make_unique<Store>(path, opts, first, end);
         store = resident ? resident : owned.get();
-        mm.fusedW8 = opts.fastPrefill && store->projectionScalesFit && initProjection(device);
+        if (opts.fastPrefill && initProjection(device)) {
+            mm.fusedW8 = store->projectionScalesFit;
+            mm.splitKV = true;
+        }
         if (store->stats.hostLayers) {
             team = std::make_unique<HostTeam>(
                 o.threads, opts.chunk, store->model.format,
@@ -498,8 +502,7 @@ struct Engine::Impl {
             if (heads == 64 && n > rewindRows) {
                 // Compact BF16 ring. The sparse indexer's key scratch is
                 // available here for the 64 shared positional columns.
-                launchSliding(stream, c, base, n, q, kva, kv, keys, gate, a.sink, att,
-                              pairWindows && seq().used >= 511);
+                launchSliding(stream, c, base, n, q, kva, kv, keys, gate, a.sink, att, pairWindows);
             } else if (c.units != 448) {
                 if (heads == 32)
                     attend<32, false, true>
@@ -574,6 +577,17 @@ struct Engine::Impl {
             residualNorm<<<n, 768, 0, s>>>(l.attn, h, y, nullptr, post);
     }
     void dense(const Layer &l, int n) {
+        if (n >= 1024 && l.gate.n == Width && opts.fastPrefill &&
+            (store->model.format == Format::GGUF || store->model.format == Format::NVFP4)) {
+            // The concatenated result fits in gu (sized for the 13824-wide
+            // dense layer). Compact it into up before the down projection.
+            auto w = l.gate;
+            w.n *= 2;
+            mm.run(n, {w, x, gu});
+            activatePair<<<dim3(Width / 256, n), 256, 0, s>>>(gu, up);
+            mm.run(n, {l.down, up, shared});
+            return;
+        }
         if (n == 1 || (n <= 3 && !mm.verify))
             sharedFFN<<<dim3(l.gate.n / 8, n), 256, 0, s>>>(l.gate, l.up, x, gu);
         else {
@@ -593,10 +607,11 @@ struct Engine::Impl {
         expertDown<Packed, false, NV, GG><<<grid, 256, 0, s>>>(l.experts, l.resident, packets, mid, gpuOut);
     }
     void moe(const Layer &l, int i, int n, Lookahead *ahead) {
-        // A partially resident layer can execute its shared projections
-        // inside the same two GPU kernels as a fully resident layer.
+        // With mapped CPU dispatch, publish the routes before completing
+        // the shared gate/up. Its down projection still runs in expertGate.
         bool fuse = n <= 8 && l.resident > 0 && opts.tp == 1;
-        int rows = Width + Experts + (fuse ? Width : 0);
+        bool mapped = capturingDecode && l.resident < Experts;
+        int rows = Width + Experts + (fuse && !mapped ? Width : 0);
         bool large = n >= 128 && opts.fastPrefill && !l.router.scale && !l.in.scale;
         if (large) {
             // Keep FP32 router output and write BF16 latents directly to the
@@ -615,8 +630,10 @@ struct Engine::Impl {
         int kstage = dispatch[i].staged(n);
         auto map = kstage ? reinterpret_cast<int *>(cpuOut) : nullptr;
         bool hostSum = dispatch[i].compact(n);
-        if (capturingDecode && l.resident < Experts) {
-            postExperts<<<1, 512, 0, s>>>(signals, i, packets, cpuPacket, n);
+        if (mapped) {
+            int blocks = fuse ? 1 + n * Width / 8 : 1;
+            postExperts<<<blocks, fuse ? 256 : 512, 0, s>>>(signals, i, packets, cpuPacket, n, l.gate, l.up, x,
+                                                            gu);
         } else if (l.resident < Experts) {
             // A side stream runs the host work between ordered copies. Its
             // callback never calls CUDA. The main stream runs the shared FFN.
@@ -687,7 +704,7 @@ struct Engine::Impl {
             exchangeChunk(*ahead, n);
             ahead->done = stop;
         }
-        if (capturingDecode && l.resident < Experts)
+        if (mapped)
             waitExperts<<<1, 1, 0, s>>>(signals, i);
         else if (l.resident < Experts)
             GPU(cudaStreamWaitEvent(s, res.finished));

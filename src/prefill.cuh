@@ -39,7 +39,7 @@ constexpr int PairBytes = 32 * PairStride * sizeof(float);
 template <int Heads, int Limit, bool Direct = false, bool Paired = false>
 __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B *gate, const float *sinks,
                                int n, B *output, float *work, int offset = 0, const B *chunk = nullptr,
-                               const B *rotated = nullptr) {
+                               const B *rotated = nullptr, int rowOffset = 0) {
     constexpr bool local = Heads == 64;
     static_assert(!Paired || (local && Direct && Limit == 528));
     constexpr int sets = Paired ? 2 : 1;
@@ -47,8 +47,8 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
     constexpr int stride = Paired ? PairStride : Direct ? Limit + 8 : Limit;
     constexpr bool onChip = Limit == 528;
     __shared__ float shared[onChip && !Paired ? 16 * stride : 1];
-    extern __shared__ float windows[];
-    int head = blockIdx.x, first = blockIdx.y * sets * 16;
+    extern __shared__ __align__(8) float windows[];
+    int head = blockIdx.x, first = rowOffset + blockIdx.y * sets * 16;
     float *scores = Paired ? windows : onChip ? shared : work + (blockIdx.y * Heads + head) * 16 * stride;
     int w = threadIdx.x / 32, lane = threadIdx.x % 32;
     int row = lane / 4, part = (lane % 4) * 2;
@@ -72,6 +72,10 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
             return j;
     };
     auto address = [&](int i) -> const B * {
+        // Paired CTAs are entirely inside this chunk. Their 544th
+        // load is masked, but must still have a valid address.
+        if constexpr (Paired)
+            return chunk + ((first - 511 + i) * Heads + head) * 448;
         int idx = index(i);
         if constexpr (Direct)
             return (idx < 0 ? cache.kv + (idx + cache.capacity) * Heads * 448 : chunk + idx * Heads * 448) +
@@ -91,10 +95,10 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
     for (int j = 8 * w; j < length + (sets - 1) * 16; j += 64) {
         int token = j + row;
         const B *key = address(token) + part;
-        int idx = index(token);
-        const B *pe =
-            (Direct && idx >= 0 ? rotated + idx * 64 : cache.pe + (idx + (Direct ? cache.capacity : 0)) * 64) +
-            part;
+        int idx = Paired ? first - 511 + token : index(token);
+        const B *pe = (Paired || (Direct && idx >= 0) ? rotated + idx * 64
+                                                      : cache.pe + (idx + (Direct ? cache.capacity : 0)) * 64) +
+                      part;
         Acc a[sets]{};
 #pragma unroll
         for (int k = 0; k < 256; k += 16) {
@@ -121,22 +125,57 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
         }
     }
     __syncthreads();
-    for (int r = w; r < sets * 16; r += 8) {
-        float *p = scores + r * stride + (r & 16);
-        float mx = sinks[head];
-        for (int i = 2 * lane; i < length; i += 64)
-            mx = fmaxf(mx, fmaxf(p[i], p[i + 1]));
-        mx = warp<true>(mx);
-        float sum = 0;
-        for (int i = 2 * lane; i < length; i += 64) {
-            float a = __expf(p[i] - mx), b1 = __expf(p[i + 1] - mx);
-            p[i] = a;
-            p[i + 1] = b1;
-            sum += a + b1;
+    if constexpr (Paired) {
+        // A full 528-key window has nine pairs per lane at most.
+        // Keep them live through max, sum and normalization, leaving
+        // the order of both warp reductions unchanged.
+#pragma unroll 1
+        for (int r = w; r < sets * 16; r += 8) {
+            constexpr int pairs = (Limit + 63) / 64;
+            float2 z[pairs];
+            float *p = scores + r * stride + (r & 16);
+            float mx = sinks[head];
+#pragma unroll
+            for (int j = 0; j < pairs; ++j) {
+                int i = j * 64 + 2 * lane;
+                z[j] = (i < length) ? *reinterpret_cast<float2 *>(p + i)
+                                    : make_float2(-CUDART_INF_F, -CUDART_INF_F);
+                mx = fmaxf(mx, fmaxf(z[j].x, z[j].y));
+            }
+            mx = warp<true>(mx);
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < pairs; ++j) {
+                z[j].x = __expf(z[j].x - mx);
+                z[j].y = __expf(z[j].y - mx);
+                sum += z[j].x + z[j].y;
+            }
+            float inv = 1.f / (warp(sum) + __expf(sinks[head] - mx));
+#pragma unroll
+            for (int j = 0; j < pairs; ++j) {
+                int i = j * 64 + 2 * lane;
+                if (i < length)
+                    p[i] = __uint_as_float(bits(b(z[j].x * inv), b(z[j].y * inv)));
+            }
         }
-        float inv = 1.f / (warp(sum) + __expf(sinks[head] - mx));
-        for (int i = 2 * lane; i < length; i += 64)
-            p[i] = __uint_as_float(bits(b(p[i] * inv), b(p[i + 1] * inv)));
+    } else {
+        for (int r = w; r < sets * 16; r += 8) {
+            float *p = scores + r * stride + (r & 16);
+            float mx = sinks[head];
+            for (int i = 2 * lane; i < length; i += 64)
+                mx = fmaxf(mx, fmaxf(p[i], p[i + 1]));
+            mx = warp<true>(mx);
+            float sum = 0;
+            for (int i = 2 * lane; i < length; i += 64) {
+                float a = __expf(p[i] - mx), b1 = __expf(p[i + 1] - mx);
+                p[i] = a;
+                p[i + 1] = b1;
+                sum += a + b1;
+            }
+            float inv = 1.f / (warp(sum) + __expf(sinks[head] - mx));
+            for (int i = 2 * lane; i < length; i += 64)
+                p[i] = __uint_as_float(bits(b(p[i] * inv), b(p[i + 1] * inv)));
+        }
     }
     __syncthreads();
     Acc acc[sets][4]{};
@@ -165,7 +204,7 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
     // second sees the last 16. The middle 512 keys feed both.
     if constexpr (Paired)
         accumulate(0, 0, 1);
-    constexpr int unrollPV = Direct ? 8 : 1;
+    constexpr int unrollPV = Paired ? 4 : Direct ? 8 : 1;
 #pragma unroll unrollPV
     for (int k = (sets - 1) * 16; k < length; k += 16)
         accumulate(k, 0, sets);
@@ -188,6 +227,24 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
             write(r + 8, c + 4, acc[h][j].w);
         }
     }
+}
+
+// A short prefix can still need the previous ring. Leave the final
+// partial window (including the masked lookahead) on the guarded path.
+inline void slidingTiles(cudaStream_t stream, Cache c, const int *base, int n, const B *q, const B *kv,
+                         const B *keys, const B *gate, const float *sink, B *att, bool pair) {
+    int pairs = pair && n > 544 ? (n - 513) / 32 : 0;
+    auto single = [&](int start, int count) {
+        tiledAttention<64, 528, true><<<dim3(64, (count + 15) / 16), 256, 0, stream>>>(
+            base, c, q, gate, sink, n, att, nullptr, 0, kv, keys, start);
+    };
+    if (!pairs)
+        return single(0, n);
+    single(0, 512);
+    tiledAttention<64, 528, true, true><<<dim3(64, pairs), 256, PairBytes, stream>>>(
+        base, c, q, gate, sink, n, att, nullptr, 0, kv, keys, 512);
+    int tail = 512 + pairs * 32;
+    single(tail, n - tail);
 }
 
 inline bool prepareSliding(int device) {

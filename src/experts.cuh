@@ -6,12 +6,19 @@
 
 namespace hy {
 // Shared gate and up are independent projections of the same normalized input.
-__global__ void sharedFFN(MatrixView gate, MatrixView up, const B *input, B *out) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    input += blockIdx.y * Hidden;
+__device__ inline void sharedGateUp(MatrixView gate, MatrixView up, const B *input, B *out, int row) {
     float g = dotRow<false>(gate, input, row), u = dotRow<false>(up, input, row);
     if (threadIdx.x % 32 == 0)
-        out[blockIdx.y * gate.n + row] = silu(roundB(g), roundB(u), false);
+        out[row] = silu(roundB(g), roundB(u), false);
+}
+__global__ void sharedFFN(MatrixView gate, MatrixView up, const B *input, B *out) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    sharedGateUp(gate, up, input + blockIdx.y * Hidden, out + blockIdx.y * gate.n, row);
+}
+__global__ void activatePair(const B *pair, B *out) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    auto gate = pair + blockIdx.y * Width * 2;
+    out[blockIdx.y * Width + col] = silu(f(gate[col]), f(gate[Width + col]), false);
 }
 __global__ void activate(const B *gate, const B *up, B *out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -94,10 +101,7 @@ __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *sc
         if (last)
             selectRoutes(scores + blockIdx.y * Experts, bias, task[blockIdx.y], map, counts, false);
     } else if (row >= Experts + Width) {
-        row -= Experts + Width;
-        float g = dotRow<false>(gate, x, row), u = dotRow<false>(up, x, row);
-        if (!(threadIdx.x % 32))
-            hidden[blockIdx.y * Width + row] = silu(roundB(g), roundB(u), false);
+        sharedGateUp(gate, up, x, hidden + blockIdx.y * Width, row - Experts - Width);
     } else {
         row -= Experts;
         float v = dotRow<false>(in, x, row);

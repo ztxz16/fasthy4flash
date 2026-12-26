@@ -1,4 +1,4 @@
-#include "experts.cuh"
+#include "decode_dispatch.cuh"
 #include "grouped.cuh"
 #include "engram.cuh"
 #include "kernel_support.cuh"
@@ -398,6 +398,50 @@ void checkExperts() {
     require(std::equal(intermediate.ptr, intermediate.ptr + batch * Routes * Width, wideMid.ptr),
             "W1 shard mismatch");
 }
+void checkDecodeDispatch() {
+    constexpr int maxRows = 8;
+    Buffer<DecodeSignals> signals(1);
+    Buffer<Task> packets(maxRows), host(maxRows);
+    Buffer<B> gate(Width * Hidden), up(Width * Hidden), x(maxRows * Hidden);
+    Buffer<B> expected(maxRows * Width), hidden(maxRows * Width);
+    MatrixView g{gate.ptr, nullptr, Width, Hidden}, u{up.ptr, nullptr, Width, Hidden};
+    std::mt19937 rng(23);
+    auto value = [&] { return encodeB((int(rng() % 257) - 128) / 512.f); };
+    for (int j = 0; j < Width * Hidden; ++j) {
+        gate[j] = value();
+        up[j] = value();
+    }
+    for (int j = 0; j < maxRows * Hidden; ++j)
+        x[j] = value();
+    for (int i = 0; i < maxRows; ++i) {
+        for (int j = 0; j < Routes; ++j) {
+            packets[i].id[j] = i * Routes + j;
+            packets[i].weight[j] = float(i * Routes + j + 1);
+        }
+        std::copy_n(x.ptr + i * Hidden, Width, packets[i].x);
+    }
+    for (int n : {1, 5, 8}) {
+        sharedFFN<<<dim3(Width / 8, n), 256>>>(g, u, x.ptr, expected.ptr);
+        GPU(cudaDeviceSynchronize());
+        for (bool fuse : {false, true}) {
+            signals[0].request = 0;
+            GPU(cudaMemset(host.ptr, 0, maxRows * sizeof(Task)));
+            GPU(cudaMemset(hidden.ptr, 0, maxRows * Width * sizeof(B)));
+            postExperts<<<fuse ? 1 + n * Width / 8 : 1, fuse ? 256 : 512>>>(
+                signals.ptr, 3, packets.ptr, host.ptr, n, g, u, x.ptr, hidden.ptr);
+            GPU(cudaDeviceSynchronize());
+            require(signals[0].request == 3 && !std::memcmp(host.ptr, packets.ptr, n * sizeof(Task)),
+                    "Invalid decode packet");
+            if (fuse)
+                require(std::equal(expected.ptr, expected.ptr + n * Width, hidden.ptr),
+                        "Decode shared activation mismatch");
+            else
+                require(std::all_of(hidden.ptr, hidden.ptr + n * Width, [](B v) { return v == 0; }),
+                        "Unexpected shared projection");
+        }
+    }
+}
+
 void checkEngram() {
     constexpr int n = 3;
     Memory mem{};
@@ -449,6 +493,7 @@ void testExperts() {
     checkHyperDot();
     checkResidualDot();
     checkParallelRoutes();
+    checkDecodeDispatch();
     checkExperts();
     // Compare full and partial 64-token staged tiles against the
     // 32-token resident path, including both sides of the tile boundary.

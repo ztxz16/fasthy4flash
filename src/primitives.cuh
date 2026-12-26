@@ -94,16 +94,28 @@ __device__ __forceinline__ Vec restore(MatrixView w, int i) {
             __byte_perm(h.y, b, 0x7362)};
     return *reinterpret_cast<Vec *>(&v);
 }
+__device__ inline float dot8(Vec a, Vec z, float sum) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        sum = fmaf(f(a.x[j]), f(z.x[j]), sum);
+    return sum;
+}
 template <bool FP8, int K = 0> __device__ inline float dotRow(MatrixView w, const B *x, int row) {
     float v = 0;
     if constexpr (!FP8) {
-        auto q = static_cast<const B *>(w.w) + size_t(row) * w.k;
-        for (int col = (threadIdx.x % 32) * 8; col < w.k; col += 256) {
-            auto a = w.tails ? restore(w, row * w.k + col) : vec(q + col), z = vec(x + col);
-#pragma unroll
-            for (int j = 0; j < 8; ++j)
-                v = fmaf(f(a.x[j]), f(z.x[j]), v);
+        // Unpacked rows stream once. Avoid displacing the activation
+        // vector and the following projection's inputs from the cache.
+        if (!w.tails) {
+            auto q = static_cast<const B *>(w.w) + size_t(row) * w.k;
+#pragma unroll 4
+            for (int col = (threadIdx.x % 32) * 8; col < w.k; col += 256) {
+                auto words = __ldcs(reinterpret_cast<const uint4 *>(q + col));
+                v = dot8(*reinterpret_cast<const Vec *>(&words), vec(x + col), v);
+            }
+            return warp(v);
         }
+        for (int col = (threadIdx.x % 32) * 8; col < w.k; col += 256)
+            v = dot8(restore(w, row * w.k + col), vec(x + col), v);
     } else {
         int width = K ? K : w.k;
         auto q = static_cast<const Byte *>(w.w) + size_t(row) * width;

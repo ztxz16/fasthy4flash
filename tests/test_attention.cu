@@ -171,12 +171,10 @@ void checkSlidingRing() {
     int device;
     GPU(cudaGetDevice(&device));
     if (prepareSliding(device)) {
-        constexpr int full = n / 32 * 32;
-        tiledAttention<64, 528, true, true><<<dim3(heads, full / 32), 256, PairBytes>>>(
-            base.ptr + 2, compact, rotated.ptr, gate.ptr, sinks.ptr, full, actual.ptr, nullptr, 0, keys.ptr,
-            newPe.ptr);
+        slidingTiles(nullptr, compact, base.ptr + 2, n, rotated.ptr, keys.ptr, newPe.ptr, gate.ptr, sinks.ptr,
+                     actual.ptr, true);
         GPU(cudaDeviceSynchronize());
-        require(std::equal(ref.ptr, ref.ptr + full * width, actual.ptr), "Paired sliding output changed");
+        require(std::equal(ref.ptr, ref.ptr + n * width, actual.ptr), "Paired sliding output changed");
     }
     tiledAttention<64, 528, true><<<dim3(heads, (n + 15) / 16), 256>>>(base.ptr + 2, compact, rotated.ptr,
                                                                        gate.ptr, sinks.ptr, n, actual.ptr,

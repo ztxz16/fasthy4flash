@@ -8,6 +8,7 @@ struct MlaTile {
     alignas(16) B kv[2][32][576];
     float dot[32][40], scale[32], sum[32], maximum[32];
     alignas(16) B prob[32][40];
+    int groups[512];
 };
 __device__ inline uint2 mlaK(unsigned addr) {
     uint2 x;
@@ -60,10 +61,18 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         copyAsync16(v < keep * 2 ? matrixAddr(s.kv[1], head, v) : matrixAddr(tail, head, v - keep * 2), p);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
+    // Load the selection once per row. Each four-token group would
+    // otherwise introduce a dependent global read before every KV tile.
+    // Decode partitions touch only their own contiguous slice of the list.
+    if (pos >= 2048) {
+        for (int i = begin / 4 + t; i < (stop + 3) / 4; i += 256)
+            s.groups[i] = chosen[r * 512 + i];
+        __syncthreads();
+    }
     auto load = [&](int start, int stage) {
         int j = t / 8, v = t % 8;
         int k = min(start + j, stop - 1);
-        int index = pos >= 2048 ? chosen[r * 512 + k / 4] * 4 + k % 4 : k;
+        int index = pos >= 2048 ? s.groups[k / 4] * 4 + k % 4 : k;
         auto key = c.read(index, 32, c.rows ? c.rows[r].high : base[-1]);
 #pragma unroll
         for (int i = 0; i < 64; i += 8)

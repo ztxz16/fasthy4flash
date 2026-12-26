@@ -57,6 +57,33 @@ void checkBlockProjection() {
         for (int j = 0; j < n; ++j)
             require(readB(expected[j * n + i]) == readB(actual[i * n + j]), "Block FP8 weight mismatch");
 }
+void checkSlidingKV() {
+    int major = 0;
+    GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
+    if (major != 12)
+        return;
+    // Select distinct columns at the start and end of an odd-length
+    // chunk. Check both sides of the 32-head boundary and token stride.
+    constexpr int rows = 8193, cols = 64 * 448, k = 512;
+    Buffer<B> weights(cols * k), input(rows * k), output(rows * cols);
+    std::fill_n(input.ptr, rows * k, B{});
+    for (int i = 0; i < rows; ++i)
+        input[i * k + (i * 3 + 7) % k] = encodeB(1.f);
+    for (int j = 0; j < cols; ++j)
+        for (int c = 0; c < k; ++c)
+            weights[j * k + c] = encodeB(float((j * 17 + c * 11 + j / (cols / 2)) % 251 - 125));
+    cublasHandle_t handle{};
+    GPU(cublasCreate(&handle));
+    Matmul mm{nullptr, handle, nullptr};
+    mm.splitKV = true;
+    mm.run(rows, {{weights.ptr, nullptr, cols, k}, input.ptr, output.ptr});
+    GPU(cudaDeviceSynchronize());
+    GPU(cublasDestroy(handle));
+    for (int i : {0, 1, rows / 2, rows - 2, rows - 1})
+        for (int j : {0, 1, cols / 2 - 1, cols / 2, cols / 2 + 1, cols - 1})
+            require(output[i * cols + j] == weights[j * k + (i * 3 + 7) % k],
+                    "Sliding KV head or token stride mismatch");
+}
 void checkProjections() {
     // An FP8 query and a BF16 KV projection in one launch. Include padded
     // widths and require exact agreement with separate one-row kernels.
@@ -95,5 +122,6 @@ void checkProjections() {
 void testProjection() {
     checkLosslessProjection();
     checkBlockProjection();
+    checkSlidingKV();
     checkProjections();
 }

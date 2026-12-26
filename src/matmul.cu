@@ -65,12 +65,8 @@ __device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (
         for (int i = lane * 8; i < w.k; i += 256) {
             auto a = w.tails ? restore(w, row * w.k + i) : vec(p + i);
 #pragma unroll
-            for (int t = 0; t < N; ++t) {
-                auto z = vec(x + min(t, n - 1) * w.k + i);
-#pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    sum[t] = fmaf(f(a.x[j]), f(z.x[j]), sum[t]);
-            }
+            for (int t = 0; t < N; ++t)
+                sum[t] = dot8(a, vec(x + min(t, n - 1) * w.k + i), sum[t]);
         }
     }
 #pragma unroll

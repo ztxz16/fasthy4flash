@@ -14,6 +14,7 @@ struct Matmul {
     B *scratch;
     bool verify = false;
     bool fusedW8 = false;
+    bool splitKV = false;
     const void *dense(MatrixView w);
     void gemm(Op o, int n);
     void run(int n, Op a, Op b = {}, Op c = {}, Op d = {}, Op e = {});
