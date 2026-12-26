@@ -52,6 +52,211 @@ void checkHyperDot() {
     GPU(cudaDeviceSynchronize());
     require(std::equal(reference.ptr, reference.ptr + n * 216, actual.ptr), "iHC projection order changed");
 }
+// Compare the grouped prefill path with scalar decode for a partial last
+// tile, interleaved expert IDs and a mixture of resident and cold routes.
+// Large batches scatter in parallel, so order within a tile is unspecified.
+void checkParallelRoutes() {
+    constexpr int n = 4099;
+    Buffer<Task> tasks(n);
+    Buffer<int> slots(n * Experts), total(Grouped::Counts), map(Experts);
+    Buffer<Tile> tiles(Experts + n * Routes / 8);
+    Grouped group{slots.ptr, tiles.ptr, total.ptr};
+    std::fill_n(map.ptr, Experts, -1);
+    map[37] = 0;
+    map[38] = 1;
+    for (int r = 0; r < n; ++r)
+        for (int j = 0; j < Routes; ++j)
+            tasks[r].id[j] = 37 + (r + j) % Routes;
+    group.route<8>(nullptr, n, {0, 2}, tasks.ptr, map.ptr);
+    GPU(cudaDeviceSynchronize());
+    auto tail = group.tails(n);
+    require(*group.total == 128 && *tail.total == 2, "Incorrect parallel tile count");
+    std::vector<bool> seen(2 * n);
+    for (auto set : {group, tail}) {
+        for (int i = 0; i < *set.total; ++i) {
+            auto tile = set.tiles[i];
+            require(tile.expert >= 0 && tile.expert < 2 && tile.valid == (set.tiles == group.tiles ? 64 : 3),
+                    "Incorrect parallel route tile");
+            for (int j = 0; j < tile.valid; ++j) {
+                int id = slots[tile.first + j];
+                require(id >= 0 && id < n * Routes && map[tasks[id / Routes].id[id % Routes]] == tile.expert,
+                        "Incorrect parallel route");
+                int key = tile.expert * n + id / Routes;
+                require(!seen[key], "Repeated parallel route");
+                seen[key] = true;
+            }
+        }
+    }
+}
+
+void checkQuantizedExperts(int n, std::initializer_list<int> types) {
+    constexpr int keep = 2;
+    const int elems = n * Routes * Width;
+    Buffer<Task> tasks(n);
+    Buffer<int> slots(n * Experts), total(Grouped::Counts);
+    Buffer<Tile> tiles(Experts + n * Routes / 8);
+    Buffer<B> mid(elems), out(elems), ref(elems), refDown(elems);
+    Grouped group{slots.ptr, tiles.ptr, total.ptr};
+    std::mt19937 rng(522);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < Routes; ++j)
+            tasks[i].id[j] = (i + j) % Routes;
+        for (auto &v : tasks[i].x)
+            v = encodeB((int(rng() % 257) - 128) / 128.f);
+    }
+    for (int type : types) {
+        int bytes = gg::blockBytes(type);
+        size_t size = type >= 0 ? Matrix / gg::blockSize(type) * bytes : NvMatrix;
+        Buffer<Byte> data(3 * keep * size);
+        for (size_t j = 0; j < 3 * keep * size; ++j)
+            data[j] = Byte(rng());
+        for (int m = 0; m < 3 * keep; ++m) {
+            auto w = data.ptr + m * size;
+            if (type < 0) {
+                for (size_t j = 0; j < Matrix / 16; ++j)
+                    w[Matrix / 2 + j] = Byte(1 + rng() % 76);
+                float global = 0.002f * (1 + m);
+                std::memcpy(w + Matrix / 2 + Matrix / 16, &global, sizeof(global));
+            } else
+                for (size_t b = 0; b < size / bytes; ++b) {
+                    auto p = w + b * bytes;
+                    auto setHalf = [&](int i, int exp) {
+                        p[i] = Byte(rng());
+                        p[i + 1] = Byte(exp + (rng() % 4));
+                    };
+                    // Force finite, nonzero scales without restricting the codebook bits.
+                    if (type == 0 || type == 1 || type == 30) {
+                        float v = (int(*p) - 128) * 0x1p-15f;
+                        if (type == 0)
+                            std::memcpy(p, &v, 4);
+                        if (type == 30) {
+                            auto w = encodeB(v);
+                            std::memcpy(p, &w, 2);
+                        }
+                        if (type == 1)
+                            setHalf(0, 0x14);
+                    } else if (type == 43)
+                        *p = Byte((*p & 128) + 1 + *p % 6);
+                    else if (type == 39)
+                        *p = Byte(115 + *p % 3);
+                    else if (type == 40)
+                        for (int k = 0; k < 4; ++k)
+                            p[k] = Byte(1 + p[k] % 5);
+                    else if (type == 15) {
+                        float d = 0.00005f;
+                        std::memcpy(p, &d, 4);
+                    } else if (type == 29) {
+                        for (int k = 0; k < 4; ++k)
+                            p[49 + k * 2] &= 15;
+                        p[53] |= 0x80;
+                    } else if (type == 11)
+                        setHalf(108, 0x00);
+                    else if (type == 10) {
+                        setHalf(80, 0x04);
+                        setHalf(82, 0x08);
+                    } else if (type == 34 || type == 35 || type == 143)
+                        setHalf(bytes - 2, 0x14);
+                    else {
+                        setHalf(type == 14 ? 208 : 0, type == 41 || type == 42 ? 0x14 : 0x01);
+                        if (type == 12 || type == 13 || type == 3 || type == 7)
+                            setHalf(2, 0x08);
+                    }
+                }
+        }
+        Expert e{data.ptr, data.ptr + 2 * keep * size, nullptr, nullptr, type, type};
+        GPU(cudaMemset(mid.ptr, 0, elems * 2));
+        GPU(cudaMemset(ref.ptr, 0, elems * 2));
+        GPU(cudaMemset(out.ptr, 0, elems * 2));
+        GPU(cudaMemset(refDown.ptr, 0, elems * 2));
+        dim3 grid(Width / 8, Routes, n);
+        if (type >= 0)
+            expertGate<false, false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
+        else
+            expertGate<false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, ref.ptr);
+        group.quantized(nullptr, n, keep, e, tasks.ptr, mid.ptr, out.ptr);
+        // The same W1 output feeds both W2 implementations.
+        if (type >= 0)
+            expertDown<false, false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
+        else
+            expertDown<false, false, true><<<grid, 256>>>(e, keep, tasks.ptr, mid.ptr, refDown.ptr);
+        GPU(cudaDeviceSynchronize());
+        auto compare = [&](Buffer<B> &v, Buffer<B> &expected) {
+            double error = 0, norm = 0;
+            for (int i = 0; i < elems; ++i) {
+                double value = readB(expected[i]), diff = readB(v[i]) - value;
+                error += diff * diff;
+                norm += value * value;
+            }
+            return std::sqrt(error / norm);
+        };
+        double gate = compare(mid, ref), down = compare(out, refDown);
+        {
+            // Remapping cold IDs must preserve the route slots across W1
+            // and W2, including launches with more padding than live rows.
+            Buffer<int> map(Experts);
+            std::fill_n(map.ptr, Experts, -1);
+            map[Experts - 2] = 0;
+            map[Experts - 1] = 1;
+            for (int r = 0; r < n; ++r)
+                for (int &id : tasks[r].id)
+                    if (id < 2)
+                        id += Experts - 2;
+            GPU(cudaMemset(ref.ptr, 0, elems * 2));
+            GPU(cudaMemset(refDown.ptr, 0, elems * 2));
+            group.quantized(nullptr, n, keep, e, tasks.ptr, ref.ptr, refDown.ptr, map.ptr);
+            GPU(cudaDeviceSynchronize());
+            if (n == 67) {
+                auto tail = group.tails(n);
+                require(*group.total == keep && *tail.total == keep,
+                        "Expected a wide tile and a short tail per expert");
+                for (int j = 0; j < keep; ++j)
+                    require(group.tiles[j].valid == 64 && tail.tiles[j].valid == 3, "Invalid tail partition");
+            }
+            if (n == 67) {
+                // Unmapped 32-row blocks and staged 64-row blocks must
+                // agree through the final three-row tail, including paired W2.
+                require(std::equal(ref.ptr, ref.ptr + elems, mid.ptr) &&
+                            std::equal(refDown.ptr, refDown.ptr + elems, out.ptr),
+                        "Expert tile width changed BF16 output");
+            } else
+                require(compare(ref, mid) < 0.001 && compare(refDown, out) < 0.001,
+                        "Staged route changed output");
+            for (int r = 0; r < n; ++r)
+                for (int &id : tasks[r].id)
+                    if (id >= Experts - 2)
+                        id -= Experts - 2;
+        }
+        // Shift the same IDs into a two-expert host suffix. Exercise all
+        // host batch widths and compare the combined W1/SwiGLU/W2 result.
+        std::vector<Task> hostTasks(tasks.ptr, tasks.ptr + n);
+        for (auto &task : hostTasks)
+            for (int &id : task.id)
+                id = (id + Experts - keep) % Experts;
+        HostTeam host(4, n, type >= 0 ? Format::GGUF : Format::NVFP4);
+        std::vector<B> cpu(elems);
+        host.run(e, Experts - keep, n, hostTasks.data(), cpu.data());
+        if ((type == 12 || type == -1) && n >= 14) {
+            // Compare 8 + 6 NVFP4 rows and 6 + 4 Q4_K rows against GEMV.
+            int sample = type == -1 ? 14 : 10;
+            constexpr int stride = Routes * Width;
+            std::vector<B> paired(sample * stride), single(sample * stride);
+            host.run(e, Experts - keep, sample, hostTasks.data(), paired.data());
+            for (int k = 0; k < sample; ++k)
+                host.run(e, Experts - keep, 1, hostTasks.data() + k, single.data() + k * stride);
+            require(paired == single, "Paired host projection changed BF16 output");
+        }
+        double err = 0, norm = 0;
+        for (int i = 0; i < elems; ++i) {
+            double y = readB(out[i]), diff = y - readB(cpu[i]);
+            err += diff * diff;
+            norm += y * y;
+        }
+        double hostError = std::sqrt(err / norm);
+        std::printf("Expert type %d relative L2 W1 %.8g W2 %.8g host %.8g\n", type, gate, down, hostError);
+        require(gate < 0.001 && down < 0.001 && hostError < 0.002, "Quantized expert projection mismatch");
+    }
+}
+
 void checkExperts() {
     constexpr int count = 3, rows = 2;
     Buffer<Byte> data(count * 3 * Matrix / 2);
@@ -121,7 +326,7 @@ void checkExperts() {
     Buffer<Task> batchTasks(batch);
     Buffer<B> reference(batch * Routes * Width), intermediate(batch * Routes * Width),
         grouped(batch * Routes * Width);
-    Buffer<int> slots(batch * Experts), total(1);
+    Buffer<int> slots(batch * Experts), total(Grouped::Counts);
     Buffer<Tile> tiles(batch * Routes / 8 + Experts);
     for (int t = 0; t < batch; ++t) {
         batchTasks[t] = tasks[t % rows];
@@ -243,7 +448,13 @@ void checkRouter() {
 void testExperts() {
     checkHyperDot();
     checkResidualDot();
+    checkParallelRoutes();
     checkExperts();
+    // Compare full and partial 64-token staged tiles against the
+    // 32-token resident path, including both sides of the tile boundary.
+    checkQuantizedExperts(67, {-1, 12, 13, 14, 23});
+    checkQuantizedExperts(3, {0,  1,  2,  3,  6,  7,  8,  9,  10, 11, 15, 16, 17,  18, 19,
+                              20, 21, 22, 29, 30, 34, 35, 39, 40, 41, 42, 43, 133, 143});
     checkEngram();
     checkRouter();
 }

@@ -1,10 +1,28 @@
 #include "weights.h"
+#include "quant_blocks.h"
 #include "placement.h"
 #include <cmath>
 #include <cstring>
 #include <iostream>
 using namespace hy;
 int main() {
+    // NVFP4 uses raw E4M3 scales. Only GGUF F8 weights reserve +/-0x7f for NaN.
+    for (int i = 0; i < 256; ++i) {
+        Byte code = Byte(i);
+        int e = (i >> 3) & 15;
+        float expected = std::ldexp(float((e ? 8 : 0) + (i & 7)), (e ? e : 1) - 10);
+        if (i & 128)
+            expected = -expected;
+        float scale = gg::e4m3(i);
+        float weight = gg::weight(&code, 43, 0);
+        if (scale != expected || std::signbit(scale) != std::signbit(expected) ||
+            ((i & 127) == 127 ? !std::isnan(weight) : weight != expected))
+            return 20;
+    }
+    constexpr int twice[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    for (int i = 0; i < 16; ++i)
+        if (gg::e2m1x2(i) != (i & 8 ? -1 : 1) * twice[i & 7])
+            return 21;
     {
         constexpr int rows = 17;
         HostTeam team(4, rows, Format::Int4);
@@ -96,5 +114,95 @@ int main() {
         if (cached.slots() != 1 || cached.hits() != 1 || cached.lookups() != 3)
             return 7;
     }
-    std::cout << "host expert BF16/INT4 OK\n";
+    // A single nonzero input and unit first column in all three projections
+    // must reproduce the BF16 result. Exercise mixed GGUF up/down strides.
+    for (auto format : {Format::GGUF, Format::NVFP4}) {
+        bool nv = format == Format::NVFP4;
+        auto unit = [&](int type) { return nv ? NvMatrix : Matrix / 256 * gg::blockBytes(type); };
+        std::vector<Byte> gu(2 * unit(12)), down(unit(13));
+        auto fill = [&](Byte *p, int type) {
+            if (nv) {
+                float multiplier = 2.f;
+                std::memcpy(p + Matrix / 2 + Matrix / 16, &multiplier, 4);
+                for (int row = 0; row < Width; ++row) {
+                    p[row * Width / 2] = 1;                  // first nibble 0.5
+                    p[Matrix / 2 + row * Width / 16] = 0x38; // E4M3 1
+                }
+            } else {
+                for (int row = 0; row < Width; ++row) {
+                    Byte *b = p + row * (Width / 256) * gg::blockBytes(type);
+                    b[1] = 0x3c; // half 1
+                    b[4] = 1;
+                    b[type == 12 ? 16 : 48] = 1;
+                }
+            }
+        };
+        fill(gu.data(), 12);
+        fill(gu.data() + unit(12), 12);
+        fill(down.data(), 13);
+        Expert expert{gu.data(), down.data(), nullptr, nullptr, 12, 13};
+        HostTeam team(4, 1, format);
+        std::fill_n(out.data(), Width, 0);
+        team.run(expert, 511, 1, &request, out.data());
+        for (int i = 0; i < Width; ++i)
+            if (out[i] != 0x3f3b)
+                return 11;
+    }
+    Byte q6[210]{}, iq[136]{};
+    q6[209] = iq[1] = 0x3c;
+    q6[192] = 1;
+    q6[128] = 2;
+    q6[0] = 1;
+    iq[2] = 2;
+    iq[4] = 1;
+    iq[8] = 8;
+    if (gg::weight(q6, 14, 0) != 1.f || gg::weight(iq, 23, 0) != 1.f)
+        return 12;
+    // The most-used suffix expert is sent first, then the lower ID
+    // wins a tie. Do not mutate input activations or resident routes.
+    for (int type : {-1, 12, 23, 40, 0}) {
+        Expert e;
+        e.guType = type;
+        e.downType = type < 0 ? -1 : 14;
+        auto layout = stageLayout(e);
+        if (layout.slots(511) != 0 || layout.bytes(layout.slots(512)) > 512 * Routes * Width * sizeof(B) ||
+            layout.bytes(layout.slots(16384)) > StageLayout{}.bytes(96))
+            return 15;
+        constexpr size_t spare = 96u << 20;
+        for (int rows : {512, 2048, 4096, 16384}) {
+            size_t capacity = size_t(rows) * Routes * Width * sizeof(B);
+            int count = layout.slots(rows, spare);
+            if (count < layout.slots(rows) || layout.bytes(count) > capacity + std::min(capacity, spare) ||
+                layout.bytes(count) > StageLayout{}.bytes(96) + spare)
+                return 15;
+        }
+        std::vector<Byte> raw(3 * (layout.gu * 2 + layout.down)), stage(layout.bytes(2));
+        e.gu = raw.data();
+        e.down = raw.data() + 6 * layout.gu;
+        for (int m = 0; m < 9; ++m) {
+            size_t start = m < 6 ? m * layout.gu : 6 * layout.gu + (m - 6) * layout.down;
+            raw[start] = Byte(10 + m);
+            raw[start + (m < 6 ? layout.gu : layout.down) - 1] = Byte(20 + m);
+        }
+        Task tasks[3]{};
+        for (int i = 0; i < 3; ++i) {
+            tasks[i].id[0] = Experts - 1;
+            tasks[i].id[1] = i == 1 ? Experts - 2 : i == 2 ? Experts - 3 : 1;
+        }
+        HostTeam team(8, 3, type < 0 ? Format::NVFP4 : Format::GGUF);
+        team.stageHot(e, Experts - 3, 3, tasks, 2, stage.data());
+        auto map = reinterpret_cast<const int *>(stage.data());
+        if (map[Experts - 1] != 0 || map[Experts - 3] != 1 || map[Experts - 2] != -1 || map[1] != -1 ||
+            tasks[0].id[1] != 1 || tasks[1].id[1] != Experts - 2 || tasks[2].id[1] != -1 ||
+            tasks[0].id[0] != -1)
+            return 13;
+        int source[] = {4, 5, 0, 1, 8, 6};
+        for (int m = 0; m < 6; ++m) {
+            size_t start = m < 4 ? m * layout.gu : 4 * layout.gu + (m - 4) * layout.down;
+            auto w = stage.data() + Experts * sizeof(int) + start;
+            if (w[0] != 10 + source[m] || w[(m < 4 ? layout.gu : layout.down) - 1] != 20 + source[m])
+                return 14;
+        }
+    }
+    std::cout << "host expert BF16/INT4/NVFP4/GGUF OK\n";
 }

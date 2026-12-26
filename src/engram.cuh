@@ -1,5 +1,6 @@
 #pragma once
 #include "device.cuh"
+#include "quant_blocks.h"
 #include <cstring>
 #include <unistd.h>
 #include <cerrno>
@@ -21,7 +22,21 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
         for (int j = 0; j < 8; ++j) {
             int h = (i - 1) * 8 + j;
             size_t row = mem.offset[h] + hash % mem.sizes[h];
-            if (mem.mode == Engram::Cuda) {
+            if (mem.encoded) {
+                float scale = 1;
+                if (mem.rowScale) {
+                    uint32_t bits = uint32_t(mem.rowScale[row]) << 16;
+                    std::memcpy(&scale, &bits, 4);
+                }
+                const Byte *p = mem.encoded + row * mem.rowBytes;
+                for (int k = 0; k < 96; ++k) {
+                    float value =
+                        (mem.tableType == 43 ? gg::e4m3(p[k]) : gg::element(p, mem.tableType, k)) * scale;
+                    uint32_t bits;
+                    std::memcpy(&bits, &value, 4);
+                    out[h * 96 + k] = B((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+                }
+            } else if (mem.mode == Engram::Cuda) {
                 auto idx = static_cast<uint32_t>(row);
                 std::memcpy(out + 2 * h, &idx, sizeof(idx));
             } else if (mem.mode == Engram::Disk) {

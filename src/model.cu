@@ -21,7 +21,8 @@ __global__ void copyStreams(B *dst, const B *src) {
 }
 struct Resources {
     int device;
-    cudaStream_t stream{}, side{};
+    cudaStream_t stream{}, side{}, upload{};
+    cudaEvent_t packed{}, uploaded{};
     cudaEvent_t ready{}, finished{};
     cudaGraphExec_t draft{}, verify[18]{}, batch[9]{};
     cublasHandle_t handle{};
@@ -37,10 +38,17 @@ struct Resources {
         GPU(cublasCreate(&handle));
         GPU(cublasSetStream(handle, stream));
     }
+    void enableUpload() {
+        GPU(cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking));
+        GPU(cudaEventCreateWithFlags(&packed, cudaEventDisableTiming));
+        GPU(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming));
+    }
     ~Resources() {
         cudaSetDevice(device);
         cudaStreamSynchronize(stream);
         cudaStreamSynchronize(side);
+        if (upload)
+            cudaStreamSynchronize(upload);
         if (draft)
             cudaGraphExecDestroy(draft);
         for (auto v : verify)
@@ -56,6 +64,12 @@ struct Resources {
         cudaEventDestroy(finished);
         cudaStreamDestroy(stream);
         cudaStreamDestroy(side);
+        if (upload)
+            cudaStreamDestroy(upload);
+        if (packed)
+            cudaEventDestroy(packed);
+        if (uploaded)
+            cudaEventDestroy(uploaded);
     }
     template <class T> T *allocate(size_t count, bool pinned = false) {
         require(!sealed, "Attempt to grow a sealed engine workspace");
@@ -251,9 +265,13 @@ struct Engine::Impl {
             hostConfidence = res.allocate<float>(8, true);
             predictions = res.allocate<int>(8, true);
         }
-        mm = {s, res.handle, res.allocate<B>(Matmul::ScratchElements)};
+        // The CPU result buffer doubles as the staging window. Keep the
+        // projection workspace adjacent for layers that do not need it
+        // between the router and the expert reduction.
+        cpuOut = res.allocate<B>(n * Routes * Width + Matmul::ScratchElements);
+        mm = {s, res.handle, cpuOut + n * Routes * Width};
         group = {res.allocate<int>(n * Experts), res.allocate<Tile>(Experts + n * Routes / 8),
-                 res.allocate<int>(1)};
+                 res.allocate<int>(Grouped::Counts)};
         counters = res.allocate<int>(n);
         GPU(cudaMemsetAsync(counters, 0, n * sizeof(int), s));
         input = res.allocate<int>(n + 3) + 2;
@@ -298,7 +316,6 @@ struct Engine::Impl {
         up = gu + n * dense;
         mid = up + n * dense;
         gpuOut = mid + n * Routes * Width;
-        cpuOut = res.allocate<B>(n * Routes * Width);
         routed = res.allocate<B>(n * Width);
         keys = res.allocate<B>(n * 128);
         queries = res.allocate<B>(n * 2048);
@@ -346,14 +363,20 @@ struct Engine::Impl {
             fprintf(stderr, "HOST workers=%d shards=%d placement=%s\n", team->workers(), team->shards(),
                     team->shards() > 1 ? "numa" : "local");
         }
-        if (team && o.graph && o.batch == 1 && o.tp == 1 && o.pp == 1 && o.dp == 1 && !o.disk && !o.exchange) {
-            int mapped = 0;
+        int mapped = 0;
+        if (team)
             GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device));
-            if (mapped) {
-                signals = res.allocate<DecodeSignals>(1, true);
-                service = std::make_unique<DecodeService>(signals, dispatch);
-            }
+        if (mapped && o.graph && o.batch == 1 && o.tp == 1 && o.pp == 1 && o.dp == 1 && !o.disk &&
+            !o.exchange) {
+            signals = res.allocate<DecodeSignals>(1, true);
+            service = std::make_unique<DecodeService>(signals, dispatch);
         }
+        // With mapped host results, the normal H2D output buffer is free
+        // for a bounded, per-layer window of heavily used CPU experts.
+        bool canStage = mapped && opts.fastPrefill &&
+                        (store->model.format == Format::NVFP4 || store->model.format == Format::GGUF) &&
+                        opts.pp == 1 && opts.dp == 1 && opts.tp == 1;
+        size_t stageSize = 0;
         B *hostSum = nullptr;
         for (int i = first; i < end; ++i) {
             auto &l = store->model.layers[i];
@@ -361,6 +384,24 @@ struct Engine::Impl {
                 hostSum = res.allocate<B>(n * Width, true);
             dispatch[i] = {team.get(), l.cold,  l.resident, 0,
                            cpuPacket,  hostOut, i,          l.resident ? nullptr : hostSum};
+            if (i && canStage && l.resident > 0 && l.resident < Experts) {
+                auto layout = stageLayout(l.cold);
+                // The transfer overlaps the shared FFN. Only plain BF16
+                // projections leave mm.scratch unused for that whole interval.
+                auto plain = [](MatrixView m) { return !m.scale && !m.tails; };
+                if (store->model.format == Format::GGUF && plain(l.gate) && plain(l.up) && plain(l.down))
+                    dispatch[i].spare = Matmul::ScratchElements * sizeof(B);
+                int slots = std::min(Experts - l.resident, layout.slots(n, dispatch[i].spare));
+                if (slots)
+                    stageSize = std::max(stageSize, layout.bytes(slots));
+            }
+        }
+        if (stageSize) {
+            res.enableUpload();
+            auto stage = res.allocate<Byte>(stageSize, true);
+            for (int i = std::max(1, first); i < end; ++i)
+                if (dispatch[i].keep > 0 && dispatch[i].keep < Experts)
+                    dispatch[i].stage = stage;
         }
         if (overlap && store->model.layers[Layers - 1].resident == 0) {
             int cut = 1;
@@ -542,13 +583,14 @@ struct Engine::Impl {
         }
         mm.run(n, {l.down, gu, shared});
     }
-    template <bool Packed> void expertGPU(const Layer &l, int n) {
+    template <bool Packed, bool NV = false, bool GG = false> void expertGPU(const Layer &l, int n) {
         dim3 grid(Width / 8, Routes, n);
         dim3 first = grid;
         if (n <= 8)
             first.y += 2;
-        expertGate<Packed><<<first, 256, 0, s>>>(l.experts, l.resident, packets, mid, l.down, gu, shared);
-        expertDown<Packed><<<grid, 256, 0, s>>>(l.experts, l.resident, packets, mid, gpuOut);
+        expertGate<Packed, false, NV, GG>
+            <<<first, 256, 0, s>>>(l.experts, l.resident, packets, mid, l.down, gu, shared);
+        expertDown<Packed, false, NV, GG><<<grid, 256, 0, s>>>(l.experts, l.resident, packets, mid, gpuOut);
     }
     void moe(const Layer &l, int i, int n, Lookahead *ahead) {
         // A partially resident layer can execute its shared projections
@@ -570,6 +612,8 @@ struct Engine::Impl {
         } else
             routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(l.router, l.in, x, scores, packets, l.gate, l.up, gu,
                                                        counters, l.bias, l.map, l.counts);
+        int kstage = dispatch[i].staged(n);
+        auto map = kstage ? reinterpret_cast<int *>(cpuOut) : nullptr;
         bool hostSum = dispatch[i].compact(n);
         if (capturingDecode && l.resident < Experts) {
             postExperts<<<1, 512, 0, s>>>(signals, i, packets, cpuPacket, n);
@@ -579,10 +623,21 @@ struct Engine::Impl {
             GPU(cudaEventRecord(res.ready, s));
             GPU(cudaStreamWaitEvent(res.side, res.ready));
             GPU(cudaMemcpyAsync(cpuPacket, packets, n * sizeof(Task), cudaMemcpyDeviceToHost, res.side));
+            // Fork the transfer from the callback stream after packing.
+            // HostTeam then runs the remaining routes concurrently with DMA.
+            if (kstage) {
+                GPU(cudaLaunchHostFunc(res.side, Dispatch::pack, &dispatch[i]));
+                GPU(cudaEventRecord(res.packed, res.side));
+                GPU(cudaStreamWaitEvent(res.upload, res.packed));
+                GPU(cudaMemcpyAsync(cpuOut, dispatch[i].stage, stageLayout(l.cold).bytes(kstage),
+                                    cudaMemcpyHostToDevice, res.upload));
+                GPU(cudaEventRecord(res.uploaded, res.upload));
+            }
             GPU(cudaLaunchHostFunc(res.side, Dispatch::run, &dispatch[i]));
-            GPU(cudaMemcpyAsync(cpuOut, hostSum ? dispatch[i].sum : hostOut,
-                                n * (hostSum ? 1 : Routes) * Width * sizeof(B), cudaMemcpyHostToDevice,
-                                res.side));
+            if (!kstage)
+                GPU(cudaMemcpyAsync(cpuOut, hostSum ? dispatch[i].sum : hostOut,
+                                    n * (hostSum ? 1 : Routes) * Width * sizeof(B), cudaMemcpyHostToDevice,
+                                    res.side));
             GPU(cudaEventRecord(res.finished, res.side));
         }
         if (!fuse)
@@ -595,12 +650,27 @@ struct Engine::Impl {
                     stripes.run<true>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1);
                 else
                     stripes.run<false>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1);
+            } else if (tiled && (store->model.format == Format::GGUF || store->model.format == Format::NVFP4)) {
+                group.quantized(s, n, l.resident, l.experts, packets, mid, gpuOut);
+            } else if (store->model.format == Format::GGUF) {
+                expertGPU<false, false, true>(l, n);
+            } else if (store->model.format == Format::NVFP4) {
+                expertGPU<false, true>(l, n);
             } else if (tiled) {
                 group.run(s, n, l.resident, l.experts, packets, mid, gpuOut, packed);
             } else if (packed)
                 expertGPU<true>(l, n);
             else
                 expertGPU<false>(l, n);
+        }
+        // Reuse the resident route scratch after its W2 finishes. The
+        // original slot numbers keep both writes to gpuOut disjoint.
+        if (kstage) {
+            GPU(cudaStreamWaitEvent(s, res.uploaded));
+            auto gu = reinterpret_cast<const Byte *>(map + Experts);
+            Expert e{
+                gu, gu + 2 * kstage * stageLayout(l.cold).gu, nullptr, nullptr, l.cold.guType, l.cold.downType};
+            group.quantized(s, n, kstage, e, packets, mid, gpuOut, map);
         }
         // Only fully host-routed layers leave gpuOut available. The next
         // chunk cannot cross the first host layer, so it cannot touch the
@@ -622,8 +692,8 @@ struct Engine::Impl {
         else if (l.resident < Experts)
             GPU(cudaStreamWaitEvent(s, res.finished));
         if (!hostSum)
-            combine<<<dim3(Width / 256, n), 256, 0, s>>>(gpuOut, capturingDecode ? hostOut : cpuOut, packets,
-                                                         l.resident, routed);
+            combine<<<dim3(Width / 256, n), 256, 0, s>>>(gpuOut, (capturingDecode || kstage) ? hostOut : cpuOut,
+                                                         packets, l.resident, routed, map);
         mm.run(n, {l.out, hostSum ? cpuOut : routed, y});
         if (n <= 8 && i + 1 < end && !memoryLayer(i + 1))
             residualDot<<<dim3(24, n), 768, 0, s>>>(l.mlp, h, y, shared, post,

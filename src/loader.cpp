@@ -1,4 +1,5 @@
 #include "weights.h"
+#include "gguf.h"
 #include "placement.h"
 #include "dense_encoder.h"
 #include "check.h"
@@ -18,6 +19,8 @@
 #include <map>
 #include <thread>
 #include <cstring>
+#include <unordered_map>
+#include <cmath>
 #include <cstdio>
 
 namespace hy {
@@ -75,14 +78,23 @@ struct Mapping {
     Mapping(const Mapping &) = delete;
     bool retain = false;
 };
+#include "gg_weights.inc"
 struct IndexFiles {
     std::map<string, Mapping> files;
     Table tensors;
+    std::unique_ptr<GGWeights> gguf;
     explicit IndexFiles(const Path &dir) {
+        if (gg::present(dir)) {
+            gguf = std::make_unique<GGWeights>(dir, files);
+            return;
+        }
         auto index = load(dir / "model.safetensors.index.json");
         const auto &names = field(index, "weight_map");
         require(names.IsObject(), "Expected tensor map");
+        std::unordered_map<std::string_view, std::string_view> owners;
+        owners.reserve(names.MemberCount());
         for (auto &e : names.GetObject()) {
+            require(owners.emplace(text(e.name), text(e.value)).second, "Duplicate index key");
             string file(text(e.value));
             require(file.size() > 12 && file.find_first_of("/\\") == string::npos &&
                         file.substr(file.size() - 12) == ".safetensors",
@@ -99,7 +111,7 @@ struct IndexFiles {
                 string name(text(e.name));
                 if (name == "__metadata__")
                     continue;
-                require(text(field(names, name.c_str())) == file, "Wrong shard for " + name);
+                require(owners.count(name) && owners.at(name) == file, "Wrong shard for " + name);
                 auto &v = e.value;
                 auto span = tensorSpan(v, m.bytes - size - 8);
                 Tensor t{m.data + size + 8 + span.offset, string(text(field(v, "dtype"))), {}, span.size, &m};
@@ -115,10 +127,12 @@ struct IndexFiles {
         require(tensors.size() == names.MemberCount(), "Missing checkpoint tensors");
     }
     const Tensor &get(const string &name, const string &type, std::vector<int> shape) const {
+        if (gguf)
+            return gguf->get(name, type, shape);
         auto i = tensors.find(name);
         require(i != tensors.end(), "Missing " + name);
         auto &t = i->second;
-        size_t bytes = type == "BF16" ? 2 : type == "F8_E4M3" ? 1 : 4;
+        size_t bytes = type == "BF16" ? 2 : (type == "F8_E4M3" || type == "U8") ? 1 : 4;
         for (auto v : shape) {
             require(v > 0 && size_t(v) <= SIZE_MAX / bytes, "Invalid size " + name);
             bytes *= v;
@@ -149,11 +163,40 @@ class Readers {
     const Mapping *active = nullptr;
     int fd = -1;
     Byte *dst;
-    size_t offset, bytes, grain;
+    size_t offset, bytes, grain, projectionBytes = 0;
     bool failed;
     static constexpr size_t EncodeWindow = 64u << 10;
     static_assert(EncodeWindow % DenseEncoder::Tile == 0);
     DenseEncoder *encoder = nullptr;
+    bool firstTouch = false;
+    // A scale row and its E2M1 codes are in different parts of each
+    // matrix. Fault both ranges on the worker owning this output tile.
+    // Assign a page crossing a boundary to the tile covering its centre.
+    void touchNV(int id) {
+        constexpr size_t tiles = Width / HostTile;
+        size_t page = flrt::host::pageSize();
+        auto touch = [&](size_t lo, size_t hi) {
+            for (size_t i = ((lo + page / 2 - 1) / page) * page; i + page / 2 < hi; i += page)
+                dst[i] = 0;
+        };
+        for (size_t i = id; i < bytes / NvMatrix * tiles; i += count) {
+            size_t base = i / tiles * NvMatrix;
+            size_t row = i % tiles * HostTile;
+            auto stripe = [&](size_t start, size_t stride) {
+                touch(start + row * stride, start + (row + HostTile) * stride);
+            };
+            stripe(base, Width / 2);
+            stripe(base + Matrix / 2, Width / 16);
+        }
+    }
+    void submit(std::unique_lock<std::mutex> &lock) {
+        remaining = count;
+        failed = false;
+        ++epoch;
+        start.notify_all();
+        done.wait(lock, [&] { return remaining == 0; });
+        require(!failed, "Cannot read weight");
+    }
     void run(int id) {
         flrt::host::pinTeamWorker(id, count);
         Byte block[EncodeWindow];
@@ -165,11 +208,18 @@ class Readers {
             seen = epoch;
             lock.unlock();
             bool ok = true;
-            for (size_t i = id * grain; i < bytes && ok; i += grain * count) {
-                size_t n = std::min(bytes - i, grain);
-                ok = flrt::io::readExact(fd, encoder ? block : dst + i, n, offset + i);
-                if (ok && encoder)
-                    encoder->append(block, i, n);
+            if (firstTouch) {
+                touchNV(id);
+            } else {
+                for (size_t i = id * grain; i < bytes && ok; i += grain * count) {
+                    size_t n = std::min(bytes - i, grain);
+                    // GGUF stores gate and up separately. Scatter the two
+                    // projections into alternating slots as the workers read.
+                    auto to = i + (projectionBytes ? i / projectionBytes * projectionBytes : 0);
+                    ok = flrt::io::readExact(fd, encoder ? block : dst + to, n, offset + i);
+                    if (ok && encoder)
+                        encoder->append(block, i, n);
+                }
             }
             lock.lock();
             failed |= !ok;
@@ -202,7 +252,8 @@ class Readers {
         if (fd >= 0)
             close(fd);
     }
-    void read(void *out, const Tensor &t, size_t pos, size_t n, size_t tile = 0, DenseEncoder *pack = nullptr) {
+    void read(void *out, const Tensor &t, size_t pos, size_t n, size_t tile = 0, DenseEncoder *pack = nullptr,
+              size_t interleave = 0) {
         if (active != t.file) {
             if (fd >= 0)
                 close(fd);
@@ -222,16 +273,31 @@ class Readers {
         const auto page = flrt::host::pageSize();
         const auto perThread = (bytes + count - 1) / count;
         grain = tile ? tile : std::min<size_t>(2ul << 20, (perThread + page - 1) / page * page);
+        projectionBytes = interleave;
+        require(!interleave || (tile && interleave % tile == 0 && n % interleave == 0),
+                "Invalid projection stride");
         encoder = pack;
         if (encoder)
             grain = EncodeWindow;
-        remaining = count;
-        failed = false;
-        ++epoch;
-        start.notify_all();
-        done.wait(lock, [&] { return remaining == 0; });
+        submit(lock);
         encoder = nullptr;
-        require(!failed, "Cannot read weight");
+    }
+    void placeNV(HostArena &arena, int workers) {
+        auto nodes = flrt::host::topology().nodes.size();
+        if (nodes < 2 || count % nodes || workers % nodes || (Width / HostTile) % nodes ||
+            !flrt::host::pageSize()) {
+            flrt::host::distribute(arena.base, arena.bytes);
+            return;
+        }
+#ifdef MADV_NOHUGEPAGE
+        madvise(arena.base, arena.bytes, MADV_NOHUGEPAGE);
+#endif
+        std::unique_lock lock(mutex);
+        dst = arena.base;
+        bytes = arena.bytes;
+        firstTouch = true;
+        submit(lock);
+        firstTouch = false;
     }
 };
 class Transfers {
@@ -241,6 +307,7 @@ class Transfers {
 
   public:
     explicit Transfers(int workers) : readers(workers) {}
+    void placeNV(HostArena &arena, int workers) { readers.placeNV(arena, workers); }
     void device(void *dst, const Tensor &t, size_t offset, size_t bytes) {
         if (!t.file || bytes < (128u << 10)) {
             GPU(cudaMemcpy(dst, t.data + offset, bytes, cudaMemcpyHostToDevice));
@@ -252,6 +319,24 @@ class Transfers {
             readers.read(slot.data, t, offset + i, n);
             GPU(cudaMemcpyAsync(static_cast<Byte *>(dst) + i, slot.data, n, cudaMemcpyHostToDevice,
                                 slot.stream));
+        }
+    }
+    // Convert the on-disk [projection, expert, row] order to the
+    // runtime [expert, projection, row] order without a full layer copy.
+    void experts(Byte *gpu, Byte *cpu, const Tensor &t, size_t bytes, int keep, bool gate) {
+        size_t limit = Window / bytes;
+        require(limit > 0, "Oversized expert matrix");
+        for (size_t id = 0; id < size_t(keep); id += limit) {
+            size_t count = std::min(limit, keep - id);
+            auto buf = upload.acquire(bytes * count);
+            readers.read(buf.data, t, id * bytes, bytes * count);
+            size_t pitch = gate ? 2 * bytes : bytes;
+            GPU(cudaMemcpy2DAsync(gpu + id * pitch, pitch, buf.data, bytes, bytes, count,
+                                  cudaMemcpyHostToDevice, buf.stream));
+        }
+        if (keep < Experts) {
+            size_t tile = bytes / Width * HostTile;
+            readers.read(cpu, t, keep * bytes, (Experts - keep) * bytes, tile, nullptr, gate ? bytes : 0);
         }
     }
     void finish() { upload.finish(); }
@@ -353,18 +438,48 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     require(layers.Size() == Layers, "Invalid layer types");
     auto &files = mem->input;
     bool quant = files.tensors.count("model.layers.1.mlp.experts.down_proj_packed");
-    model.format = quant ? Format::Int4 : Format::BF16;
+    const bool nv = files.tensors.count("model.layers.1.mlp.experts.0.gate_proj.weight_scale_2");
+    if (nv) {
+        auto config = load(Path(dir) / "hf_quant_config.json");
+        const auto &q = field(config, "quantization");
+        require(!quant && text(field(q, "quant_algo")) == "NVFP4" && integer(field(q, "group_size")) == 16,
+                "Expected ModelOpt NVFP4 group size 16");
+        require(!o.disk && !o.exchange && o.tp == 1, "NVFP4 supports static GPU/CPU expert placement and PP");
+    }
+    auto *gguf = files.gguf.get();
+    if (gguf)
+        require(!o.disk && !o.exchange && o.tp == 1 && o.pp == 1 && !o.vision && o.engram != Engram::Cuda &&
+                    o.engram != Engram::Disk,
+                "GGUF requires a single GPU, static CPU/GPU placement, CPU or mapped Engram and no vision");
+    require(o.draftModel.empty() || (gguf && o.dfly), "--draft-model requires GGUF and --dfly 1..7");
+    if (o.dfly && gguf)
+        gguf->loadDraft(o.draftModel.empty() ? gguf->manifest.findDraft(dir) : Path(o.draftModel));
+    else if (o.dfly) {
+        require(text(field(cfg, "dfly_mtp_fusion")) == "fuse012" &&
+                    integer(field(cfg, "dfly_mask_token_id")) == 120009 &&
+                    integer(field(cfg, "dfly_num_hidden_layers")) == 5 &&
+                    integer(field(cfg, "dfly_logit_correction_rank")) == 128 &&
+                    field(cfg, "dfly_attn_causal").IsTrue() && field(cfg, "dfly_sample_from_anchor").IsTrue(),
+                "Expected DFly2.1 causal fuse012");
+        auto ids = array(field(cfg, "dfly_target_kv_layers"));
+        require(ids.Size() == 5, "Expected 5 DFly2.1 KV providers");
+        for (int i = 0; i < 5; ++i)
+            require(integer(ids[i]) == 25 + 4 * i, "DFly2.1 provider mismatch");
+    }
+    model.format = gguf ? Format::GGUF : nv ? Format::NVFP4 : quant ? Format::Int4 : Format::BF16;
     mem->workers = std::min(o.threads, o.loadThreads);
     Transfers transfers(mem->workers);
+    auto allocateDevice = [&](size_t bytes) {
+        mem->gpu.push_back(nullptr);
+        GPU(cudaMalloc(&mem->gpu.back(), bytes));
+        stats.deviceBytes += bytes;
+        return static_cast<Byte *>(mem->gpu.back());
+    };
     auto device = [&](const Tensor &t, size_t offset = 0, size_t bytes = 0) -> const void * {
         if (!bytes)
             bytes = t.bytes - offset;
-        void *dst = nullptr;
-        mem->gpu.push_back(nullptr);
-        GPU(cudaMalloc(&mem->gpu.back(), bytes));
-        dst = mem->gpu.back();
+        auto dst = allocateDevice(bytes);
         transfers.device(dst, t, offset, bytes);
-        stats.deviceBytes += bytes;
         return dst;
     };
     auto host = [&](const Tensor &t, size_t offset, bool mapping, size_t tileBytes = 0) -> const Byte * {
@@ -455,8 +570,22 @@ Store::Store(const string &dir, const Options &o, int first, int end)
         }
         const string dense = i ? m + "shared_experts." : m;
         int width = i ? Width : 13824;
-        l.gate = linear(dense + "gate_proj", width, Hidden, false, true);
-        l.up = linear(dense + "up_proj", width, Hidden, false, true);
+        if ((gguf || nv) && i) {
+            // Keep the two views for decode. Prefill consumes the same allocation
+            // as a single concatenated [gate, up] matrix.
+            size_t bytes = size_t(width) * Hidden * sizeof(B);
+            auto ptr = allocateDevice(2 * bytes);
+            auto copy = [&](const char *name, Byte *dst) {
+                auto &t = files.get(dense + name + ".weight", "BF16", {width, Hidden});
+                transfers.device(dst, t, 0, bytes);
+                return MatrixView{dst, nullptr, width, Hidden};
+            };
+            l.gate = copy("gate_proj", ptr);
+            l.up = copy("up_proj", ptr + bytes);
+        } else {
+            l.gate = linear(dense + "gate_proj", width, Hidden, false, true);
+            l.up = linear(dense + "up_proj", width, Hidden, false, true);
+        }
         l.down = linear(dense + "down_proj", Hidden, width, false, true);
         if (i) {
             l.router = linear(m + "gate", Experts, Hidden, false, true);
@@ -492,6 +621,11 @@ Store::Store(const string &dir, const Options &o, int first, int end)
                 }
             }
             e.gamma = bf(b + "unified_pre_gamma", Hidden);
+            if (gguf) {
+                gguf->memory(e, total, o.engram, host);
+                stats.tableBytes += size_t(total) * (e.rowBytes + (e.rowScale ? 2 : 0));
+                continue;
+            }
             e.lookup =
                 reinterpret_cast<const int *>(host(files.get(b + "lookup_table", "I32", {120818}), 0, false));
             auto &table = files.get(b + "multi_head_embedding.embedding.weight", "BF16", {total, 96});
@@ -541,18 +675,9 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     }
     size_t targetBytes = stats.deviceBytes;
     if (o.dfly) {
-        require(text(field(cfg, "dfly_mtp_fusion")) == "fuse012" &&
-                    integer(field(cfg, "dfly_mask_token_id")) == 120009 &&
-                    integer(field(cfg, "dfly_num_hidden_layers")) == 5 &&
-                    integer(field(cfg, "dfly_logit_correction_rank")) == 128 &&
-                    field(cfg, "dfly_attn_causal").IsTrue() && field(cfg, "dfly_sample_from_anchor").IsTrue(),
-                "Expected DFly2.1 causal fuse012");
-        auto ids = array(field(cfg, "dfly_target_kv_layers"));
-        require(ids.Size() == 5, "Expected 5 DFly2.1 KV providers");
         auto &d = model.draft;
         const string root = "model.dfly_layers.", fus = root + "mtp_fusion.", lc = root + "logit_correction.";
         for (int i = 0; i < 5; ++i) {
-            require(integer(ids[i]) == 25 + 4 * i, "DFly2.1 provider mismatch");
             auto &l = d.layers[i];
             string p = root + to_string(i) + ".", a = p + "self_attn.";
             l.input = bf(p + "input_layernorm.weight", Hidden);
@@ -567,14 +692,18 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             require(bool(l.a.qb.scale) == bool(l.a.gate.scale), "Mismatched Q/gate formats");
             l.a.qnorm = bf(a + "q_a_layernorm.weight", 1024);
             l.a.knorm = bf(a + "kv_a_layernorm.weight", 512);
-            auto &t = files.get(a + "learnable_sink_param", "BF16", {32});
-            float sinks[32];
-            for (int j = 0; j < 32; ++j) {
-                uint32_t u = uint32_t(reinterpret_cast<const B *>(t.data)[j]) << 16;
-                std::memcpy(&sinks[j], &u, sizeof(float));
+            if (gguf)
+                l.a.sink = fp(a + "learnable_sink_param", 32);
+            else {
+                auto &t = files.get(a + "learnable_sink_param", "BF16", {32});
+                float sinks[32];
+                for (int j = 0; j < 32; ++j) {
+                    uint32_t u = uint32_t(reinterpret_cast<const B *>(t.data)[j]) << 16;
+                    std::memcpy(&sinks[j], &u, sizeof(float));
+                }
+                Tensor temp{reinterpret_cast<const Byte *>(sinks), "F32", {32}, sizeof(sinks)};
+                l.a.sink = static_cast<const float *>(device(temp));
             }
-            Tensor temp{reinterpret_cast<const Byte *>(sinks), "F32", {32}, sizeof(sinks)};
-            l.a.sink = static_cast<const float *>(device(temp));
             l.gate = linear(p + "mlp.gate_proj", 9216, Hidden, true);
             l.up = linear(p + "mlp.up_proj", 9216, Hidden, true);
             l.down = linear(p + "mlp.down_proj", Hidden, 9216, true);
@@ -611,7 +740,9 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     size_t free = 0, total = 0;
     GPU(cudaMemGetInfo(&free, &total));
     constexpr size_t GiB = 1ul << 30;
-    const size_t stride = expertBytes(model.format);
+    const size_t stride = gguf ? 0 : expertBytes(model.format);
+    if (gguf)
+        std::vector<uint32_t>().swap(gguf->temp);
     size_t draftBytes = stats.deviceBytes - targetBytes;
     auto allowance = [&](double limit, size_t avail, size_t draft) {
         if (limit < 0)
@@ -623,8 +754,16 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     size_t budget = allowance(o.cache, free, draftBytes);
     PlacementPlan plan{o.tp, o.ep > 1, stride};
     size_t expertCount = size_t(end - std::max(1, first)) * Experts;
+    // GGUF may mix expert types across layers. Budget their actual sizes.
+    auto expertBudget = [&](int stop) {
+        size_t bytes = 0;
+        for (int i = std::max(1, first); i < stop; ++i)
+            bytes += (gguf ? gguf->stride(i) : stride) * Experts;
+        return bytes;
+    };
+    size_t allExperts = expertBudget(end);
     if (o.gpu)
-        budget = stride * expertCount;
+        budget = allExperts;
     if (o.tp > 1) {
         budget = 0;
         for (int rank = 0; rank < o.tp; ++rank) {
@@ -644,15 +783,18 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     }
     int firstExpert = std::max(1, first);
     int lastDense = Layers - o.layers;
-    size_t fixed = std::max(0, std::min(end, lastDense) - firstExpert) * Experts;
-    require(budget >= fixed * stride, "Expert budget cannot hold GPU-only layers");
+    require(budget >= expertBudget(std::min(end, lastDense)), "Expert budget cannot hold GPU-only layers");
     const bool spread = o.spread || o.exchange;
     mem->limit = o.exchange;
-    require(o.tp > 1 || std::min(budget, stride * expertCount) <= free, "Expert budget exceeds free VRAM");
-    for (int i = std::max(1, first); i < end; i++) {
+    require(o.tp > 1 || std::min(budget, allExperts) <= free, "Expert budget exceeds free VRAM");
+    // Spread by expert count. Equal byte quotas would leave fewer
+    // resident experts in layers whose GGUF blocks are larger.
+    size_t remaining = allExperts / Experts;
+    for (int i = firstExpert; i < end; i++) {
         Layer &layer = model.layers[i];
-        size_t available = budget / stride;
-        int keep = std::min<size_t>(Experts, (spread && i >= lastDense) ? available / (end - i) : available);
+        const size_t stride = gguf ? gguf->stride(i) : expertBytes(model.format);
+        int keep = std::min<size_t>(Experts, budget / ((spread && i >= lastDense) ? remaining : stride));
+        remaining -= stride;
         if (o.tp > 1)
             keep = plan.split(keep, layer.ranks);
         require(keep == Experts || (!o.gpu && i >= lastDense),
@@ -726,12 +868,91 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             GPU(cudaSetDevice(0));
             return nullptr;
         };
-        layer.experts.gu = loadExpert("gate_up_proj", 2 * Width);
-        layer.experts.down = loadExpert("down_proj", Width);
-        if (quant) {
-            layer.experts.guScale = static_cast<const B *>(loadExpert("gate_up_proj", 2 * Width, true));
-            layer.experts.downScale = static_cast<const B *>(loadExpert("down_proj", Width, true));
+        if (gguf) {
+            auto pack = [&](bool gu, const void *&hot, const void *&cold) {
+                auto base = "blk." + to_string(i) + ".ffn_";
+                auto &v = gguf->manifest.get(base + (gu ? "gate" : "down") + "_exps.weight");
+                auto &u = gguf->manifest.get(base + (gu ? "up" : "down") + "_exps.weight");
+                if (gu)
+                    layer.cold.guType = layer.experts.guType = v.type;
+                else
+                    layer.cold.downType = layer.experts.downType = v.type;
+                size_t bytes = v.bytes / Experts, unit = gu ? bytes * 2 : bytes;
+                Byte *gpu = nullptr;
+                if (keep) {
+                    mem->gpu.push_back(nullptr);
+                    GPU(cudaMalloc(&mem->gpu.back(), unit * keep));
+                    hot = gpu = static_cast<Byte *>(mem->gpu.back());
+                }
+                Byte *cpu = nullptr;
+                if (keep < Experts) {
+                    cpu = mem->host.emplace_back(std::make_unique<HostArena>((Experts - keep) * unit))->base;
+                    cold = cpu;
+                }
+                for (int part = 0; part < (gu ? 2 : 1); ++part) {
+                    auto &view = part ? u : v;
+                    Tensor t{gguf->ptr(view), "GGUF", {}, view.bytes, &files.files.at(view.file)};
+                    transfers.experts(gpu ? gpu + part * bytes : nullptr, cpu ? cpu + part * bytes : nullptr, t,
+                                      bytes, keep, gu);
+                }
+            };
+            pack(true, layer.experts.gu, layer.cold.gu);
+            pack(false, layer.experts.down, layer.cold.down);
+        } else if (nv) {
+            // Only a bounded upload tile is staged. The CPU and GPU own
+            // disjoint ranges, in the same order as the router IDs.
+            auto pack = [&](bool gu, const void *&hot, const void *&cold) {
+                int projections = gu ? 2 : 1;
+                size_t unit = projections * NvMatrix;
+                Byte *gpu = nullptr, *cpu = nullptr;
+                if (keep) {
+                    mem->gpu.push_back(nullptr);
+                    GPU(cudaMalloc(&mem->gpu.back(), keep * unit));
+                    gpu = static_cast<Byte *>(mem->gpu.back());
+                    hot = gpu;
+                }
+                if (keep < Experts) {
+                    auto &buf = mem->host.emplace_back(std::make_unique<HostArena>((Experts - keep) * unit));
+                    cold = cpu = buf->base;
+                    transfers.placeNV(*buf, o.threads);
+                }
+                constexpr int tile = 8;
+                std::vector<Byte> stage(std::min(keep, tile) * unit);
+                for (int id = 0; id < Experts; ++id) {
+                    Byte *dest = id < keep ? stage.data() + (id % tile) * unit : cpu + (id - keep) * unit;
+                    for (int j = 0; j < projections; ++j) {
+                        string key =
+                            prefix + to_string(id) + (gu ? (j ? ".up_proj." : ".gate_proj.") : ".down_proj.");
+                        auto &w = files.get(key + "weight", "U8", {Width, Width / 2});
+                        auto &sc = files.get(key + "weight_scale", "F8_E4M3", {Width, Width / 16});
+                        auto &sc2 = files.get(key + "weight_scale_2", "F32", {});
+                        float global;
+                        std::memcpy(&global, sc2.data, sizeof(global));
+                        require(std::isfinite(global) && global > 0, "Invalid NVFP4 multiplier");
+                        std::memcpy(dest, w.data, w.bytes);
+                        std::memcpy(dest + w.bytes, sc.data, sc.bytes);
+                        std::memcpy(dest + w.bytes + sc.bytes, &global, sizeof(global));
+                        dest += NvMatrix;
+                    }
+                    if (id < keep && (id % tile == tile - 1 || id == keep - 1)) {
+                        int start = id - id % tile;
+                        GPU(cudaMemcpy(gpu + start * unit, stage.data(), (id + 1 - start) * unit,
+                                       cudaMemcpyHostToDevice));
+                    }
+                }
+            };
+            pack(true, layer.experts.gu, layer.cold.gu);
+            pack(false, layer.experts.down, layer.cold.down);
+        } else {
+            layer.experts.gu = loadExpert("gate_up_proj", 2 * Width);
+            layer.experts.down = loadExpert("down_proj", Width);
+            if (quant) {
+                layer.experts.guScale = static_cast<const B *>(loadExpert("gate_up_proj", 2 * Width, true));
+                layer.experts.downScale = static_cast<const B *>(loadExpert("down_proj", Width, true));
+            }
         }
+        if (gguf || nv)
+            stats.deviceBytes += stride * keep;
         stats.expertBytes += stride * keep;
         stats.hostBytes += (Experts - keep) * stride;
         stats.hostLayers += keep < Experts;
@@ -753,8 +974,13 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     fprintf(stderr,
             "WEIGHTS layers=[%d,%d) format=%s dense_GiB=%.2f gpu_experts_GiB=%.2f host_experts_GiB=%.2f "
             "host_layers=%d engram=%s\n",
-            first, end, quant ? "INT4" : "BF16", double(targetBytes) / GiB, double(stats.expertBytes) / GiB,
-            double(stats.hostBytes) / GiB, stats.hostLayers,
+            first, end,
+            gguf    ? "GGUF"
+            : nv    ? "NVFP4"
+            : quant ? "INT4"
+                    : "BF16",
+            double(targetBytes) / GiB, double(stats.expertBytes) / GiB, double(stats.hostBytes) / GiB,
+            stats.hostLayers,
             o.engram == Engram::Cuda   ? "cuda"
             : o.engram == Engram::Disk ? "disk"
             : o.engram == Engram::Mmap ? "mmap"

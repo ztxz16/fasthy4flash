@@ -26,6 +26,7 @@ struct Options {
     bool compactSliding = false;
     Mla mla = Mla::Off;
     int compactRewind = 512;
+    std::string draftModel; // Optional GGUF DFly2.1 companion file
 };
 struct Image {
     int height = 0, width = 0;

@@ -22,7 +22,10 @@ constexpr int Groups = Width / 128;
 constexpr int HostTile = 64;
 static_assert(Width % HostTile == 0 && HostTile * sizeof(B) % 64 == 0);
 constexpr size_t Matrix = size_t(Width) * Width;
-enum class Format { BF16, Int4 };
+enum class Format { BF16, Int4, NVFP4, GGUF };
+// Per projection: packed E2M1, E4M3 scales per 16 columns and one FP32
+// multiplier. Padding keeps the next matrix aligned for vector loads.
+constexpr size_t NvMatrix = Matrix / 2 + Matrix / 16 + 128;
 struct MatrixView {
     const void *w = nullptr;
     const B *scale = nullptr;
@@ -32,6 +35,8 @@ struct MatrixView {
 struct Expert {
     const void *gu = nullptr, *down = nullptr;
     const B *guScale = nullptr, *downScale = nullptr;
+    // Serialized ggml IDs include F32 (0). Native matrices have no ggml type.
+    int guType = -1, downType = -1;
 };
 struct Partition {
     int begin = 0, end = Experts, col = 0, width = Width;
@@ -53,6 +58,9 @@ struct Memory {
     int sizes[16], offset[16];
     const int *lookup;
     const B *embedding;
+    const Byte *encoded = nullptr;
+    int rowBytes = 0, tableType = 0;
+    const B *rowScale = nullptr;
     Engram mode;
     int fd;
     size_t fileOffset;
@@ -116,6 +124,8 @@ struct Model {
     Layer layers[Layers];
 };
 inline size_t expertBytes(Format format) {
+    if (format == Format::NVFP4)
+        return 3 * NvMatrix;
     return format == Format::Int4 ? Matrix * 3 / 2 + 3 * Width * Groups * sizeof(B) : Matrix * 6;
 }
 constexpr bool sparse(int i) {
@@ -138,10 +148,27 @@ struct Store {
     struct Allocations;
     std::unique_ptr<Allocations> mem;
 };
+// Reuse the normal device result buffer. Cap pinned scratch at the
+// 96-expert NVFP4 budget plus any reusable projection workspace.
+struct StageLayout {
+    size_t gu = NvMatrix, down = NvMatrix;
+    constexpr size_t bytes(int count) const { return Experts * sizeof(int) + count * (2 * gu + down); }
+    constexpr int slots(int rows, size_t spare = 0) const {
+        if (rows < 512)
+            return 0;
+        size_t capacity = size_t(rows) * Routes * Width * sizeof(B);
+        // Keep upload volume proportional to work in short batches.
+        spare = spare < capacity ? spare : capacity;
+        size_t limit = Experts * sizeof(int) + 96 * 3 * NvMatrix;
+        return int(((capacity < limit ? capacity : limit) + spare - bytes(0)) / (2 * gu + down));
+    }
+};
+StageLayout stageLayout(Expert e);
 struct HostTeam {
     HostTeam(int workers, int chunk, Format type, size_t cacheBytes = 0);
     ~HostTeam();
     void run(Expert experts, int resident, int n, const Task *tasks, B *out, int layer = 0);
+    void stageHot(Expert cold, int resident, int rows, Task *tasks, int count, Byte *buffer);
     void sumRoutes(int n, const Task *tasks, const B *out, B *sum);
     // Synchronous. The caller owns the context until all workers return.
     void parallelFor(int count, void *context, void (*fn)(void *, int));

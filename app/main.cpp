@@ -23,7 +23,7 @@ void help() {
   --layers N --spread --exchange auto|off|N --host-mb MiB --device-mb MiB
   --gpu | --disk [--ssd-cache GiB] --no-graph --no-fast-prefill --cuda-profile --tokenize --port N
   --mla off|native|flashinfer (global attention, BF16 KV)
-  --dfly N (0..7) --confidence auto|F (0..1) --model-name ID
+  --dfly N (0..7) --draft-model FILE --confidence auto|F (0..1) --model-name ID
 )";
 }
 int run(int argc, char **argv) {
@@ -152,6 +152,8 @@ int run(int argc, char **argv) {
             }
         } else if (arg == "--dfly")
             opt.dfly = number();
+        else if (arg == "--draft-model")
+            opt.draftModel = value();
         else if (arg == "--confidence") {
             if (i + 1 < argc && string(argv[i + 1]) == "auto") {
                 ++i;

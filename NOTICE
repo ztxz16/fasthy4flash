@@ -18,3 +18,34 @@ Optional token-row MLA plan binding adapted from ztxz16/fastllm 78e1317
 from FastLLM. FlashInfer copyright (c) 2023 by FlashInfer team, Apache-2.0.
 The grouped indexer and E4M3 conversion use techniques from ztxz16/fastllm
 78e1317 (DeepSeek V4.1, Naive N0.5 and block-128 FP8 CUDA primitives).
+
+GGUF v3 block layouts and IQ4_XS levels were checked against ggml in
+ggml-org/llama.cpp (5090ef2, MIT). No ggml runtime is required.
+
+Quantized expert kernels use the compact GEMV and grouped HMMA approaches
+from ztxz16/fastdsv41 (6a24305) and ztxz16/fastllm (78e1317), Apache-2.0.
+Relevant sources include fastllm-compact-nvfp4-gemv.cuh, host_nvfp4.cpp
+and fastllm-gguf-moe-hmma.cuh. Adapted to HY routing and BF16 activations.
+
+IQ grids in src/iq_grids.inc are from ggml-org/llama.cpp (ggml-common.h).
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

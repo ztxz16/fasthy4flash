@@ -43,7 +43,7 @@ struct Rank {
         packets = alloc<Task>(n);
         mid = alloc<B>(n * Routes * Width);
         out = alloc<B>(n * Routes * Width);
-        group = {alloc<int>(n * Experts), alloc<Tile>(Experts + n * Routes / 8), alloc<int>(1)};
+        group = {alloc<int>(n * Experts), alloc<Tile>(Experts + n * Routes / 8), alloc<int>(Grouped::Counts)};
         GPU(cudaSetDevice(0));
     }
     Rank() = default;
