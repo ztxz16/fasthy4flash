@@ -81,6 +81,7 @@ struct MlaPlan {
 #endif
 
 struct MlaWorkspace {
+    NativeMla native{};
     float *split = nullptr;
 #ifdef HY4_FLASHINFER
     MlaToken *tokens;
@@ -90,7 +91,7 @@ struct MlaWorkspace {
 #endif
     template <class Pool> void init(Pool &r, [[maybe_unused]] int n, Mla backend) {
         if (backend == Mla::Native) {
-            initNativeMla();
+            native = initNativeMla(r.device);
             split = r.template allocate<float>(MaxVerifyRows * MlaDecodeSplits * 32 * 514);
             return;
         }
@@ -126,19 +127,16 @@ struct MlaWorkspace {
     }
     void run(Matmul &mm, Attn a, Cache c, const int *base, const int *chosen, int n, B *q, const B *gate,
              B *absorbed, B *latent, float *lse, B *output) {
-        const float one = 1, zero = 0;
         // cuBLAS may change the reduction tree when the column count
         // changes. Verify with exactly the two single-row GEMVs used by
         // ordinary decoding, including for the last partial draft.
         int columns = n <= MaxVerifyRows ? 1 : n;
         auto w = static_cast<const B *>(a.kvb.w);
         for (int row = 0; row < n; row += columns)
-            GPU(cublasGemmStridedBatchedEx(mm.handle, CUBLAS_OP_N, CUBLAS_OP_N, 512, columns, 192, &one, w,
-                                           CUDA_R_16BF, 512, 448 * 512, q + row * 32 * 256, CUDA_R_16BF,
-                                           32 * 256, 256, &zero, absorbed + row * 32 * 512, CUDA_R_16BF,
-                                           32 * 512, 512, 32, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            mm.multiply(CUBLAS_OP_N, 512, columns, 192, w, 512, q + row * 32 * 256, 32 * 256,
+                        absorbed + row * 32 * 512, 32 * 512, 32, 448 * 512, 256, 512);
         if (split) {
-            launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split);
+            launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split, native);
         }
 #ifdef HY4_FLASHINFER
         else {
@@ -172,10 +170,8 @@ struct MlaWorkspace {
         }
 #endif
         for (int row = 0; row < n; row += columns)
-            GPU(cublasGemmStridedBatchedEx(
-                mm.handle, CUBLAS_OP_T, CUBLAS_OP_N, 256, columns, 512, &one, w + 192 * 512, CUDA_R_16BF, 512,
-                448 * 512, latent + row * 32 * 512, CUDA_R_16BF, 32 * 512, 512, &zero, output + row * 32 * 256,
-                CUDA_R_16BF, 32 * 256, 256, 32, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            mm.multiply(CUBLAS_OP_T, 256, columns, 512, w + 192 * 512, 512, latent + row * 32 * 512, 32 * 512,
+                        output + row * 32 * 256, 32 * 256, 32, 448 * 512, 512, 256);
         mlaGate<<<n * 32, 256, 0, mm.stream>>>(output, gate, lse, a.sink);
     }
 };

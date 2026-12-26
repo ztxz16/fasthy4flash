@@ -2,6 +2,8 @@
 #include "grouped.h"
 #include "primitives.cuh"
 
+#include "legacy_expert.cuh"
+
 namespace hy {
 // Set the BF16 exponent to 2^7 so consecutive bit patterns differ by one.
 // Signed values are stored with an offset of eight, not in two's complement.
@@ -114,6 +116,9 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    legacy::legacyExpert<Gate, Split>(expert, tasks, slots, tile, input, out, part);
+#else
     const int tid = threadIdx.x, lane = tid % 32;
     const int first = blockIdx.x * (Gate ? 64 : 128);
     const int col = tid / 32 * 16 + lane / 4;
@@ -146,13 +151,13 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
             auto p = data + (origin + row % 64 + row / 64 * step) * (Width / 8) + g * 16 + tid % 4 * 4;
             copyAsync16(__cvta_generic_to_shared(w[g & 1] + wa(row, tid % 4)), reinterpret_cast<const B *>(p));
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        commitCopies();
     };
     Acc y[2][4]{};
     stage(0);
 #pragma unroll 1
     for (int g = 0; g < Groups; ++g) {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        waitCopies();
         __syncthreads();
         if (g + 1 < Groups)
             stage(g + 1);
@@ -203,6 +208,7 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
         save(r, 8, a.z, u.z);
         save(r + 1, 8, a.w, u.w);
     }
+#endif
 }
 // W1 builds the token list once. W2 reuses it on the same stream,
 // including TP after the intermediate rows have been gathered.

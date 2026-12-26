@@ -1,36 +1,50 @@
 #pragma once
-#include "cache.cuh"
+#include "attention_launch.cuh"
 
 namespace hy {
 // One CTA reuses a 32-token tile for both K and V across all 32 heads.
 // The XOR on eight adjacent 16-byte vectors keeps ldmatrix bank-friendly.
-struct MlaTile {
-    alignas(16) B kv[2][32][576];
+template <int Stages> struct MlaTile {
+    alignas(16) B kv[Stages][32][576];
     float dot[32][40], scale[32], sum[32], maximum[32];
     alignas(16) B prob[32][40];
     int groups[512];
 };
 __device__ inline uint2 mlaK(unsigned addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    return {matrixPair(addr, 0), matrixPair(addr, 1)};
+#else
     uint2 x;
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(x.x), "=r"(x.y) : "r"(addr));
     return x;
+#endif
 }
 __device__ inline uint4 mlaV(unsigned addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    return {matrixPair<true>(addr, 0), matrixPair<true>(addr, 1), matrixPair<true>(addr, 2),
+            matrixPair<true>(addr, 3)};
+#else
     uint4 x;
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w)
                  : "r"(addr));
     return x;
+#endif
 }
 // REDUX supports integer maxima on SM80+. Reversing the magnitude
 // bits of negative floats gives a signed, order-preserving key.
 __device__ inline float mlaMax(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return warp<true>(x);
+#else
     auto flip = [](int i) { return i ^ ((i >> 31) & 0x7fffffff); };
     int key = flip(__float_as_int(fmaxf(x, -CUDART_INF_F)));
     return __int_as_float(flip(__reduce_max_sync(0xffffffff, key)));
+#endif
 }
 // Small batches use several independent ranges per row. Their unnormalized
 // FP32 numerators and softmax statistics are merged before BF16 conversion.
+template <bool Compact>
 __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const int *chosen, const B *absorbed,
                                               const B *q, B *out, float *lse, float *partials) {
     int r = blockIdx.y, pos = c.bind(base, r, 32);
@@ -39,7 +53,14 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
     if (begin >= stop)
         return;
     extern __shared__ __align__(16) unsigned char dynamic[];
-    auto &s = *reinterpret_cast<MlaTile *>(dynamic);
+    // With synchronous copies one buffer suffices. It also keeps
+    // the static and dynamic allocation below Turing's 64 KiB limit.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    constexpr int stages = 1;
+#else
+    constexpr int stages = 2;
+#endif
+    auto &s = *reinterpret_cast<MlaTile<stages> *>(dynamic);
     int t = threadIdx.x, w = t / 32, lane = t % 32, h = w / 4 * 16, part = (lane % 4) * 2;
     int row = h + lane / 4;
     // Balance Q registers against shared memory to avoid spilling PV.
@@ -47,7 +68,7 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
 #if __CUDA_ARCH__ >= 1000
     constexpr int keep = 36;
 #elif __CUDA_ARCH__ >= 900
-    constexpr int keep = 16;
+    constexpr int keep = Compact ? 20 : 16;
 #else
     constexpr int keep = 20;
 #endif
@@ -58,9 +79,10 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
     for (int i = t; i < 32 * 72; i += 256) {
         int head = i / 72, v = i % 72, idx = r * 32 + head;
         const B *p = v < 64 ? absorbed + idx * 512 + v * 8 : q + idx * 256 + 192 + (v - 64) * 8;
-        copyAsync16(v < keep * 2 ? matrixAddr(s.kv[1], head, v) : matrixAddr(tail, head, v - keep * 2), p);
+        copyAsync16(v < keep * 2 ? matrixAddr(s.kv[stages - 1], head, v) : matrixAddr(tail, head, v - keep * 2),
+                    p);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    commitCopies();
     // Load the selection once per row. Each four-token group would
     // otherwise introduce a dependent global read before every KV tile.
     // Decode partitions touch only their own contiguous slice of the list.
@@ -78,16 +100,17 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         for (int i = 0; i < 64; i += 8)
             copyAsync16(matrixAddr(s.kv[stage], j, i + v), key + (i + v) * 8);
         copyAsync16(matrixAddr(s.kv[stage], j, 64 + v), c.pe + index * 64 + v * 8);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        commitCopies();
     };
     // Wait for just the query. The first key tile can still be in flight.
-    load(begin, 0);
-    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    if constexpr (stages == 2)
+        load(begin, 0);
+    waitCopies<1>();
     __syncthreads();
     uint4 qs[keep];
 #pragma unroll
     for (int i = 0; i < keep; i++)
-        qs[i] = loadMatrix4(matrixAddr(s.kv[1], h + lane % 16, i * 2 + lane / 16));
+        qs[i] = loadMatrix4(matrixAddr(s.kv[stages - 1], h + lane % 16, i * 2 + lane / 16));
     Acc acc[16]{};
     // Each warp owns four heads for the whole sequence. XOR reductions
     // give all lanes the same statistics. Publish only PV rescaling
@@ -95,10 +118,14 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
     float maximum[4] = {-CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F, -CUDART_INF_F};
     float sums[4]{};
     for (int start = begin; start < stop; start += 32) {
-        int stage = (start - begin) / 32 % 2;
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        int stage = (start - begin) / 32 % stages;
+        if constexpr (stages == 1) {
+            __syncthreads();
+            load(start, 0);
+        }
+        waitCopies();
         __syncthreads();
-        if (start + 32 < stop)
+        if (stages == 2 && start + 32 < stop)
             load(start + 32, 1 - stage);
         Acc dot{};
 #pragma unroll
@@ -213,6 +240,19 @@ __global__ void mlaMerge(const int *base, const Placement *rows, int splits, con
         y += factor[j] * v.y;
     }
     *reinterpret_cast<unsigned *>(out + (r * 32 + head) * 512 + tid * 2) = bits(b(x * inv), b(y * inv));
+}
+inline NativeMla prepareMla(int device) {
+    int major, limit;
+    GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    GPU(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    int bytes = major < 8 ? sizeof(MlaTile<1>) : sizeof(MlaTile<2>);
+    // Hopper PTX can be JIT-compiled for GPUs with less shared memory.
+    // Keep four more query fragments in registers only when the tile won't fit.
+    cudaFuncAttributes attr{};
+    GPU(cudaFuncGetAttributes(&attr, mlaMma<false>));
+    auto kernel = attr.sharedSizeBytes + bytes > size_t(limit) ? mlaMma<true> : mlaMma<false>;
+    GPU(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    return {kernel, bytes};
 }
 inline int mlaSplits(int n) {
     int count = 1;

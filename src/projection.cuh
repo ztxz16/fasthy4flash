@@ -49,7 +49,7 @@ __global__ void projectW8(const B *__restrict__ x, const Byte *__restrict__ w, c
         for (int j = t; j < 256 * 8; j += 256)
             copyAsync16(__cvta_generic_to_shared(stage(i) + addr(j / 8, j % 8)),
                         x + (m + j / 8) * K + i * 64 + j % 8 * 8);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        commitCopies();
     };
     struct Packed {
         uint4 data[2];
@@ -88,7 +88,7 @@ __global__ void projectW8(const B *__restrict__ x, const Byte *__restrict__ w, c
     for (int i = 0; i < K / 64; ++i) {
         auto next = future;
         future = load(min(i + 2, K / 64 - 1));
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        waitCopies();
         __syncthreads();
         if (i + 1 < K / 64)
             fetch(i + 1);
@@ -129,10 +129,9 @@ __global__ void projectW8(const B *__restrict__ x, const Byte *__restrict__ w, c
 }
 
 inline bool prepareProjection(int device) {
-    int limit = 0, major = 0;
+    int limit = 0;
     GPU(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-    GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    if (limit < ProjectionBytes || major != 12)
+    if (limit < ProjectionBytes)
         return false;
     GPU(cudaFuncSetAttribute(projectW8<16384, Hidden>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              ProjectionBytes));

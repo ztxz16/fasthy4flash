@@ -111,15 +111,11 @@ struct Encoder {
         const float scale = 1.f / std::sqrt(float(Dim));
         for (int first = 0; first < n; first += Tile) {
             int m = std::min(n - first, Tile);
-            GPU(cublasGemmStridedBatchedEx(mm.handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, Dim, &scale, k,
-                                           CUDA_R_16BF, Channels, Dim, q + first * Channels, CUDA_R_16BF,
-                                           Channels, Dim, &Matmul::zero, scores, CUDA_R_32F, n, n * m, Heads,
-                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            mm.multiply(CUBLAS_OP_T, n, m, Dim, k, Channels, q + first * Channels, Channels, scores, n, Heads,
+                        Dim, Dim, n * m, scale);
             softmax<<<Heads * m, 256, 0, mm.stream>>>(scores, prob, n);
-            GPU(cublasGemmStridedBatchedEx(mm.handle, CUBLAS_OP_N, CUBLAS_OP_N, Dim, m, n, &Matmul::one, v,
-                                           CUDA_R_16BF, Channels, Dim, prob, CUDA_R_16BF, n, n * m,
-                                           &Matmul::zero, x + first * Channels, CUDA_R_16BF, Channels, Dim,
-                                           Heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            mm.multiply(CUBLAS_OP_N, Dim, m, n, v, Channels, prob, n, x + first * Channels, Channels, Heads,
+                        Dim, n * m, Dim);
         }
     }
     void run(Matmul mm, const Vision &model, const Image &image, int offset) {

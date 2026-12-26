@@ -92,13 +92,13 @@ __global__ void indexMma(const int *base, const B *q, const B *weights, const B 
             int row = min(first + i / 16, n - 1);
             copyAsync16(matrixAddr(qs[h % Stages], i / 16, i % 16), q + row * 2048 + h * 128 + (i % 16) * 8);
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        commitCopies();
     };
     load(0);
     Acc result[4]{};
 #pragma unroll 1
     for (int h = 0; h < 16; ++h) {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        waitCopies();
         __syncthreads();
         if (h != 15)
             load(h + 1);

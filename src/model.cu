@@ -362,10 +362,7 @@ struct Engine::Impl {
                 r->nv = r->alloc<NvScale>(Experts);
                 GPU(cudaSetDevice(device));
             }
-        if (opts.fastPrefill && initProjection(device)) {
-            mm.fusedW8 = store->projectionScalesFit;
-            mm.splitKV = true;
-        }
+        mm.configure(device, opts.fastPrefill, store->projectionScalesFit);
         if (o.exchange && o.dfly && store->stats.hostLayers) {
             candidateRoutes = res.allocate<int>(Layers * MaxVerifyRows * Routes);
             for (int i = first; i < end; ++i)
@@ -640,13 +637,10 @@ struct Engine::Impl {
         if (large) {
             // Keep FP32 router output and write BF16 latents directly to the
             // strided dispatch packets, without a scatter or CPU repack.
-            const float one = 1, zero = 0;
-            GPU(cublasGemmEx(res.handle, CUBLAS_OP_T, CUBLAS_OP_N, Experts, n, Hidden, &one, mm.dense(l.router),
-                             CUDA_R_16BF, Hidden, x, CUDA_R_16BF, Hidden, &zero, scores, CUDA_R_32F, Experts,
-                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-            GPU(cublasGemmEx(res.handle, CUBLAS_OP_T, CUBLAS_OP_N, Width, n, Hidden, &one, mm.dense(l.in),
-                             CUDA_R_16BF, Hidden, x, CUDA_R_16BF, Hidden, &zero, packets->x, CUDA_R_16BF,
-                             sizeof(Task) / sizeof(B), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            mm.multiply(CUBLAS_OP_T, Experts, n, Hidden, mm.dense(l.router), Hidden, x, Hidden, scores,
+                        Experts);
+            mm.multiply(CUBLAS_OP_T, Width, n, Hidden, mm.dense(l.in), Hidden, x, Hidden, packets->x,
+                        sizeof(Task) / sizeof(B));
             topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, true);
         } else
             routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(

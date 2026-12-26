@@ -55,9 +55,13 @@ void checkMla() {
                 ref[head * 512 + i] /= sum;
         }
     }
-    GPU(cudaFuncSetAttribute(mlaMma, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(MlaTile)));
+    auto plan = prepareMla(0);
+    cudaFuncAttributes attr{};
+    GPU(cudaFuncGetAttributes(&attr, plan.kernel));
+    std::printf("MLA shared static=%zu dynamic=%d compact=%d\n", attr.sharedSizeBytes, plan.bytes,
+                int(plan.kernel == mlaMma<true>));
     for (int split : {1, mlaSplits(n), 64}) {
-        mlaMma<<<dim3(split, n), 256, sizeof(MlaTile)>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, out.ptr,
+        plan.kernel<<<dim3(split, n), 256, plan.bytes>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, out.ptr,
                                                          lse.ptr, scratch.ptr);
         if (split > 1)
             mlaMerge<<<dim3(32, n), 256>>>(nullptr, c.rows, split, scratch.ptr, out.ptr, lse.ptr);

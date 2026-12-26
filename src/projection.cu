@@ -1,9 +1,44 @@
 #include "matmul.h"
 #include "projection.cuh"
+#ifdef HY4_LEGACY_GEMM
+#include "legacy_gemm.cuh"
+#endif
 
 namespace hy {
-bool initProjection(int device) {
-    return prepareProjection(device);
+template <class Out>
+void Matmul::multiply(cublasOperation_t op, int m, int n, int k, const void *a, int lda, const B *x, int ldx,
+                      Out *y, int ldy, int batch, long long sa, long long sx, long long sy, float scale) const {
+#ifdef HY4_LEGACY_GEMM
+    if (legacy) {
+        legacy::Gemm g{static_cast<const B *>(a), x, m, n, k, lda, ldx, ldy, scale, sa, sx, sy};
+        if (op == CUBLAS_OP_T)
+            legacy::launch<true>(stream, g, y, batch);
+        else
+            legacy::launch<false>(stream, g, y, batch);
+        return;
+    }
+#endif
+    constexpr float zero = 0;
+    constexpr auto dtype = std::is_same_v<Out, float> ? CUDA_R_32F : CUDA_R_16BF;
+    if (batch == 1)
+        GPU(cublasGemmEx(handle, op, CUBLAS_OP_N, m, n, k, &scale, a, CUDA_R_16BF, lda, x, CUDA_R_16BF, ldx,
+                         &zero, y, dtype, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    else
+        GPU(cublasGemmStridedBatchedEx(handle, op, CUBLAS_OP_N, m, n, k, &scale, a, CUDA_R_16BF, lda, sa, x,
+                                       CUDA_R_16BF, ldx, sx, &zero, y, dtype, ldy, sy, batch,
+                                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+template void Matmul::multiply<float>(cublasOperation_t, int, int, int, const void *, int, const B *, int,
+                                      float *, int, int, long long, long long, long long, float) const;
+template void Matmul::multiply<B>(cublasOperation_t, int, int, int, const void *, int, const B *, int, B *, int,
+                                  int, long long, long long, long long, float) const;
+
+void Matmul::configure(int device, bool fastPrefill, bool scalesFit) {
+    int major = 0;
+    GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    legacy = major < 8;
+    splitKV = fastPrefill && major == 12 && prepareProjection(device);
+    fusedW8 = splitKV && scalesFit;
 }
 __global__ void unpackDense(MatrixView w, B *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -45,12 +80,9 @@ void Matmul::gemm(Op o, int n) {
     // On SM12x this avoids a slower wide GEMM for long chunks.
     if (splitKV && n >= 8192 && w.n == 64 * 448 && w.k == 512) {
         constexpr int half = 32 * 448;
-        GPU(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, half, n, 512, &one, w.w, CUDA_R_16BF,
-                                       512, half * 512, o.x, CUDA_R_16BF, 512, 0, &zero, o.y, CUDA_R_16BF, w.n,
-                                       half, 2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        multiply(CUBLAS_OP_T, half, n, 512, w.w, 512, o.x, 512, o.y, w.n, 2, half * 512, 0, half);
         return;
     }
-    GPU(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, w.n, n, w.k, &one, w.w, CUDA_R_16BF, w.k, o.x,
-                     CUDA_R_16BF, w.k, &zero, o.y, CUDA_R_16BF, w.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    multiply(CUBLAS_OP_T, w.n, n, w.k, w.w, w.k, o.x, w.k, o.y, w.n);
 }
 } // namespace hy

@@ -1,0 +1,129 @@
+#pragma once
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#include <mma.h>
+
+namespace hy::legacy {
+namespace wmma = nvcuda::wmma;
+
+// A warp computes 16 gate and 16 up channels (or 32 down channels)
+// for the same 32 tokens. Only one 128-element scale group is live.
+struct alignas(32) ExpertBlock {
+    half x[32][136], a[4][16][24];
+    unsigned wide[32];
+    float dot[4][32][16];
+};
+__device__ inline void unpackInt4(half *dst, unsigned q) {
+    // In the binade [1024, 2048) half has unit spacing.
+    alignas(16) half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        unsigned v = __byte_perm(q, q >> 4, 0x0400 + j * 0x0101);
+        unsigned p = 0x64006400 | (v & 0x000f000f);
+        h[j] = __hsub2(*reinterpret_cast<half2 *>(&p), __float2half2_rn(1032.f));
+    }
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<uint4 *>(h);
+}
+
+__device__ __noinline__ float wideInt4(const unsigned *w, const B *x) {
+    float dot = 0;
+#pragma unroll 1
+    for (int i = 0; i < 16; ++i) {
+        unsigned q = w[i];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            dot = fmaf(float(int((q >> (4 * j)) & 15) - 8), f(x[i * 8 + j]), dot);
+    }
+    return dot;
+}
+template <bool Gate, bool Split>
+__device__ inline void legacyExpert(Expert expert, const Task *tasks, const int *slots, Tile tile,
+                                    const B *input, B *out, Partition part) {
+    __shared__ __align__(32) unsigned char storage[sizeof(ExpertBlock)];
+    auto &s = *reinterpret_cast<ExpertBlock *>(storage);
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    int first = blockIdx.x * (Gate ? 64 : 128) + warp * 16;
+    int channels = Split ? part.width : Width, step = Gate ? channels : 64;
+    int origin = (tile.expert - (Split ? part.begin : 0)) * channels * (Gate ? 2 : 1) + first;
+    auto data = static_cast<const unsigned *>(Gate ? expert.gu : expert.down);
+    auto scales = Gate ? expert.guScale : expert.downScale;
+    slots += tile.first;
+    auto source = [&](int r) {
+        int slot = slots[min(r, tile.valid - 1)];
+        return Gate ? tasks[slot / Routes].x : input + slot * Width;
+    };
+    float y[2][16]{};
+    constexpr float factor = 512.f;
+#pragma unroll 1
+    for (int g = 0; g < Groups; ++g) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int r = warp + 4 * i;
+            const B *x = source(r) + g * 128 + lane * 4;
+            bool wide = false;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = f(x[j]) * factor;
+                half h = __float2half_rn(v);
+                s.x[r][lane * 4 + j] = h;
+                wide |= __half2float(h) / factor != f(x[j]);
+            }
+            unsigned mask = __ballot_sync(0xffffffff, wide);
+            if (!lane)
+                s.wide[r] = mask;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int base = origin + h * step;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+            wmma::fill_fragment(acc[0], 0.f);
+            wmma::fill_fragment(acc[1], 0.f);
+            auto w = data + (base + lane / 2) * (Width / 8) + g * 16 + lane % 2;
+#pragma unroll
+            for (int k = 0; k < 128; k += 16) {
+                unpackInt4(&s.a[warp][lane / 2][(lane % 2) * 8], w[k / 8]);
+                __syncwarp();
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a;
+                wmma::load_matrix_sync(a, &s.a[warp][0][0], 24);
+                __syncwarp();
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> x;
+                    wmma::load_matrix_sync(x, &s.x[j * 16][k], 136);
+                    wmma::mma_sync(acc[j], a, x, acc[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                wmma::store_matrix_sync(&s.dot[warp][j * 16][0], acc[j], 16, wmma::mem_col_major);
+            __syncwarp();
+            int row = base + lane % 16;
+            float scale = f(scales[row * Groups + g]);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                int r = 2 * i + lane / 16;
+                float d = s.dot[warp][r][lane % 16] / factor;
+                if (s.wide[r])
+                    d = wideInt4(data + row * (Width / 8) + g * 16, source(r) + g * 128);
+                y[h][i] = fmaf(scale, d, y[h][i]);
+            }
+            __syncwarp();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        int r = 2 * i + lane / 16;
+        if (r < tile.valid) {
+            B *dst = out + slots[r] * Width + first + lane % 16 + (Split ? part.col : 0);
+            if constexpr (Gate)
+                *dst = silu(roundB(y[0][i]), roundB(y[1][i]), true);
+            else {
+                *dst = b(y[0][i]);
+                dst[64] = b(y[1][i]);
+            }
+        }
+    }
+}
+} // namespace hy::legacy
+#endif

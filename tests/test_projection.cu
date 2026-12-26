@@ -4,6 +4,18 @@
 #include "kernel_support.cuh"
 
 namespace {
+__global__ void checkE4M3Pairs(int *mismatches) {
+    unsigned lo = threadIdx.x + blockIdx.x * blockDim.x;
+    unsigned bits = lo | ((65535u - lo) << 16);
+    float values[4];
+    unpack4(bits, values);
+    for (int i = 0; i < 2; ++i) {
+        auto ref = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits >> (16 * i), __NV_E4M3)));
+        if (__float_as_uint(ref.x) != __float_as_uint(values[2 * i]) ||
+            __float_as_uint(ref.y) != __float_as_uint(values[2 * i + 1]))
+            atomicAdd(mismatches, 1);
+    }
+}
 void checkLosslessProjection() {
     // Round-trip every possible BF16 bit pattern in an exceptional lane.
     // Encode ranges out of order, as parallel readers do during loading.
@@ -84,6 +96,74 @@ void checkSlidingKV() {
             require(output[i * cols + j] == weights[j * k + (i * 3 + 7) % k],
                     "Sliding KV head or token stride mismatch");
 }
+#ifdef HY4_LEGACY_GEMM
+void checkLegacyTiles() {
+    // Cross a 32-tile token group with a partial second group and padded
+    // output rows. Two consecutive FP32 slices sit between WMMA slices.
+    constexpr int m = 133, n = 2048 + 91, k = 80, ld = m + 3;
+    Buffer<B> w(m * k), x(n * k);
+    Buffer<float> y(n * ld);
+    for (int i = 0; i < k; ++i) {
+        int shift = i / 16 == 1 ? 40 : (i / 16 == 2 ? -40 : 0);
+        for (int r = 0; r < m; ++r)
+            w[r * k + i] = encodeB(std::ldexp(float((r + 3 * i) % 7 - 3), shift));
+        for (int c = 0; c < n; ++c)
+            x[c * k + i] = encodeB(std::ldexp(float((3 * c + i) % 11 - 5), -shift));
+    }
+    std::fill_n(y.ptr, n * ld, -10000.f);
+    Matmul mm{nullptr, nullptr, nullptr};
+    mm.legacy = true;
+    mm.multiply(CUBLAS_OP_T, m, n, k, w.ptr, k, x.ptr, k, y.ptr, ld);
+    GPU(cudaDeviceSynchronize());
+    // Integer products and sums are exact on both paths.
+    for (int c = 0; c < n; ++c) {
+        for (int r = 0; r < m; ++r) {
+            int ref = 0;
+            for (int i = 0; i < k; ++i)
+                ref += ((r + 3 * i) % 7 - 3) * ((3 * c + i) % 11 - 5);
+            require(y[c * ld + r] == ref, "Legacy GEMM lost a mixed-range tile");
+        }
+        for (int r = m; r < ld; ++r)
+            require(y[c * ld + r] == -10000.f, "Legacy GEMM wrote output padding");
+    }
+}
+
+template <int k, int ldx> void checkLegacyGemm() {
+    // Include padded rows, odd K, both WMMA and GEMV, shared X, and
+    // BF16 values that would underflow or overflow a half operand.
+    constexpr int m = 67, ld = 72, n = 65, stride = m * ld, batch = 2;
+    Buffer<B> w(batch * stride), x(n * ldx), y(batch * n * ld);
+    Buffer<float> z(batch * n * ld);
+    Matmul mm{nullptr, nullptr, nullptr};
+    mm.legacy = true;
+    for (auto op : {CUBLAS_OP_T, CUBLAS_OP_N}) {
+        auto at = [&](int t, int r, int i) -> B & {
+            return w[t * stride + (op == CUBLAS_OP_T ? r * ld + i : i * ld + r)];
+        };
+        for (int t = 0; t < batch; ++t)
+            for (int r = 0; r < m; ++r)
+                for (int i = 0; i < k; ++i)
+                    at(t, r, i) =
+                        encodeB(i == 18 ? 0x1p-32f : (i == 34 ? 0x1p120f : float((r + i + t) % 13 - 6)));
+        for (int c = 0; c < n; ++c)
+            for (int i = 0; i < k; ++i)
+                x[c * ldx + i] = encodeB(c % k == i ? (c == 0 ? 0x1p-31f : 1.f) : 0.f);
+        for (int cols : {1, 8, 9, n}) {
+            mm.multiply(op, m, cols, k, w.ptr, ld, x.ptr, ldx, y.ptr, ld, batch, stride, 0, n * ld);
+            mm.multiply(op, m, cols, k, w.ptr, ld, x.ptr, ldx, z.ptr, ld, batch, stride, 0, n * ld, 0.5f);
+            GPU(cudaDeviceSynchronize());
+            for (int t = 0; t < batch; ++t)
+                for (int c = 0; c < cols; ++c)
+                    for (int r = 0; r < m; ++r) {
+                        int dst = (n * t + c) * ld + r;
+                        float ref = readB(at(t, r, c % k)) * readB(x[c * ldx + c % k]);
+                        require(readB(y[dst]) == ref && z[dst] == 0.5f * ref,
+                                "Legacy GEMM changed a one-hot dot");
+                    }
+        }
+    }
+}
+#endif
 void checkProjections() {
     // An FP8 query and a BF16 KV projection in one launch. Include padded
     // widths and require exact agreement with separate one-row kernels.
@@ -120,8 +200,18 @@ void checkProjections() {
 } // namespace
 
 void testProjection() {
+    Buffer<int> mismatches(1);
+    mismatches[0] = 0;
+    checkE4M3Pairs<<<256, 256>>>(mismatches.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(!mismatches[0], "FP8 pair conversion changed bits");
     checkLosslessProjection();
     checkBlockProjection();
     checkSlidingKV();
     checkProjections();
+#ifdef HY4_LEGACY_GEMM
+    checkLegacyGemm<35, 38>();
+    checkLegacyGemm<48, 48>();
+    checkLegacyTiles();
+#endif
 }
