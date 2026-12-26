@@ -25,5 +25,47 @@ Implemented native safetensors loading, per-device expert partitioning,
 automatic CPU worker placement, optional SSD caching, sparse attention,
 the DFly2.1 verifier, vision tower, graph capture and slot scheduling.
 
+Added Hy tool history and streaming, constrained greedy JSON, log probabilities,
+multi-image inputs, and launch-time vision budgeting. The static expert loader
+also handles ModelOpt NVFP4 and Hy GGUF blocks with block-aligned Engram rows.
+
+ModelOpt NVFP4 prefill uses exact BF16 products and overlaps temporary
+transfers of frequently routed host experts with local work. GGUF accepts
+33 block and scalar types. Grouped projections use BF16 MMA for 31 formats,
+with FP32 scaling and accumulation. F32 and F16 use a shared FP32 tile.
+GGUF also stages hot experts in their original encoding. Sliding attention
+pairs interior windows and native MLA prefetches selected group indices.
+Added specialized host and CUDA expert dot products, GGUF parallel reads,
+and explicit multi-architecture Launch v1 capability reporting.
+
+Q4_K, Q5_K, Q6_K and IQ4_XS share activation loads across gate and up,
+with 64-token tiles for large expert groups. Mixed GGUF layers balance
+resident expert counts across layers and reuse idle projection workspace
+for transfers. The single-slot GGUF planner permits 4096-token chunks
+with at least 64 GiB of device budget.
+
+Added GGUF DFly2.1 companion discovery, direct file selection, validated
+bindings and Hub memory accounting. Reuse the target output head and the
+existing greedy verifier. Split short tails from 64-row expert groups
+and defer activation loads in the Q4_K gate projection.
+
+Read K-quant and IQ4_XS scales in aligned vectors and reuse activation
+tiles across paired W2 column groups. Share Q4_K input sums on AVX-512
+BF16 hosts. Project the shared GGUF feed-forward gate and up in one
+large GEMM with a common backing allocation for both decode views.
+
+Schedule the Q4_K correction before paired dot products. Tune IQ4_XS W1
+occupancy and batch sliding KV heads for large SM12x prefills.
+
+Keep ModelOpt NVFP4 dense weights in the checkpoint representation. Pair
+W2 column groups, concatenate the shared gate and up for prefill, and
+use native Blackwell conversions for prefill and decode. Match NUMA first
+touch to NVFP4 output rows and reuse AVX-512 BF16 inputs across two rows.
+Parallelize long route grouping and keep paired sliding-window softmax
+values in registers.
+
+Overlap mapped CPU dispatch with the shared gate and up projections for
+partially resident decode layers, including DFly verification blocks.
+
 The checkpoints, model-repository Python code and dependency build products
 are not distributed in this tree.

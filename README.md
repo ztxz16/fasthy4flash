@@ -4,11 +4,13 @@
 
 [算子与内存设计](DESIGN.md) · [接入 FastLLM Hub](#接入-fastllm-hub) · [验收与复测](bench/README.md) · [开发迭代](bench/ITERATION.md) · [支持范围](acceptance.json) · [代码来源](NOTICE)
 
-支持官方 INT4 和 BF16 safetensors，内置 DFly2.1 推测解码，支持分层 KV 缓存、自动 NUMA 放置、单卡混推和多卡并行。默认贪心解码。建议先用 `--hub --dry-run` 估算显存和主存，再选择启动参数。
+支持官方 INT4 和 BF16 safetensors、RadixArk NVFP4 和 Hy4.1 Flash GGUF v3。官方检查点内置 DFly2.1，GGUF 可加载独立 DFly2.1 草稿文件。支持分层 KV 缓存、自动 NUMA 放置、单卡混推和多卡并行。默认贪心解码。建议先用 `--hub --dry-run` 估算显存和主存，再选择启动参数。
 
 ## 构建
 
 已实测 SM120。需要 CMake 3.25+、C++17 编译器、CUDA Toolkit 13、PCRE2 的 8 位库和 RapidJSON。安装 libpng 和 libjpeg 开发包可开启图片解码。安装包中的 `bin/fasthy4flash` 和相对路径 `bin/engine/libhy4_engine.so` 一起使用。
+
+本版为 `hy::Options` 增加了 `draftModel` 字段。直接使用 C++ 接口的程序需要用配套头文件重新编译，并与同一版本的引擎库一起部署。更新 GGUF 加载或量化布局后，请重启常驻权重的 `hy_iter` 进程。
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -19,7 +21,7 @@ cmake --install build --prefix "$PWD/out"
 
 日常调整 CUDA 内核时，可单独构建 `fasthy4flash`。启用 `-DHY4_DEVELOPMENT=ON` 后，还可用 `hy_iter` 保留单卡权重并加载新编译的引擎。用法和计时范围见[开发迭代](bench/ITERATION.md)。
 
-主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real"`。原生注意力需要 SM80 及以上的 BF16 Tensor Core。附加架构只增加设备镜像，Hub 仍按主架构匹配。
+主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real;121-real"`。原生注意力需要 SM80 及以上的 BF16 Tensor Core。`--describe-json` 的 `supported_sms` 列出显式编译的目标。配套 Hub 可匹配其中任一架构。旧版 Hub 仅识别主架构。
 
 原生 MLA 使用项目自带的 CUDA 代码。需要对照 FlashInfer 时，配置 CMake 加上 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party`，使用 FastLLM 的定制头文件，参考提交 `78e1317`。两条路径均不需要 Torch。
 
@@ -68,7 +70,8 @@ M=/models/Hy4.1-flash-INT4
 | `--context N` / `--chunk N` | 每个请求的上下文上限和预填充分块，默认 4096 和 512。chunk 上限 16384，实际不超过 context。长输入混推建议先对照 2048 和 4096。加大分块前核算主存和显存 |
 | `--batch N` | 1 至 8 个独立会话，预填充依次入场，解码合批。每路独立分配 KV |
 | `--history` | 尝试复用同一槽的最长公共文本前缀。超出滑窗回退范围时重算。冷热路径可能因分块不同而产生数值差异 |
-| `--dfly N` | 内置 DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求贪心验证，不支持 PP 或图片。采样时直接使用主模型 |
+| `--dfly N` | DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求贪心验证，不支持 PP 或图片。采样时直接使用主模型 |
+| `--draft-model FILE` | 为 GGUF 指定 DFly2.1 草稿文件，需同时传 `--dfly 1` 至 `--dfly 7` |
 | `--confidence auto\|F` | 默认 0。0 至 1 的固定值筛候选。auto 用 0.80 做置信度筛选。先测 4 次主模型解码，每 8 轮推测评估每个有效 token 的成本。成本高于基准 2% 时跳过接下来的 16 次解码 |
 | `--no-fast-prefill` | 关闭跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照。稠密层仍使用 cuBLAS |
 | `--no-graph` / `--cuda-profile` | 禁用图回放，或为命令行请求标出 CUDA Profiler 采集范围 |
@@ -87,6 +90,35 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 - `--tp N` 切分专家 W1 和 W2 的输出行，稠密层与投影保留在主卡。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
+## 其他权重格式
+
+- [RadixArk NVFP4](https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4) 使用完整的 ModelOpt 分片和 `hf_quant_config.json`。路由专家保留 E2M1 权重、每 16 个值一个 E4M3 缩放和 FP32 全局系数，使用 BF16 激活。固定分配常驻权重，单卡预填充可临时调入高频专家，支持 DFly2.1。多卡仅支持 PP，暂不支持专家交换和 SSD 专家缓存。
+- GGUF v3 仅支持 Hy4.1 Flash 布局。已验证 AngelSlim Q4_K_M 和 Maya-L IQ4_XS。每个目录只放一套完整的 `.gguf` 分片和官方 `config.json`、`tokenizer.json`。Maya-L 还需配套的 `.engram-scales.bf16`。可以使用软链接。限单卡静态混推和文本输入。可以用 `--engram mmap` 或 `--engram cpu`。
+- GGUF 推测解码已验证独立的 `Hy4.1-flash-DFly2.1-Q8_0.gguf`。将一个草稿文件放在目标目录或其 `dfly/` 子目录即可供 Hub 或命令行识别。命令行还可用 `--draft-model` 指定外部路径。只在启用推测解码时加载。不要混入其他模型的草稿。
+- GGUF 的 gate 和 up 必须同类型，down 可以不同。Engram 每行 96 个元素，需要由完整块组成。支持下表中的 33 种存储类型。内部重排格式和其他模型的分片布局不在支持范围内。
+- SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡混推时，较长的预填充会把部分高频 CPU 专家按原格式临时调入显卡。编译 CPU 优化版时在目标机器上构建，`FASTLLM_PORTABLE=ON` 可用于兼容性构建。
+- 单卡单槽且规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。其他情况为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
+
+以单卡 GGUF 和外部草稿文件为例，先把 `M` 和 `DRAFT` 分别设置为目标模型目录和草稿文件路径。将草稿放入目标目录后可省略 `--draft-model "$DRAFT"`。推测解码使用贪心验证，阈值可按负载调整。
+
+```bash
+"$BIN" "$M" --context 8192 --chunk 4096 --threads 96 --spread --engram mmap --mla native \
+  --dfly 4 --confidence 0.60 --draft-model "$DRAFT" --suite bench/throughput.jsonl
+```
+
+草稿与主模型共享词表输出权重。上述 Q8_0 草稿加载后占用约 1.58719 GiB，计入 `--cache`。使用 BF16 KV 时还需为五个提供历史的层预留展开后的 KV，16,384 个驻留位置约需 2.19 GiB。开启 DFly 后如显存不足，先减小 `--cache` 或省略该参数。验证输出时应让两次运行的主模型专家放置相同。
+
+| GGUF 类型族 | 支持的张量类型 |
+| --- | --- |
+| 浮点 | F32、F16、BF16、F8_E4M3、MXFP4、NVFP4 |
+| 基础分块 | Q1_0、Q2_0、Q4_0、Q4_1、Q5_0、Q5_1、Q6_0、Q8_0、Q8_1 |
+| K | Q2_K、Q3_K、Q4_K、Q5_K、Q6_K、Q8_K |
+| IQ | IQ1_S、IQ1_M、IQ2_XXS、IQ2_XS、IQ2_S、IQ3_XXS、IQ3_S、IQ4_NL、IQ4_XS |
+| 三值 | TQ1_0、TQ2_0、PTQ1_0 |
+
+单卡混推 RadixArk NVFP4、AngelSlim Q4_K_M 或 Maya-L IQ4_XS 时，直连 CLI 建议显式使用 `--spread --chunk 4096 --mla native`。长文可尝试 `--chunk 8192` 或 `--chunk 16384`，先确认显存和主存预算。设置 `--kvmem` 时热区需要容纳完整分块。
+
+
 ## 输入与服务
 
 `--prompt` 走聊天模板，`--system` 设系统消息，`--think` 使用高推理强度。`--raw` 接收原始续写文本，`--tokenize` 只打印 ID。JSONL 的每行使用 `prompt`、`messages`、`raw` 或 `ids` 之一。示例见 [chat.jsonl](bench/chat.jsonl)。采样参数有 `--temperature`、`--top-k`、`--top-p` 和 `--seed`。默认贪心。EOS 终止可用 `--no-eos` 关闭。
@@ -103,7 +135,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"fasthy4flash","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"stream":true}'
 ```
 
-服务只监听回环地址，供可信本地调用。支持 `/health`、`/v1/models`、`/v1/capabilities`、`/metrics`、`/v1/chat/completions` 和文本 `/v1/completions`。支持 JSON 与 SSE。用 `--model-name ID` 指定服务模型名，默认 `fasthy4flash`。推理槽满返回 HTTP 503。图片服务需加 `--vision`，首条用户消息的首个内容块为 `image_url`，仅接收内联 PNG/JPEG data URL。单图限 batch 1，关闭历史复用及草稿。目前不支持视频、外部 URL、工具调用、GGUF 或 EXL3。
+服务只监听回环地址，供可信本地调用。支持 `/health`、`/v1/models`、`/v1/capabilities`、`/metrics`、`/v1/chat/completions` 和文本 `/v1/completions`。支持 JSON 与 SSE。用 `--model-name ID` 指定服务模型名，默认 `fasthy4flash`。推理槽满返回 HTTP 503。
+
+### 聊天与工具
+
+支持 OpenAI 风格的 `tools`、`tool_choice`（`auto`、`none`、`required` 或指定函数）和 `parallel_tool_calls`。工具由客户端执行。把助手的 `tool_calls` 和每个 `tool_call_id` 对应的 `tool` 结果放回消息历史。多条结果按调用顺序还原。流式请求在函数参数完整后发送对应的 `delta.tool_calls`，以 `finish_reason=tool_calls` 结束。强制调用需关闭思考。暂不支持 `strict:true` 函数参数校验或延迟加载工具。
+
+- 支持 `max_completion_tokens`、`stop`（最多 4 个非空字符串）、`reasoning_effort`（`high`、`none`、`no_think`）、`enable_thinking`、`thinking` 和 `chat_template_kwargs`。冲突参数返回 400。
+- 贪心聊天可用 `response_format` 的 `json_object` 或 `json_schema`。后者以封闭对象为根，支持嵌套对象、数组、必填字段、字符串枚举、数字、整数、布尔和 null。仅支持此子集，不能同时用思考、工具或 stop。命中长度上限时仍须检查 JSON 是否完整。
+- 纯文本可用 `logprobs`。聊天使用布尔值和 `top_logprobs`，续写使用整数，最多 20 个候选。与工具、思考、stop 或结构化输出互斥。
+- Hub 负责 `/v1/responses` 和 `/v1/messages` 的协议转换。直连引擎使用聊天或续写接口。
+
+### 多图输入
+
+图片服务需加 `--vision`。用户消息可交错放置 `text` 和 `image_url` 内容块，每次请求最多 8 张、合计 8192 个图像 token，同时受上下文及请求体上限约束。仅接收内联 PNG/JPEG data URL。视觉模式限 batch 1，关闭历史复用及草稿。暂不支持视频、外部 URL 或 EXL3。
 
 ## 长输入混推
 
@@ -123,9 +168,11 @@ export FASTLLM_HUB_FASTHY4FLASH="$PWD/out/bin/fasthy4flash"
 export FASTLLM_HUB_FASTHY4FLASH_DIR="$M"
 fastllm-hub serve hy4.1-flash --context 8K --devices 0 --dry-run --json
 fastllm-hub serve hy4.1-flash --context 8K --devices 0 --speculative dfly --draft-tokens 4
+# 图片服务单独启动
+fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency 1 --prefix-cache off --speculative off
 ```
 
-Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录支持官方 INT4 或 BF16。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
+Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
 启动规划默认使用 BF16 KV 和原生 MLA，显存不足时允许专家混推。单卡、单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单卡、单槽、贪心解码。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
 
@@ -145,4 +192,4 @@ cmake -DBIN="$PWD/$BIN" -DMODEL="$M" -DCACHE=44 -DTHREADS=96 \
   -DMLA=native -DSPREAD=ON -P bench/verify.cmake
 ```
 
-第二条命令面向官方 INT4，报告小样本严格匹配数，并要求相同主模型放置下启用和关闭 DFly2.1 时输出 ID 一致。更多用例见[验收与复测](bench/README.md)。运行日志包含输入和模型输出，分享前请清理隐私信息。
+第二条命令支持官方 INT4 和带 DFly2.1 草稿的 GGUF，报告小样本严格匹配数，并要求相同主模型放置下启用和关闭 DFly2.1 时输出 ID 一致。更多用例见[验收与复测](bench/README.md)。运行日志包含输入和模型输出，分享前请清理隐私信息。

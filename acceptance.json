@@ -8,17 +8,17 @@
   "primary": 120,
   "library": "engine/libhy4_engine.so",
   "targets": {"120": "native"},
-  "profiles": {"native": "Linux CUDA, BF16 or native INT4 safetensors, text"},
+  "profiles": {"native": "Linux CUDA, INT4, BF16, NVFP4 or supported Hy GGUF, text"},
   "features": {
-    "host": "INT4 and BF16 CPU experts with automatic NUMA placement",
+    "host": "INT4, BF16, NVFP4 and supported GGUF CPU experts with automatic NUMA placement",
     "hybrid": "exclusive GPU and CPU experts, contiguous or spread placement, mapped experts, bounded SSD cache or frequency exchange",
     "kv": "BF16, FP8 or FP4 target KV, BF16 draft providers, host tier",
     "draft": "DFly2.1 single-request greedy verification, 1 to 7 candidates",
     "parallel": "PP stages, TP or EP for experts, slot-sharded DP for attention",
     "storage": "C++ host pool, preallocated per-rank CUDA workspace, independent KV and weights",
     "serving": "up to eight slots, merged decode, JSON and SSE, Launch v1, Engine API v1 and Metrics v1",
-    "images": "optional single PNG or JPEG",
-    "loading": "bounded safetensors headers, parallel host copy, CPU, mapped, disk or device Engram"
+    "images": "optional interleaved PNG and JPEG inputs (up to eight images)",
+    "loading": "bounded safetensors and GGUF v3 headers, parallel host copy, CPU, mapped, disk or device Engram"
   },
   "kernels": {
     "hc": "hyperMixNorm",
@@ -27,8 +27,8 @@
     "router": "routerIn",
     "draft": "correctLogits"
   },
-  "tests": {"host": "host", "pool": "pool", "ops": "grouped", "plan": "launch"},
-  "required": ["host", "plan", "pool"],
+  "tests": {"host": "host", "pool": "pool", "ops": "grouped", "plan": "launch", "chat": "chat"},
+  "required": ["host", "plan", "pool", "chat"],
   "extra": {"native": ["ops"]},
   "release": [],
   "smoke": [

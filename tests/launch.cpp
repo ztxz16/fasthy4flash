@@ -2,6 +2,14 @@
 using namespace fhlaunch;
 int main() {
     try {
+        auto target = hy::meta::parse(HyFlash::description);
+        for (auto &sm : hy::meta::array(target["supported_sms"])) {
+            auto id = hy::meta::integer(sm);
+            auto doc = parse(std::string(R"({"schema":1,"sm":)") + std::to_string(id) + "}");
+            require(hy::meta::integer(doc["sm"]) == HyFlash::sm, "Compiled target rejected");
+        }
+        auto badTarget = parse(R"({"schema":1,"sm":75})");
+        require(hy::meta::integer(badTarget["sm"]) != HyFlash::sm, "Unsupported target accepted");
         Weights w;
         w.fixed = 10283;
         w.draft = 1219;
@@ -40,6 +48,37 @@ int main() {
             }
             require(rejected, "foreign draft method accepted");
         }
+#ifdef HY4_IMAGES
+        w.vision = 1024;
+        auto vision = plan(R"("vision":"on")");
+        require(!vision.empty() && vision[0].batch == 1 && !vision[0].width && !vision[0].prefix &&
+                    vision[0].fixed == w.fixed + w.vision && has(vision[0], "--vision"),
+                "Invalid vision plan");
+#endif
+        hy::checkpoint = hy::Checkpoint::NVFP4;
+        auto quant = plan(R"("concurrency":1,"speculative":"off")");
+        require(!quant.empty() && quant[0].chunk == 4096 && has(quant[0], "--spread"),
+                "Short quantized prefill tile");
+        auto capped = plan(R"("concurrency":1,"resident":512,"speculative":"off")");
+        require(!capped.empty() && capped[0].chunk <= 512, "Resident cap ignored");
+        hy::checkpoint = hy::Checkpoint::GGUF;
+        auto draft = plan(R"("concurrency":1,"speculative":"dfly")");
+        require(!draft.empty() && draft[0].width == 4 && draft[0].draft >= w.draft && has(draft[0], "--dfly"),
+                "GGUF companion ignored");
+        w.draftLimit = 0;
+        bool missing = false;
+        try {
+            plan(R"("speculative":"dfly")");
+        } catch (const std::exception &) {
+            missing = true;
+        }
+        require(missing, "GGUF DFly accepted without a companion");
+        auto gg = plan(R"("concurrency":1,"speculative":"off")");
+        require(!gg.empty() && gg[0].chunk == 4096 && has(gg[0], "--spread"), "Unexpected GGUF chunk");
+        auto ggLimited = plan(R"("concurrency":1,"resident":2048,"speculative":"off")");
+        require(!ggLimited.empty() && ggLimited[0].chunk <= 2048, "GGUF resident cap ignored");
+        w.draftLimit = 7;
+        hy::checkpoint = hy::Checkpoint::Native;
         auto b = plan(R"("concurrency":4,"kv":"fp8","resident":512)");
         require(!b.empty() && b[0].batch == 4 && b[0].dtype == "fp8" && !b[0].width && b[0].chunk <= 512 &&
                     !has(b[0], "--mla") && !has(b[0], "--spread"),

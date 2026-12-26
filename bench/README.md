@@ -11,7 +11,13 @@ cmake -DBIN="$BIN" -DMODEL="$M" -DCACHE=44 -DTHREADS=96 \
   -DMLA=native -DSPREAD=ON -P bench/verify.cmake
 ```
 
-`verify.cmake` 读取 [answers.jsonl](answers.jsonl)，逐题比较普通贪心与 DFly2.1 的全部输出 ID，并单独统计和标准答案完全一致的请求数。脚本为 DFly 的独立权重额外预留约 1.19 GiB，使两次运行的主模型专家放置保持一致。省略 `-DSPREAD=ON` 可以测试默认放置。
+`verify.cmake` 读取 [answers.jsonl](answers.jsonl)，逐题比较普通贪心与 DFly2.1 的全部输出 ID，并单独统计和标准答案完全一致的请求数。脚本为官方 INT4 的 DFly 权重额外预留约 1.19 GiB，为 GGUF 的独立 DFly2.1 额外预留约 1.59 GiB，使两次运行的主模型专家放置保持一致。省略 `-DSPREAD=ON` 可以测试默认放置。GGUF 可将独立草稿放在模型目录或 `dfly/` 中，也可给 CMake 传 `-DDRAFT_MODEL=/path/to/Hy4.1-flash-DFly2.1-Q8_0.gguf`。
+
+[agent.jsonl](agent.jsonl) 包含三个单路用例。检查第一条是否生成 `get_weather` 调用，第二条是否返回每个 token 的两个候选及对数概率，第三条的 JSON 是否满足指定的 schema。命令只生成工具调用参数，不执行外部工具。
+
+```bash
+"$BIN" "$M" --engram mmap --cache 44 --threads 96 --mla native --dfly 0 --suite bench/agent.jsonl
+```
 
 ## 单路解码
 
