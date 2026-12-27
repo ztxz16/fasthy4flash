@@ -6,17 +6,18 @@ struct History {
     Cache cache{};
     int *selected = nullptr;
 };
-// Provider KV latents use the draft layer's own expansion. The next target
-// step overwrites the draft-only suffix, including after a partial accept.
-__global__ void historyKV(const int *base, History hist, const B *expanded, const int *chosen, int n) {
-    int token = blockIdx.y;
-    int pos = *base + token;
-    int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < 32 * 448 / 8)
-        reinterpret_cast<Vec *>(hist.cache.write(pos, 32))[i] =
-            reinterpret_cast<const Vec *>(expanded)[token * (32 * 448 / 8) + i];
-    if (i < 512 && pos >= 2048 && token >= n - 8)
-        hist.selected[(pos % 8) * 512 + i] = chosen[token * 512 + i];
+// The last accepted target row selects history for all draft queries.
+// Keep every possible rollback point, even across the dense/sparse boundary.
+__global__ void rememberSelection(const int *base, int *selected, const int *chosen, int n) {
+    int row = n - 1 - blockIdx.x, pos = *base + row;
+    if (pos >= 2048)
+        reinterpret_cast<int2 *>(selected + (pos % 8) * 512)[threadIdx.x] =
+            reinterpret_cast<const int2 *>(chosen + row * 512)[threadIdx.x];
+}
+// Only expanded/quantized target caches need their own provider latents.
+__global__ void storeDraftLatent(Cache c, const int *base, const B *k) {
+    int row = blockIdx.x, t = threadIdx.x;
+    reinterpret_cast<Vec *>(c.write(*base + row, 32))[t] = vec(k + row * 512 + t * 8);
 }
 __global__ void remember(const int *base, const B *hidden, int n, B *ring) {
     int row = n - 1 - blockIdx.y;

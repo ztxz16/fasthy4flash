@@ -34,11 +34,17 @@ int main() {
         auto api = plan(R"("profile":"api","speculative":"dfly","draft_tokens":7)");
         require(api.size() == 1 && api[0].batch == 1 && api[0].width == 7, "bad forced API draft");
         auto cold = plan(R"("resident":256,"speculative":"dfly")");
-        require(!cold.empty() && cold[0].chunk == 256 && cold[0].workspace > a[0].workspace,
-                "draft cold pages or resident cap missing");
+        auto coldPlain = plan(R"("resident":256,"concurrency":1,"speculative":"off")");
+        require(!cold.empty() && !coldPlain.empty() && cold[0].chunk == 256 &&
+                    cold[0].workspace == coldPlain[0].workspace && cold[0].kv == coldPlain[0].kv,
+                "DFly duplicated cold MLA pages or ignored resident cap");
         auto plain = plan(R"("speculative":"off","concurrency":1)");
-        require(!plain.empty() && plain[0].kv < a[0].kv && plain[0].draft == 0 && !has(plain[0], "--dfly"),
-                "unexpected draft allocation");
+        require(!plain.empty() && plain[0].kv == a[0].kv && plain[0].draft == 0 && !has(plain[0], "--dfly"),
+                "DFly duplicated target MLA cache");
+        auto qDraft = plan(R"("kv":"fp8","concurrency":1,"speculative":"dfly")");
+        auto qPlain = plan(R"("kv":"fp8","concurrency":1,"speculative":"off")");
+        require(!qDraft.empty() && !qPlain.empty() && qDraft[0].kv == qPlain[0].kv + 20,
+                "Expected five BF16 provider latents with FP8 target KV");
         for (auto method : {"mtp", "dflash2", "dspark"}) {
             bool rejected = false;
             try {

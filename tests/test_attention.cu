@@ -1,59 +1,86 @@
 #include "draft_attention.cuh"
-#include "workspace.cuh"
-#include "staging.cuh"
-#include "attention.cuh"
+#include "draft.cuh"
 #include "prefill.cuh"
 #include "kernel_support.cuh"
 
 namespace {
+// Compare against a separately expanded BF16 provider, including a
+// partially accepted tail, sparse selection, hot-ring wrap and rewind.
 void checkDraftAttention() {
     constexpr int cap = 2112, hot = 512, entry = 32 * 448, row = 32 * 256;
-    Buffer<B> cold(cap * entry), live((hot + 8) * entry), pe(cap * 64), q(7 * row), gate(7 * row);
+    Buffer<B> source((cap + 7) * 512), live(hot * 512), pe(cap * 64), kva(7 * 576), q(7 * row), gate(7 * row);
+    Buffer<B> w(entry * 512), expanded((cap + 8) * entry), suffix(7 * entry), refPe(cap * 64);
+    Buffer<B> expected(7 * row), actual(7 * row), refQ(7 * row), scratch(3 << 20);
     Buffer<float> sink(32);
-    Buffer<int> positions(3), selected(8 * 512);
-    Buffer<B> expected(7 * row), actual(7 * row), scratch(2 << 20);
-    auto fill = [](B *p, int count) {
+    Buffer<int> positions(3), selected(8 * 512), chosen(8 * 512);
+    std::mt19937 rng(554);
+    auto fill = [&](B *p, int count, float scale = 1.f) {
         for (int i = 0; i < count; ++i)
-            p[i] = encodeB((int((i * 2654435761u) >> 22) - 512) * 0.001f);
+            p[i] = encodeB((int(rng() % 1025) - 512) * scale / 512.f);
     };
-    fill(cold.ptr, cap * entry);
-    fill(live.ptr, (hot + 8) * entry);
+    fill(source.ptr, (cap + 7) * 512);
     fill(pe.ptr, cap * 64);
     fill(q.ptr, 7 * row);
     fill(gate.ptr, 7 * row);
+    fill(kva.ptr, 7 * 576);
+    fill(w.ptr, entry * 512, .08f);
     std::fill_n(sink.ptr, 32, -1.f);
-    Workspace pool;
-    pool.init(0, 0);
-    DraftPages pages;
-    pages.init(pool, nullptr, cap);
-    Matmul mm{nullptr, nullptr, scratch.ptr, true};
-    Cache history{live.ptr, pe.ptr, nullptr, nullptr, cap, hot, cold.ptr};
+    cublasHandle_t handle;
+    GPU(cublasCreate(&handle));
+    Matmul mm{nullptr, handle, scratch.ptr};
+    mm.configure(0, false, false);
+    Attn a{};
+    a.kvb = {w.ptr, nullptr, entry, 512};
+    a.sink = sink.ptr;
+    mm.gemm({a.kvb, source.ptr, expanded.ptr}, cap);
+    mm.run(7, {a.kvb, source.ptr + cap * 512, suffix.ptr});
+    Cache ref{expanded.ptr, refPe.ptr, nullptr, nullptr, cap, cap, nullptr};
+    Cache future = ref;
+    future.kv += cap * entry;
+    future.hot = 8;
     int *base = positions.ptr + 2;
-    for (int used : {17, 2047, 2048, 2051, 2052, 2055, 2081, 2050}) {
-        if (used == 2050)
-            pages.reset(nullptr);
-        GPU(cudaDeviceSynchronize());
+    GPU(cudaDeviceSynchronize());
+    double worst = 0;
+    for (int used : {17, 511, 2047, 2048, 2049, 2052, 2055, 2081, 2050}) {
         base[0] = used;
         base[-1] = used + 2;
-        int *ids = selected.ptr + ((used - 1) % 8) * 512;
-        for (int i = 0; i < 512; ++i)
-            ids[i] = i == 511 ? (used - 1) / 4 : (i * 37) % 511;
-        for (int n : {1, 2, 4, 5, 7}) {
+        Cache history{live.ptr, pe.ptr, nullptr, nullptr, cap, hot, source.ptr};
+        history.units = 16;
+        for (int i = std::max(0, base[-1] - hot); i < base[-1]; ++i)
+            std::copy_n(source.ptr + i * 512, 512, live.ptr + (i % hot) * 512);
+        for (int j = 0; j < 8; ++j)
+            for (int i = 0; i < 512; ++i)
+                chosen[j * 512 + i] = i == 511 ? (used - 6 + j) / 4 : (i * 37) % 511;
+        base[0] -= 6;
+        rememberSelection<<<8, 256>>>(base, selected.ptr, chosen.ptr, 8);
+        GPU(cudaDeviceSynchronize());
+        base[0] = used;
+        if (used > 2048)
+            require(std::equal(chosen.ptr + 5 * 512, chosen.ptr + 6 * 512,
+                               selected.ptr + ((used - 1) % 8) * 512), "Wrong draft rollback row");
+        for (int n : {1, 2, 3, 4, 5, 6, 7}) {
+            std::copy_n(pe.ptr, cap * 64, refPe.ptr);
+            std::copy_n(q.ptr, n * row, refQ.ptr);
+            packKV<<<dim3(32, n), 64>>>(future, suffix.ptr, kva.ptr, refQ.ptr, base, 32);
             attend<32, true>
-                <<<dim3(32, n), 256>>>(base, history, q.ptr, gate.ptr, sink.ptr, selected.ptr, expected.ptr);
-            Cache staged = history;
-            pages.gather(nullptr, staged, base, selected.ptr);
-            attendDraft(mm, base, staged, q.ptr, gate.ptr, sink.ptr, selected.ptr, actual.ptr, n);
+                <<<dim3(32, n), 256>>>(base, ref, refQ.ptr, gate.ptr, sink.ptr, selected.ptr, expected.ptr);
+            GPU(cudaMemcpy(refQ.ptr, q.ptr, n * row * sizeof(B), cudaMemcpyDefault));
+            attendDraft(mm, base, history, a, selected.ptr, source.ptr + cap * 512, kva.ptr, refQ.ptr,
+                        gate.ptr, actual.ptr, n);
             GPU(cudaDeviceSynchronize());
-            require(std::equal(actual.ptr, actual.ptr + n * row, expected.ptr), "Draft attention changed bits");
-            int misses = -1;
-            GPU(cudaMemcpy(&misses, pages.miss, sizeof(int), cudaMemcpyDeviceToHost));
-            if (n > 1)
-                require(misses == (used + 2 > hot && (used + 2 - hot) % 4 != 0), "Invalid draft page reuse");
-            if (used == 2050 && n == 1)
-                require(misses > 1, "Stale draft cache after rewind");
+            double err = 0, energy = 0;
+            for (int i = 0; i < n * row; ++i) {
+                double value = readB(expected[i]), diff = value - readB(actual[i]);
+                err += diff * diff;
+                energy += value * value;
+            }
+            double rel = std::sqrt(err / energy);
+            require(rel < .012, "Draft latent mismatch against expanded BF16");
+            worst = std::max(worst, rel);
         }
     }
+    GPU(cublasDestroy(handle));
+    std::printf("Draft MLA vs expanded worst_rel_l2=%.8f\n", worst);
 }
 
 __global__ void roundtrip(const B *src, B *tmp, B *decoded, int units) {

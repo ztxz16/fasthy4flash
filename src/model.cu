@@ -205,7 +205,6 @@ struct Engine::Impl {
         indexQueries = seq().used + n > 2048;
     }
     History providers[5]{};
-    DraftPages draftPages[5]{};
     B *ring = nullptr, *draftH = nullptr, *low = nullptr;
     float *confidenceOut = nullptr, *hostConfidence = nullptr;
     DraftWindow adaptive;
@@ -278,7 +277,7 @@ struct Engine::Impl {
             c.units = cacheUnits(o, heads, draft);
             c.hot = heads == 32 && o.kvmem ? o.kvmem : length;
             c.owners = o.dp;
-            size_t perSlot = size_t(c.hot + (draft ? 8 : 0)) * heads * c.units;
+            size_t perSlot = size_t(c.hot) * heads * c.units;
             if (o.dp > 1)
                 perSlot += size_t(length) * 64;
             c.kv = res.dev.persistent<B>(perSlot * ((o.batch + o.dp - 1) / o.dp));
@@ -312,11 +311,14 @@ struct Engine::Impl {
             require(n >= size_t(o.dfly + 1), "DFly requires chunk and context >= dfly+1");
             for (int j = 0; j < 5; ++j) {
                 auto &z = providers[j];
-                allocateCache(z.cache, 32, o.context, true);
-                z.cache.pe = caches[25 + 4 * j].pe;
+                const auto &target = caches[25 + 4 * j];
+                if (o.mla != Mla::Off)
+                    z.cache = target;
+                else {
+                    allocateCache(z.cache, 32, o.context, true);
+                    z.cache.pe = target.pe;
+                }
                 z.selected = res.allocate<int>(8 * 512);
-                if (z.cache.cold)
-                    draftPages[j].init(res, s, o.context);
             }
             ring = res.allocate<B>(8 * Hidden);
             draftH = res.allocate<B>(8 * Hidden);
@@ -679,11 +681,14 @@ struct Engine::Impl {
                     GPU(cudaStreamWaitEvent(s, stripes.ranks[r - 1]->ready));
         }
         if (opts.dfly && i >= 25 && sparse(i)) {
-            int j = (i - 25) / 4;
-            mm.run(n, {store->model.draft.layers[j].a.kvb, k, kv});
-            if (providers[j].cache.cold)
-                spill<<<dim3(7, n), 256, 0, s>>>(providers[j].cache, input);
-            historyKV<<<dim3(7, n), 256, 0, s>>>(input, providers[j], kv, chosen, n);
+            auto &provider = providers[(i - 25) / 4];
+            if (!absorbed) {
+                if (provider.cache.cold)
+                    spill<<<dim3(1, n), 256, 0, s>>>(provider.cache, input);
+                storeDraftLatent<<<n, 64, 0, s>>>(provider.cache, input, k);
+            }
+            if (indexQueries)
+                rememberSelection<<<std::min(n, 8), 256, 0, s>>>(input, provider.selected, chosen, n);
         }
         mm.run(n, {a.out, att, y});
         if (n <= 8)
@@ -1306,15 +1311,8 @@ struct Engine::Impl {
             draftNorm<<<n, 256, 0, s>>>(draftH, l.input, x, j ? shared : nullptr);
             mm.run(n, {a.qa, x, qa}, {a.kva, x, kva});
             normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
-            mm.run(n, {a.qb, qa, q}, {a.gate, x, gate}, {a.kvb, k, kv});
-            Cache future = provider.cache;
-            future.kv += size_t(future.hot) * 32 * 448;
-            future.hot = 8;
-            packKV<<<dim3(32, n), 64, 0, s>>>(future, kv, kva, q, input, 32);
-            Cache history = provider.cache;
-            if (history.cold)
-                draftPages[j].gather(s, history, input, provider.selected);
-            attendDraft(mm, input, history, q, gate, a.sink, provider.selected, att, n);
+            mm.run(n, {a.qb, qa, q}, {a.gate, x, gate});
+            attendDraft(mm, input, provider.cache, a, provider.selected, k, kva, q, gate, att, n);
             mm.run(n, {a.out, att, y});
             draftNorm<<<n, 256, 0, s>>>(draftH, l.post, x, y, l.after);
             mm.run(n, {l.gate, x, gu}, {l.up, x, up});
@@ -1737,8 +1735,6 @@ void Engine::rewind(int length) {
                 (length == 0 || p->seq().highWater - length <= p->rewindRows),
             "Rewind exceeds sliding cache retention");
     for (auto stage = p.get(); stage; stage = stage->next.get()) {
-        for (auto &r : stage->draftPages)
-            r.reset(stage->s);
         stage->seq().used = length;
         stage->hasHidden = false;
         if (stage->opts.automatic)

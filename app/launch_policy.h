@@ -180,17 +180,17 @@ struct HyFlash : LaunchDefaults {
         // Conservative per-device estimate. The larger PP stage has 21
         // expert layers. Include allocator, graph and driver headroom.
         Size bytes = p.dtype == "fp4" ? 256 : p.dtype == "fp8" ? 480 : 896;
-        // Native MLA stores one shared 512-element BF16 latent per global
-        // layer. The five draft providers keep expanded BF16 KV and 8 future rows.
+        // DFly aliases native MLA. With quantized KV it keeps the five
+        // providers' original BF16 latents. Future slots live in existing scratch.
         Size global = p.dtype == "bf16" ? 512 * 2 : 32 * bytes;
-        Size providers = p.width ? 5 * 32 * 896 : 0;
+        Size providers = p.width && p.dtype != "bf16" ? 5 * 512 * 2 : 0;
         Size rows = 12 * global + providers;
         Size local = sliding * 30 * (64 * bytes + 128);
         // Positional keys and pooled groups cover all positions. Unpooled
         // keys need a chunk plus three rows, rounded to four.
         Size index =
             12 * (Size(p.context) * 128 + Size((p.context + 3) / 4) * 256 + Size((p.chunk + 6) / 4) * 4 * 256);
-        p.kv = mib((local + index + rows * hot + providers * 8) * p.batch);
+        p.kv = mib((local + index + rows * hot) * p.batch);
         p.fixed = w.fixed + (hy::launchVision ? w.vision : 0);
         p.draft = p.width ? w.draft + 16 : 0;
         Size indexScores = Size(p.chunk) * ((p.context + 3) / 4) * 4;
@@ -203,7 +203,7 @@ struct HyFlash : LaunchDefaults {
                                        : 0;
         p.workspace = 512 + visual + mib(Size(p.chunk) * 384 * 1024 + std::max(indexScores, denseScores));
         if (p.resident && p.resident < p.context)
-            p.workspace += 224 + (p.width ? 280 : 0);
+            p.workspace += mib(std::min<Size>(2048, (p.context - p.resident + 3) / 4) * 4 * global);
         p.graphs = 512 + p.batch * 96;
         p.extra = 1536;
         Size full = r.cards == 1         ? w.experts

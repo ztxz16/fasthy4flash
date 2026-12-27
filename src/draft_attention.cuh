@@ -3,41 +3,64 @@
 #include "matmul.h"
 
 namespace hy {
-// All draft slots share one selected history and see a causal prefix of
-// future slots. Resolve ring and staged addresses once. Process each key
-// across queries, retaining the reference warp sum, softmax lanes, BF16
-// probability rounding and eight independent value stripes.
-constexpr int DraftStride = 2080; // 2048 + up to 7 future rows, padded to 32
-__global__ void draftRows(Cache cache, const int *base, const int *chosen, const B **list, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int history = visibleKeys(*base - 1);
+// Gather the selected latents once for all heads and all draft queries.
+// Only the suffix comes from the draft. Never write into the provider's
+// ring or rotary keys, even if speculation rolls back over a spill.
+constexpr int DraftStride = 2080; // 2048 history + up to 7 future rows, padded to 32
+__global__ void draftRows(Cache c, const int *base, const int *chosen, const B *k, const B *kva,
+                          B *q, B *rows, B *pe, int n) {
+    int i = blockIdx.x, t = threadIdx.x, history = visibleKeys(*base - 1);
     if (i >= history + n)
         return;
-    int pos = i >= history    ? *base + i - history
+    int future = i - history;
+    int pos = future >= 0   ? *base + future
               : *base <= 2048 ? i
                               : chosen[((*base - 1) % 8) * 512 + i / 4] * 4 + i % 4;
-    list[i] = pos >= *base ? cache.kv + size_t(cache.hot + pos % 8) * 32 * 448 : cache.read(pos, 32, base[-1]);
-    list[i + DraftStride] = cache.pe + pos * 64;
+    const B *src = future >= 0 ? k + future * 512 : c.read(pos, 32, base[-1]);
+    reinterpret_cast<Vec *>(rows + i * 512)[t] = vec(src + t * 8);
+    if (future < 0) {
+        pe[i * 64 + t] = c.pe[pos * 64 + t];
+        return;
+    }
+    int phase = c.rotary(pos, t);
+    pe[i * 64 + t] = rope(kva + future * 576 + 512, t, phase, 1e7f);
+    for (int h = 0; h < 32; ++h) {
+        B *x = q + (future * 32 + h) * 256 + 192;
+        B v = rope(x, t, phase, 1e7f);
+        __syncwarp();
+        x[t] = v;
+    }
 }
+
 template <int N>
-__global__ void draftScores(const int *base, const B **list, const B *q, float *scores, int n) {
+__global__ void draftScores(const int *base, const B *rows, const B *pe, const B *absorbed, const B *q,
+                            float *scores, int n) {
     int head = blockIdx.y, lane = threadIdx.x % 32;
-    int history = visibleKeys(*base - 1), count = history + n;
-    Vec qry[N];
-#pragma unroll
-    for (int j = 0; j < N; ++j)
-        qry[j] = vec(q + (min(j, n - 1) * 32 + head) * 256 + lane * 8);
+    int count = visibleKeys(*base - 1) + n;
     for (int i = blockIdx.x * 8 + threadIdx.x / 32; i < count; i += gridDim.x * 8) {
-        Vec k = lane < 24 ? vec(list[i] + head * 448 + lane * 8) : vec(list[i + DraftStride] + (lane - 24) * 8);
+        float dot[N]{};
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            Vec k = vec(rows + i * 512 + part * 256 + lane * 8);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                int row = min(j, n - 1) * 32 + head;
+                dot[j] = dot8(k, vec(absorbed + row * 512 + part * 256 + lane * 8), dot[j]);
+            }
+        }
+        if (lane < 8) {
+            Vec key = vec(pe + i * 64 + lane * 8);
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                int row = min(j, n - 1) * 32 + head;
+                dot[j] = dot8(key, vec(q + row * 256 + 192 + lane * 8), dot[j]);
+            }
+        }
 #pragma unroll
         for (int j = 0; j < N; ++j) {
-            float dot = 0;
-#pragma unroll
-            for (int c = 0; c < 8; ++c)
-                dot = fmaf(f(qry[j].x[c]), f(k.x[c]), dot);
-            dot = warp(dot) * (1.f / 16);
+            float v = warp(dot[j]) * (1.f / 16);
             if (!lane && j < n)
-                scores[(j * 32 + head) * DraftStride + i] = dot;
+                scores[(j * 32 + head) * DraftStride + i] = v;
         }
     }
 }
@@ -67,8 +90,7 @@ __global__ void draftSoftmax(const int *base, const float *sinks, float *scores)
             scores[t + 256 * j] = roundB(v[j] * inv);
 }
 template <int N>
-__global__ void draftValues(const int *base, const B **list, const float *scores, const B *gate, B *output,
-                            int n) {
+__global__ void draftValues(const int *base, const B *rows, const float *scores, B *output, int n) {
     constexpr int P = 2;
     int tid = threadIdx.x, stripe = tid / 32, lane = tid % 32;
     int head = blockIdx.y;
@@ -77,7 +99,7 @@ __global__ void draftValues(const int *base, const B **list, const float *scores
     float sum[N][P] = {};
 #pragma unroll 4
     for (int i = stripe; i < count; i += 8) {
-        auto p = list[i] + head * 448 + 192 + col;
+        auto p = rows + i * 512 + col;
         unsigned value = pairB(p);
 #pragma unroll
         for (int j = 0; j < N; ++j) {
@@ -100,28 +122,41 @@ __global__ void draftValues(const int *base, const B **list, const float *scores
         for (int j = 0; j < 8; ++j)
             s += partial[j][i];
         int row = i / (P * 32);
-        int idx = (row * 32 + head) * 256 + col + (i / 32) % P;
-        output[idx] = b(roundB(s) * roundB(sig(f(gate[idx]))));
+        int idx = (row * 32 + head) * 512 + col + (i / 32) % P;
+        output[idx] = b(s);
     }
 }
 
-inline void attendDraft(const Matmul &mm, const int *base, Cache history, const B *q, const B *gate,
-                        const float *sink, const int *selected, B *out, int n) {
-    // The projection scratch is idle while the draft reads attention.
-    constexpr size_t offsets = 2 * DraftStride * sizeof(const B *) / sizeof(B);
-    static_assert(offsets + 8 * 32 * DraftStride * sizeof(float) / sizeof(B) <= Matmul::ScratchElements);
-    auto list = reinterpret_cast<const B **>(mm.scratch);
-    auto scores = reinterpret_cast<float *>(mm.scratch + offsets);
+__global__ void draftGate(B *out, const B *gate) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    out[i] = b(f(out[i]) * roundB(sig(f(gate[i]))));
+}
+
+inline void attendDraft(const Matmul &mm, const int *base, Cache history, Attn a, const int *selected,
+                        const B *k, const B *kva, B *q, const B *gate, B *out, int n) {
+    // The two 512-wide matrices, visible rows and probabilities are
+    // temporary. Both strided projections use the draft's own BF16 weights.
+    constexpr size_t heads = 8 * 32;
+    static_assert(DraftStride * (576 + heads * sizeof(float) / sizeof(B)) + heads * 1024 <=
+                  Matmul::ScratchElements);
+    B *rows = mm.scratch, *pe = rows + DraftStride * 512;
+    B *absorbed = pe + DraftStride * 64, *latent = absorbed + heads * 512;
+    auto scores = reinterpret_cast<float *>(latent + heads * 512);
     auto stream = mm.stream;
-    draftRows<<<9, 256, 0, stream>>>(history, base, selected, list, n);
+    draftRows<<<2048 + n, 64, 0, stream>>>(history, base, selected, k, kva, q, rows, pe, n);
+    auto w = static_cast<const B *>(a.kvb.w);
+    mm.multiply(CUBLAS_OP_N, 512, n, 192, w, 512, q, 32 * 256, absorbed, 32 * 512, 32, 448 * 512, 256, 512);
     if (n <= 4)
-        draftScores<4><<<dim3(32, 32), 256, 0, stream>>>(base, list, q, scores, n);
+        draftScores<4><<<dim3(32, 32), 256, 0, stream>>>(base, rows, pe, absorbed, q, scores, n);
     else
-        draftScores<8><<<dim3(32, 32), 256, 0, stream>>>(base, list, q, scores, n);
-    draftSoftmax<<<n * 32, 256, 0, stream>>>(base, sink, scores);
+        draftScores<8><<<dim3(32, 32), 256, 0, stream>>>(base, rows, pe, absorbed, q, scores, n);
+    draftSoftmax<<<n * 32, 256, 0, stream>>>(base, a.sink, scores);
     if (n <= 4)
-        draftValues<4><<<dim3(4, 32), 256, 0, stream>>>(base, list, scores, gate, out, n);
+        draftValues<4><<<dim3(8, 32), 256, 0, stream>>>(base, rows, scores, latent, n);
     else
-        draftValues<8><<<dim3(4, 32), 256, 0, stream>>>(base, list, scores, gate, out, n);
+        draftValues<8><<<dim3(8, 32), 256, 0, stream>>>(base, rows, scores, latent, n);
+    mm.multiply(CUBLAS_OP_T, 256, n, 512, w + 192 * 512, 512, latent, 32 * 512, out, 32 * 256, 32,
+                448 * 512, 512, 256);
+    draftGate<<<n * 32, 256, 0, stream>>>(out, gate);
 }
 } // namespace hy

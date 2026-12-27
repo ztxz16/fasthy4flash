@@ -7,11 +7,9 @@ __host__ __device__ inline int kvUnits(int bits) {
     return bits == 16 ? 448 : bits == 8 ? 240 : 128;
 }
 // Cache strides use per-head units. A latent row is one shared 512-vector
-// across 32 heads. Draft providers retain their own expanded KV projection.
+// across 32 heads. DFly always consumes the unquantized latent.
 inline int cacheUnits(const Options &o, int heads, bool draft) {
-    if (draft)
-        return 448;
-    return heads == 32 && o.mla != Mla::Off ? 512 / 32 : kvUnits(o.kvBits);
+    return heads == 32 && (draft || o.mla != Mla::Off) ? 512 / 32 : kvUnits(o.kvBits);
 }
 __device__ inline unsigned code4(float x) {
     // E2M1 nearest, ties to even. Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6.
