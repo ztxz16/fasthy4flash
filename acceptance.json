@@ -12,7 +12,7 @@
   "features": {
     "host": "INT4, BF16, NVFP4 and supported GGUF CPU experts with automatic NUMA placement and runtime selection of AVX-512 BF16, AVX-512BW, AVX2 with FMA or generic kernels",
     "hybrid": "exclusive GPU and CPU experts, contiguous or spread placement, mapped experts, bounded SSD cache or frequency exchange",
-    "kv": "BF16, FP8 or FP4 target KV, BF16 draft providers, host tier",
+    "kv": "BF16 or FP8 native MLA shared with DFly, BF16/FP8/FP4 expanded KV with BF16 draft providers, host tier",
     "draft": "DFly2.1 single-request greedy verification, 1 to 7 candidates",
     "parallel": "PP stages, TP or EP for experts, slot-sharded DP for attention",
     "storage": "C++ host pool, preallocated per-rank CUDA workspace, independent KV and weights",

@@ -1,6 +1,7 @@
 #pragma once
 #include "attention_launch.cuh"
 #include "attention_mma.cuh"
+#include "kv.cuh"
 
 namespace hy {
 // One CTA reuses a 32-token tile for both K and V across all 32 heads.
@@ -63,7 +64,7 @@ template <bool Query> static __global__ void packMla(const B *src, const B *pe, 
         atomicExch(wide + (Query ? 1 + r / 32 : 0), 1);
 }
 
-template <bool Compact, bool Packed = false>
+template <bool Compact, bool Packed = false, bool FP8 = false>
 __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const int *chosen, const B *absorbed,
                                               const B *q, B *out, float *lse, float *partials,
                                               const int *wide) {
@@ -120,8 +121,13 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         int index = pos >= 2048 ? s.groups[k / 4] * 4 + k % 4 : k;
         auto key = Packed ? q + index * 576 : c.read(index, 32, c.rows ? c.rows[r].high : base[-1]);
 #pragma unroll
-        for (int i = 0; i < 64; i += 8)
-            copyAsync16(matrixAddr(s.kv[stage], j, i + v), key + (i + v) * 8);
+        for (int i = 0; i < 64; i += 8) {
+            unsigned dst = matrixAddr(s.kv[stage], j, i + v);
+            if constexpr (FP8)
+                *static_cast<Vec *>(__cvta_shared_to_generic(dst)) = quantLoad(key, LatentFP8, i + v);
+            else
+                copyAsync16(dst, key + (i + v) * 8);
+        }
         copyAsync16(matrixAddr(s.kv[stage], j, 64 + v), (Packed ? key + 512 : c.pe + index * 64) + v * 8);
         commitCopies();
     };
@@ -233,6 +239,7 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
 }
 // Each split covers exactly 32 keys. Reuse one KV tile across all heads;
 // do not emulate BF16 MMA with warp shuffles on pre-Ampere devices.
+template <bool FP8 = false>
 __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *absorbed, const B *q,
                           float *partials) {
     constexpr int Heads = 4, Threads = 32 * 32 / Heads;
@@ -249,9 +256,12 @@ __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *
         int row = i / 72, v = i % 72;
         int k = begin + min(row, valid - 1);
         int index = pos < 2048 ? k : chosen[r * 512 + k / 4] * 4 + k % 4;
-        const B *p = v < 64 ? c.read(index, 32, c.rows ? c.rows[r].high : base[-1]) + v * 8
-                            : c.pe + index * 64 + (v - 64) * 8;
-        *reinterpret_cast<Vec *>(tile[row] + v * 8) = vec(p);
+        Vec &dst = *reinterpret_cast<Vec *>(tile[row] + v * 8);
+        if (v < 64) {
+            const B *p = c.read(index, 32, c.rows ? c.rows[r].high : base[-1]);
+            dst = FP8 ? quantLoad(p, LatentFP8, v) : vec(p + v * 8);
+        } else
+            dst = vec(c.pe + index * 64 + (v - 64) * 8);
     }
     __syncthreads();
     float dot[Heads]{};
@@ -334,7 +344,7 @@ __global__ void mlaMerge(const int *base, const Placement *rows, int splits, con
     }
     *reinterpret_cast<unsigned *>(out + (r * 32 + head) * 512 + tid * 2) = bits(b(x * inv), b(y * inv));
 }
-inline NativeMla prepareMla(int device) {
+inline NativeMla prepareMla(int device, bool fp8 = false) {
     int major, limit;
     GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     GPU(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
@@ -342,8 +352,10 @@ inline NativeMla prepareMla(int device) {
     // Hopper PTX can be JIT-compiled for GPUs with less shared memory.
     // Keep four more query fragments in registers only when the tile won't fit.
     cudaFuncAttributes attr{};
-    GPU(cudaFuncGetAttributes(&attr, mlaMma<false>));
-    auto kernel = attr.sharedSizeBytes + bytes > size_t(limit) ? mlaMma<true> : mlaMma<false>;
+    auto kernel = fp8 ? mlaMma<false, false, true> : mlaMma<false>;
+    GPU(cudaFuncGetAttributes(&attr, kernel));
+    if (attr.sharedSizeBytes + bytes > size_t(limit))
+        kernel = fp8 ? mlaMma<true, false, true> : mlaMma<true>;
     GPU(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
     NativeMla plan{kernel, bytes};
     if (turingAttention(device)) {

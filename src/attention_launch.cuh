@@ -15,7 +15,7 @@ struct NativeMla {
     int bytes;
     Kernel packed = nullptr;
 };
-NativeMla initNativeMla(int device);
+NativeMla initNativeMla(int device, bool fp8);
 void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen, int n, const B *absorbed,
                const B *q, B *latent, float *lse, float *split, NativeMla plan, B *work, int history);
 void selectIndex(cudaStream_t stream, Cache c, const int *base, int n, int past, bool fast, const B *queries,

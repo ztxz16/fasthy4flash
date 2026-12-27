@@ -2,8 +2,8 @@
 #include "mla_mma.cuh"
 
 namespace hy {
-NativeMla initNativeMla(int device) {
-    return prepareMla(device);
+NativeMla initNativeMla(int device, bool fp8) {
+    return prepareMla(device, fp8);
 }
 void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen, int n, const B *absorbed,
                const B *q, B *latent, float *lse, float *split, NativeMla plan, B *work, int history) {
@@ -14,7 +14,7 @@ void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen,
     // Borrow the idle routed output until the first MoE operation.
     int length = n + history;
     size_t elements = (size_t(n) * 32 + length) * 576 + 2 * (n + 1);
-    if (plan.packed && work && n >= 256 && !c.rows && !c.cold && length <= c.hot &&
+    if (plan.packed && work && n >= 256 && c.units == LatentBF16 && !c.rows && !c.cold && length <= c.hot &&
         elements <= size_t(n) * Routes * Width) {
         B *keys = work + size_t(n) * 32 * 576;
         wide = reinterpret_cast<int *>(keys + length * 576);
@@ -23,9 +23,10 @@ void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen,
         packMla<false><<<(length * 72 + 255) / 256, 256, 0, stream>>>(c.kv, c.pe, keys, length, wide);
         plan.packed<<<dim3(1, n), 256, plan.bytes, stream>>>(c, base, chosen, work, keys, latent, lse, split, wide);
     }
-    if (plan.packed && count == MlaDecodeSplits)
-        mlaVerify<<<dim3(count, n), 256, 0, stream>>>(c, base, chosen, absorbed, q, split);
-    else
+    if (plan.packed && count == MlaDecodeSplits) {
+        auto verify = c.units == LatentFP8 ? mlaVerify<true> : mlaVerify<false>;
+        verify<<<dim3(count, n), 256, 0, stream>>>(c, base, chosen, absorbed, q, split);
+    } else
         plan.kernel<<<dim3(count, n), 256, plan.bytes, stream>>>(c, base, chosen, absorbed, q, latent, lse, split, wide);
     if (count > 1)
         mlaMerge<<<dim3(32, n), 256, 0, stream>>>(base, c.rows, count, split, latent, lse);

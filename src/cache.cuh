@@ -1,5 +1,6 @@
 #pragma once
 #include "primitives.cuh"
+#include "kv_layout.h"
 
 namespace hy {
 struct Placement {
@@ -17,6 +18,8 @@ struct Cache {
     int owners = 1, rank = 0;
     B *peer[7]{};
     int tokenRows = 0;
+    __host__ __device__ bool latent() const { return units == LatentBF16 || units == LatentFP8; }
+    __host__ __device__ int rowUnits(int heads) const { return latent() ? units : heads * units; }
     static constexpr int poolRows(int chunk) { return ((chunk + 3) + 3) & ~3; }
     __device__ B *unpooled(int pos) const { return tokens + (pos % tokenRows) * 128; }
     __device__ int rotary(int pos, int channel) const { return image ? image->position(pos, channel) : pos; }
@@ -26,15 +29,15 @@ struct Cache {
         if (owner)
             c.kv = peer[owner - 1];
         if (owners > 1) {
-            size_t payload = size_t(hot) * heads * units;
+            size_t payload = size_t(hot) * rowUnits(heads);
             c.kv += size_t(id / owners) * (payload + size_t(capacity) * 64);
             c.pe = c.kv + payload;
         } else {
-            c.kv += size_t(id) * hot * heads * units;
+            c.kv += size_t(id) * hot * rowUnits(heads);
             c.pe += size_t(id) * capacity * 64;
         }
         if (c.cold)
-            c.cold += size_t(id) * (capacity - hot) * heads * units;
+            c.cold += size_t(id) * (capacity - hot) * rowUnits(heads);
         if (c.tokens)
             c.tokens += size_t(id) * tokenRows * 128;
         if (c.groups)
@@ -50,17 +53,17 @@ struct Cache {
     }
     // Only indexed attention has a cold tier. Sliding attention uses its
     // natural circular cache. Position keys remain on the device.
-    __device__ B *write(int pos, int heads) const { return kv + size_t(pos % hot) * heads * units; }
+    __device__ B *write(int pos, int heads) const { return kv + size_t(pos % hot) * rowUnits(heads); }
     __device__ const B *read(int pos, int heads, int high) const {
         if (!cold)
-            return kv + size_t(pos) * heads * units;
+            return kv + size_t(pos) * rowUnits(heads);
         if (pos < high - hot) {
             if (remap) {
                 int page = remap[pos / 4];
                 if (page >= 0)
-                    return staged + size_t(page * 4 + pos % 4) * heads * units;
+                    return staged + size_t(page * 4 + pos % 4) * rowUnits(heads);
             }
-            return cold + size_t(pos) * heads * units;
+            return cold + size_t(pos) * rowUnits(heads);
         }
         return write(pos, heads);
     }

@@ -10,10 +10,10 @@ __global__ void spill(Cache c, const int *base) {
     if (incoming < c.hot || incoming < (c.rows ? c.rows[blockIdx.y].previous : base[-2]))
         return;
     int i = blockIdx.x * 256 + threadIdx.x;
-    if (i >= 32 * c.units / 8)
+    if (i >= c.rowUnits(32) / 8)
         return;
     auto from = reinterpret_cast<const Vec *>(c.write(incoming, 32));
-    auto to = reinterpret_cast<Vec *>(c.cold + size_t(incoming - c.hot) * 32 * c.units);
+    auto to = reinterpret_cast<Vec *>(c.cold + size_t(incoming - c.hot) * c.rowUnits(32));
     to[i] = from[i];
 }
 // Decode writes the expanded KV directly to the ring. The query and key

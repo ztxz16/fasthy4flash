@@ -16,12 +16,14 @@ __global__ void draftRows(Cache c, const int *base, const int *chosen, const B *
     int pos = future >= 0   ? *base + future
               : *base <= 2048 ? i
                               : chosen[((*base - 1) % 8) * 512 + i / 4] * 4 + i % 4;
-    const B *src = future >= 0 ? k + future * 512 : c.read(pos, 32, base[-1]);
-    reinterpret_cast<Vec *>(rows + i * 512)[t] = vec(src + t * 8);
+    Vec &dst = reinterpret_cast<Vec *>(rows + i * 512)[t];
     if (future < 0) {
+        const B *src = c.read(pos, 32, base[-1]);
+        dst = c.units == LatentFP8 ? quantLoad(src, LatentFP8, t) : vec(src + t * 8);
         pe[i * 64 + t] = c.pe[pos * 64 + t];
         return;
     }
+    dst = vec(k + future * 512 + t * 8);
     int phase = c.rotary(pos, t);
     pe[i * 64 + t] = rope(kva + future * 576 + 512, t, phase, 1e7f);
     for (int h = 0; h < 32; ++h) {

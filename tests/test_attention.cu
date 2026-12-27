@@ -1,6 +1,7 @@
 #include "draft_attention.cuh"
 #include "draft.cuh"
 #include "prefill.cuh"
+#include "staging.cuh"
 #include "kernel_support.cuh"
 
 namespace {
@@ -45,7 +46,7 @@ void checkDraftAttention() {
         base[0] = used;
         base[-1] = used + 2;
         Cache history{live.ptr, pe.ptr, nullptr, nullptr, cap, hot, source.ptr};
-        history.units = 16;
+        history.units = LatentBF16;
         for (int i = std::max(0, base[-1] - hot); i < base[-1]; ++i)
             std::copy_n(source.ptr + i * 512, 512, live.ptr + (i % hot) * 512);
         for (int j = 0; j < 8; ++j)
@@ -81,6 +82,59 @@ void checkDraftAttention() {
     }
     GPU(cublasDestroy(handle));
     std::printf("Draft MLA vs expanded worst_rel_l2=%.8f\n", worst);
+}
+
+// A rejected four-row tail has already spilled five rows. Rewriting it
+// must preserve those rows, including the partial last four-token page.
+void checkLatentSpill() {
+    constexpr int hot = 8, high = 13, used = 9, stride = LatentFP8;
+    Buffer<B> ring(hot * stride), cold((high - hot) * stride), staged(8 * stride);
+    Buffer<B> pe(high * 64), rows((used + 1) * 512), rope((used + 1) * 64), next(512), kva(576), q(32 * 256);
+    Buffer<int> map(2), pages(2), count(1), pos(3);
+    int *base = pos.ptr + 2;
+    Cache c{ring.ptr, pe.ptr, nullptr, nullptr, high, hot, cold.ptr};
+    c.units = stride;
+    for (int i = 0; i < hot; ++i) {
+        std::fill_n(reinterpret_cast<Byte *>(ring.ptr + i * stride), 512, Byte(0x38)); // E4M3 1
+        std::fill_n(ring.ptr + i * stride + 256, 16, encodeB(i + 1));
+    }
+    base[-2] = hot;
+    base[-1] = high;
+    base[0] = hot;
+    spill<<<dim3(1, high - hot), 256>>>(c, base);
+    GPU(cudaDeviceSynchronize());
+    for (int i = hot; i < high; ++i)
+        std::fill_n(ring.ptr + (i % hot) * stride + 256, 16, encodeB(i + 1));
+    base[-2] = high;
+    base[0] = used;
+    spill<<<dim3(1, high - used), 256>>>(c, base);
+    GPU(cudaDeviceSynchronize());
+    pages[0] = 1;
+    pages[1] = 0;
+    map[0] = 1;
+    map[1] = 0;
+    count[0] = 2;
+    std::fill_n(pe.ptr, high * 64, encodeB(3));
+    std::fill_n(next.ptr, 512, encodeB(17));
+    std::fill_n(kva.ptr, 576, B(0));
+    std::fill_n(q.ptr, 32 * 256, B(0));
+    gatherPages<<<8, 256>>>(base, c, 2, pages.ptr, count.ptr, staged.ptr);
+    for (bool remap : {false, true}) {
+        if (remap) {
+            c.staged = staged.ptr;
+            c.remap = map.ptr;
+        }
+        draftRows<<<used + 1, 64>>>(c, base, nullptr, next.ptr, kva.ptr, q.ptr, rows.ptr, rope.ptr, 1);
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i <= used; ++i) {
+            B value = encodeB(i == used ? 17 : i + 1);
+            for (int j = 0; j < 512; ++j)
+                require(rows[i * 512 + j] == value, "FP8 draft history changed on rewind");
+            if (i < used)
+                for (int j = 0; j < 64; ++j)
+                    require(rope[i * 64 + j] == encodeB(3), "Draft rotary key changed");
+        }
+    }
 }
 
 __global__ void roundtrip(const B *src, B *tmp, B *decoded, int units) {
@@ -306,6 +360,7 @@ template <int Heads, int Length> void checkAttention(int first) {
 
 void testAttention() {
     checkDraftAttention();
+    checkLatentSpill();
     checkKV();
     checkIndexRing();
     checkSlidingRing();

@@ -26,7 +26,7 @@ __global__ void markPages(const int *base, const int *selection, int hot, int li
 __global__ void gatherPages(const int *base, Cache c, int limit, const int *pages, const int *count, B *out) {
     int last = base[-1] - c.hot;
     int n = min(*count, limit);
-    int vectors = c.units * 32 / 8;
+    int vectors = c.rowUnits(32) / 8;
     auto src = reinterpret_cast<const Vec *>(c.cold);
     auto dst = reinterpret_cast<Vec *>(out);
     for (int i = blockIdx.x; i < n * 4; i += gridDim.x) {
@@ -48,7 +48,7 @@ struct ColdWorkspace {
         map = pool.template allocate<int>(groups);
         pages = pool.template allocate<int>(limit);
         count = pool.template allocate<int>(1);
-        data = pool.template allocate<B>(limit * 4 * 32 * cacheUnits(o, 32, false));
+        data = pool.template allocate<B>(limit * 4 * globalRowUnits(o.kvBits, o.mla != Mla::Off));
     }
     void stage(const Matmul &mm, Cache &c, const int *input, const int *chosen, int n, int high) const {
         if (!c.cold || c.rows || n == 1)
@@ -62,9 +62,9 @@ struct ColdWorkspace {
             // Between the input and output projections the FP8 expansion
             // buffer is idle. Stage the whole latent prefix once on the same
             // stream, avoiding repeated PCIe reads from individual warps.
-            size_t elements = size_t(cold) * 32 * c.units;
+            size_t elements = size_t(cold) * c.rowUnits(32);
             B *dst = cold <= limit * 4 ? data : nullptr;
-            if (!dst && n >= 512 && c.units == 512 / 32 && elements <= Matmul::ScratchElements)
+            if (!dst && n >= 512 && c.latent() && elements <= Matmul::ScratchElements)
                 dst = mm.scratch;
             if (dst) {
                 GPU(cudaMemcpyAsync(dst, c.cold, elements * sizeof(B), cudaMemcpyHostToDevice, s));

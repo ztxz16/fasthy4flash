@@ -74,8 +74,8 @@ M=/models/Hy4.1-flash-INT4
 | `--ssd-cache GiB` | 单卡模式下隐含 `--disk`。用固定大小的主存缓存最近用过的专家。按整份专家向下取整。此预算不含文件页缓存、Engram、工作区和 KV。关闭动态交换后可用 |
 | `--host-mb N` / `--device-mb N` | 前者为预热后可执行程序 C++ 分配池的 MiB 上限，默认 512。后者是每卡 CUDA 计算工作区的 MiB 上限，默认 0 按实际形状预分配。权重、KV 和锁页区另计。启动时 `WORKSPACE` 显示实占和预留 |
 | `--engram cpu\|mmap\|disk\|cuda` | 默认将约 118 GiB 表复制到主存。mmap 按需映射，disk 使用按行读取，cuda 将完整表放在所属层的显卡上。全表上卡需要足够总显存和合理的 PP 分布 |
-| `--kv bf16\|fp8\|fp4` | 默认 BF16。两种低精度模式仅作用于主模型 KV 的内容部分，可能改变输出。位置编码和草稿 KV 保持 BF16 |
-| `--mla off\|native\|flashinfer` | 默认 off。长输入混推可试 native。仅改变 12 个全局层，要求 BF16 KV 和 DP=1，可搭配 KVMem。投影和舍入顺序变化可能改变生成结果。flashinfer 需在构建时启用 |
+| `--kv bf16\|fp8\|fp4` | 默认 BF16。关闭 MLA 时可用 FP8 或 FP4 压缩展开的 KV 内容。原生 MLA 下 FP8 只压缩全局层的 512 维潜向量，滑窗和位置键保持 BF16。量化可能改变输出 |
+| `--mla off\|native\|flashinfer` | 默认 off。MLA 用于 12 个全局层，要求 DP=1，可搭配 KVMem。native 支持 BF16 和 FP8，flashinfer 只支持 BF16 且需在构建时启用。投影和舍入顺序变化可能改变生成结果 |
 | `--kvmem N` | 全局注意力最近 N 个位置放在显卡，其余位置保留在锁页主存。默认 0 关闭。非零时至少覆盖一个 chunk，且不超过上下文长度 |
 | `--context N` / `--chunk N` | 每个请求的上下文上限和预填充分块，默认 4096 和 512。chunk 上限 16384，实际不超过 context。长输入混推建议先对照 2048 和 4096。加大分块前核算主存和显存 |
 | `--batch N` | 1 至 8 个独立会话，预填充依次入场，解码合批。每路独立分配 KV |
@@ -135,7 +135,9 @@ CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" "${dual[@]}" --ep 2 --cache 31.58718862,38 
   --dfly 4 --confidence 0.60 --draft-model "$DRAFT" --suite bench/throughput.jsonl
 ```
 
-草稿与主模型共享词表输出权重。上述 Q8_0 草稿加载后占用约 1.58719 GiB，计入 `--cache`。使用 `--mla native` 或 `--mla flashinfer` 时，DFly 直接读取主模型五个全局层的 BF16 潜向量和位置键，无需额外的历史 KV。关闭 MLA 时，草稿每个位置另存五个 512 维 BF16 潜向量，共 5 KiB，16,384 个位置占 80 MiB。启用 KVMem 时，潜向量随主模型的冷热边界划分。所有模式下草稿都使用自身的投影权重，计算顺序变化可能改变候选和接受率。验证输出时应让两次运行的主模型专家放置相同。
+草稿与主模型共享词表输出权重。上述 Q8_0 草稿加载后占用约 1.58719 GiB，计入 `--cache`。启用 MLA 时，DFly 直接读取主模型五个全局层的潜向量和位置键，无需额外的历史 KV。关闭 MLA 时，草稿每个位置另存五个 512 维 BF16 潜向量，共 5 KiB，16,384 个位置占 80 MiB。启用 KVMem 时，潜向量随主模型的冷热边界划分。所有模式下草稿都使用自身的投影权重，计算顺序变化可能改变候选和接受率。验证输出时应让两次运行的主模型专家放置相同。
+
+长上下文可用 `--mla native --kv fp8`。每层每个位置的潜向量含 512 字节 E4M3 数据和 32 字节 BF16 缩放。加上 BF16 位置键和池化索引，12 个全局层每个位置合计约 8.625 KiB。以单槽 `--context 524288 --kvmem 344064` 为例，这部分约占 3.22 GiB 显存和 1.10 GiB 锁页主存。还需另计滑窗、未池化索引、权重和工作区。
 
 | GGUF 类型族 | 支持的张量类型 |
 | --- | --- |
@@ -203,7 +205,7 @@ fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency
 
 Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
-启动规划默认使用 BF16 KV 和原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，先确认设备支持 P2P。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，先确认设备支持 P2P。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
 
 ```bash
 "$BIN" --hub-help

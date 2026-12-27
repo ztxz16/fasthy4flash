@@ -1,10 +1,11 @@
 #include "mla_mma.cuh"
+#include "mla.cuh"
 #include "kernel_support.cuh"
 
 namespace {
 // Compare the fused MMA and split-KV paths against independent full-softmax
 // attention on a discontiguous batch straddling the sparse-selection boundary.
-void checkMla() {
+void checkMla(bool fp8) {
     constexpr int positions[] = {0, 32, 2047, 2048, 2110, 2111};
     constexpr int n = 6, capacity = 2112, heads = n * 32;
     Buffer<B> keys(capacity * 2 * 512), pe(capacity * 2 * 64), a(heads * 512), q(heads * 256), out(heads * 512);
@@ -15,7 +16,7 @@ void checkMla() {
     c.kv = keys.ptr;
     c.pe = pe.ptr;
     c.capacity = c.hot = capacity;
-    c.units = 16;
+    c.units = latentUnits(fp8 ? 8 : 16);
     c.rows = slots.ptr;
     std::mt19937 rng(722);
     auto randomize = [&](B *dst, int count) {
@@ -26,6 +27,42 @@ void checkMla() {
     randomize(q.ptr, heads * 256);
     randomize(keys.ptr, capacity * 2 * 512);
     randomize(pe.ptr, capacity * 2 * 64);
+    // Use the production writer and independently decode its bytes for
+    // the reference. Each slot has a separate set of latent rows.
+    Buffer<B> packed(2 * capacity * LatentFP8);
+    if (fp8) {
+        c.kv = packed.ptr;
+        Buffer<int> base(1);
+        Buffer<B> kv(capacity * 576), queries(capacity * 32 * 256);
+        randomize(kv.ptr, capacity * 576);
+        GPU(cudaMemset(queries.ptr, 0, size_t(capacity) * 32 * 256 * sizeof(B)));
+        GPU(cudaDeviceSynchronize());
+        base[0] = 0;
+        std::fill_n(keys.ptr, 32, B(0));
+        for (int id = 0; id < 2; ++id) {
+            auto slot = c.slot(id, 32);
+            slot.rows = nullptr;
+            packLatent<<<dim3(32, capacity), 64>>>(slot, keys.ptr + id * capacity * 512, kv.ptr,
+                                                   queries.ptr, base.ptr);
+        }
+        GPU(cudaDeviceSynchronize());
+        double error = 0, energy = 0;
+        for (int r = 0; r < 2 * capacity; ++r) {
+            auto src = packed.ptr + r * LatentFP8;
+            for (int i = 0; i < 512; ++i) {
+                __nv_fp8_e4m3 v;
+                v.__x = reinterpret_cast<const Byte *>(src)[i];
+                B &k = keys[r * 512 + i];
+                float x = readB(k);
+                k = encodeB(float(v) * readB(src[256 + i / 32]));
+                double diff = readB(k) - x;
+                error += diff * diff;
+                energy += x * x;
+            }
+        }
+        std::printf("FP8 MLA roundtrip rel_l2=%.8f\n", std::sqrt(error / energy));
+        require(std::sqrt(error / energy) < 0.04, "FP8 latent error too large");
+    }
     for (int r = 0; r < n; r++) {
         int pos = positions[r];
         slots[r] = {r % 2, pos, pos, pos + 1};
@@ -55,11 +92,11 @@ void checkMla() {
                 ref[head * 512 + i] /= sum;
         }
     }
-    auto plan = prepareMla(0);
+    auto plan = prepareMla(0, fp8);
     cudaFuncAttributes attr{};
     GPU(cudaFuncGetAttributes(&attr, plan.kernel));
     std::printf("MLA shared static=%zu dynamic=%d compact=%d\n", attr.sharedSizeBytes, plan.bytes,
-                int(plan.kernel == mlaMma<true>));
+                int(plan.kernel == (fp8 ? mlaMma<true, false, true> : mlaMma<true>)));
     for (int split : {1, mlaSplits(n), 64}) {
         plan.kernel<<<dim3(split, n), 256, plan.bytes>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, out.ptr,
                                                          lse.ptr, scratch.ptr, nullptr);
@@ -68,7 +105,8 @@ void checkMla() {
         GPU(cudaDeviceSynchronize());
         if (plan.packed && split == MlaDecodeSplits) {
             Buffer<float> partials(split * heads * 514);
-            mlaVerify<<<dim3(split, n), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, partials.ptr);
+            auto verify = fp8 ? mlaVerify<true> : mlaVerify<false>;
+            verify<<<dim3(split, n), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, partials.ptr);
             GPU(cudaDeviceSynchronize());
             for (int r = 0; r < n; ++r) {
                 int keys = positions[r] < 2048 ? positions[r] + 1 : 2045 + positions[r] % 4;
@@ -98,7 +136,8 @@ void checkMla() {
 } // namespace
 
 void testMla() {
-    checkMla();
+    checkMla(false);
+    checkMla(true);
     int device;
     GPU(cudaGetDevice(&device));
     auto plan = prepareMla(device);
@@ -125,7 +164,7 @@ void testMla() {
     int wide = 39;
     q[wide * 32 * 256 + 192] = encodeB(100.f);
     Cache c{kv.ptr, pe.ptr, nullptr, nullptr, length, length, nullptr};
-    c.units = 16;
+    c.units = LatentBF16;
     dim3 grid(1, n);
     plan.kernel<<<grid, 256, plan.bytes>>>(c, pos.ptr + 2, selection.ptr, a.ptr, q.ptr, gold.ptr, ref.ptr,
                                           nullptr, nullptr);

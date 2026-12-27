@@ -1,5 +1,6 @@
 #pragma once
 #include "attention_launch.cuh"
+#include "kv.cuh"
 #include "matmul.h"
 #ifdef HY4_FLASHINFER
 #include <flashinfer/attention/scheduler.cuh>
@@ -15,7 +16,12 @@ __global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *b
     B *x = q + (row * 32 + blockIdx.x) * 256 + 192;
     B v = rope(x, t, phase, 1e7f);
     if (!blockIdx.x) {
-        reinterpret_cast<Vec *>(c.write(pos, 32))[t] = vec(k + row * 512 + t * 8);
+        B *dst = c.write(pos, 32);
+        Vec value = vec(k + row * 512 + t * 8);
+        if (c.units == LatentFP8)
+            quantStore(dst, LatentFP8, t, value);
+        else
+            reinterpret_cast<Vec *>(dst)[t] = value;
         c.pe[pos * 64 + t] = rope(kva + row * 576 + 512, t, phase, 1e7f);
     }
     __syncthreads();
@@ -89,9 +95,9 @@ struct MlaWorkspace {
     std::vector<MlaPlan> plans;
     Byte *partials;
 #endif
-    template <class Pool> void init(Pool &r, [[maybe_unused]] int n, Mla backend) {
+    template <class Pool> void init(Pool &r, [[maybe_unused]] int n, Mla backend, bool fp8) {
         if (backend == Mla::Native) {
-            native = initNativeMla(r.device);
+            native = initNativeMla(r.device, fp8);
             split = r.template allocate<float>(MaxVerifyRows * MlaDecodeSplits * 32 * 514);
             return;
         }

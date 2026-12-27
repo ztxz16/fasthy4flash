@@ -96,5 +96,9 @@ Reuse expanded AVX2 activations for INT4 and NVFP4 tiles. Stage hot INT4
 experts in the existing prefill workspace with the host FMA order and
 BF16 rounding. Keep compact host sums for short CPU-only layers.
 
+Native MLA can store the 512 latent channels in E4M3 with a BF16 scale
+per 32 channels. DFly reads the same rows on both KVMem tiers. Rotary
+keys and sliding attention stay in BF16.
+
 The checkpoints, model-repository Python code and dependency build products
 are not distributed in this tree.

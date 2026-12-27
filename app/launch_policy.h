@@ -1,6 +1,7 @@
 #pragma once
 #include "metadata.h"
 #include "gguf.h"
+#include "kv_layout.h"
 
 #ifndef HY4_SM
 #define HY4_SM "120"
@@ -171,19 +172,20 @@ struct HyFlash : LaunchDefaults {
         }
         p.dtype = r.kv == "auto" ? "bf16" : r.kv;
         p.arg("--kv", p.dtype);
-        if (p.dtype == "bf16")
+        const bool mla = p.dtype == "bf16" || p.dtype == "fp8";
+        if (mla)
             p.arg("--mla", "native");
         p.resident = r.resident;
         Size hot = r.resident ? r.resident : p.context;
-        int slidingRows = !p.prefix && p.dtype == "bf16" ? std::min(p.chunk, slidingReserve) : p.chunk;
+        int slidingRows = !p.prefix && mla ? std::min(p.chunk, slidingReserve) : p.chunk;
         Size sliding = std::min(p.context, 512 + slidingRows);
         // Conservative per-device estimate. The larger PP stage has 21
         // expert layers. Include allocator, graph and driver headroom.
-        Size bytes = p.dtype == "fp4" ? 256 : p.dtype == "fp8" ? 480 : 896;
-        // DFly aliases native MLA. With quantized KV it keeps the five
-        // providers' original BF16 latents. Future slots live in existing scratch.
-        Size global = p.dtype == "bf16" ? 512 * 2 : 32 * bytes;
-        Size providers = p.width && p.dtype != "bf16" ? 5 * 512 * 2 : 0;
+        const int bits = p.dtype == "fp4" ? 4 : p.dtype == "fp8" ? 8 : 16;
+        Size bytes = 2 * hy::kvUnits(mla ? 16 : bits);
+        // Both native MLA formats share their rows with DFly.
+        Size global = 2 * hy::globalRowUnits(bits, mla);
+        Size providers = p.width && !mla ? 5 * hy::LatentBF16 * 2 : 0;
         Size rows = 12 * global + providers;
         Size local = sliding * 30 * (64 * bytes + 128);
         // Positional keys and pooled groups cover all positions. Unpooled

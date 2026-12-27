@@ -241,7 +241,8 @@ struct Engine::Impl {
         size_t n = opts.chunk = std::min(o.chunk, o.context);
         // Bound only the sliding attention write window. Global attention,
         // dense projections and routed experts still process the full chunk.
-        bool compact = o.compactSliding && !o.history && o.fastPrefill && o.kvBits == 16 && o.dp == 1;
+        bool compact = o.compactSliding && !o.history && o.fastPrefill && o.dp == 1 &&
+                       cacheUnits(o, 64, false) == kvUnits(16);
         rewindRows = compact ? std::min(opts.chunk, std::max(o.compactRewind, 32)) : opts.chunk;
         pairWindows = rewindRows < opts.chunk && initSliding(device);
         packWindows = rewindRows < opts.chunk && turingAttention(device);
@@ -277,7 +278,7 @@ struct Engine::Impl {
             c.units = cacheUnits(o, heads, draft);
             c.hot = heads == 32 && o.kvmem ? o.kvmem : length;
             c.owners = o.dp;
-            size_t perSlot = size_t(c.hot) * heads * c.units;
+            size_t perSlot = size_t(c.hot) * c.rowUnits(heads);
             if (o.dp > 1)
                 perSlot += size_t(length) * 64;
             c.kv = res.dev.persistent<B>(perSlot * ((o.batch + o.dp - 1) / o.dp));
@@ -289,14 +290,14 @@ struct Engine::Impl {
             if (o.dp > 1)
                 GPU(cudaSetDevice(0));
             if (c.hot < length)
-                c.cold = res.allocate<B>(size_t(length - c.hot) * heads * c.units * o.batch, true);
+                c.cold = res.allocate<B>(size_t(length - c.hot) * c.rowUnits(heads) * o.batch, true);
         };
         for (int i = first; i < end; ++i) {
             auto &c = caches[i];
             bool global = sparse(i);
             int length = global ? o.context : std::min(o.context, 512 + rewindRows);
             allocateCache(c, global ? 32 : 64, length, false);
-            c.pe = o.dp > 1 ? c.kv + size_t(c.hot) * (global ? 32 : 64) * c.units
+            c.pe = o.dp > 1 ? c.kv + size_t(c.hot) * c.rowUnits(global ? 32 : 64)
                             : res.dev.persistent<B>(size_t(length) * 64 * o.batch);
             if (global && o.context > 2048) {
                 // Only the last incomplete group needs old unpooled keys.
@@ -411,7 +412,7 @@ struct Engine::Impl {
                      res.allocate<Task>(n),          res.allocate<float>(n * 4)};
         }
         if (o.mla != Mla::Off)
-            mla.init(res, n, o.mla);
+            mla.init(res, n, o.mla, o.kvBits == 8);
         int mapped = 0;
         GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device));
         if (!resident) {
@@ -1589,7 +1590,10 @@ Engine::Engine(const std::string &dir, Options opts, Store *resident) {
     require(opts.pp >= 1 && opts.pp <= count && opts.pp <= Layers, "Invalid PP stage count");
     require(opts.mla == Mla::Off || opts.mla == Mla::Native || opts.mla == Mla::FlashInfer,
             "Invalid MLA backend");
-    require(opts.mla == Mla::Off || (opts.dp == 1 && opts.kvBits == 16), "MLA requires BF16 KV and dp=1");
+    require(opts.mla == Mla::Off || opts.dp == 1, "MLA requires dp=1");
+    require(opts.mla != Mla::Native || opts.kvBits == 16 || opts.kvBits == 8,
+            "Native MLA requires BF16 or FP8 KV");
+    require(opts.mla != Mla::FlashInfer || opts.kvBits == 16, "FlashInfer MLA requires BF16 KV");
     require(opts.kvBits == 16 || opts.kvBits == 8 || opts.kvBits == 4, "Invalid KV precision");
     require(opts.loadThreads >= 1 && opts.loadThreads <= 256, "Invalid loader concurrency");
     require(opts.tp > 0 && opts.tp <= count && opts.tp <= 8 && 24 % opts.tp == 0,

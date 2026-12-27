@@ -14,7 +14,7 @@ __global__ void rememberSelection(const int *base, int *selected, const int *cho
         reinterpret_cast<int2 *>(selected + (pos % 8) * 512)[threadIdx.x] =
             reinterpret_cast<const int2 *>(chosen + row * 512)[threadIdx.x];
 }
-// Only expanded/quantized target caches need their own provider latents.
+// Only expanded target caches need separate provider latents.
 __global__ void storeDraftLatent(Cache c, const int *base, const B *k) {
     int row = blockIdx.x, t = threadIdx.x;
     reinterpret_cast<Vec *>(c.write(*base + row, 32))[t] = vec(k + row * 512 + t * 8);

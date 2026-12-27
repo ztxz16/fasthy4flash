@@ -43,8 +43,14 @@ int main() {
                 "DFly duplicated target MLA cache");
         auto qDraft = plan(R"("kv":"fp8","concurrency":1,"speculative":"dfly")");
         auto qPlain = plan(R"("kv":"fp8","concurrency":1,"speculative":"off")");
-        require(!qDraft.empty() && !qPlain.empty() && qDraft[0].kv == qPlain[0].kv + 20,
-                "Expected five BF16 provider latents with FP8 target KV");
+        require(!qDraft.empty() && !qPlain.empty() && has(qDraft[0], "--mla") &&
+                    qDraft[0].kv == qPlain[0].kv && qDraft[0].kv < a[0].kv,
+                "FP8 MLA must share the compressed cache with DFly");
+        auto qCold = plan(R"("kv":"fp8","resident":256,"concurrency":1,"speculative":"dfly")");
+        require(!qCold.empty() && qCold[0].kv < cold[0].kv && qCold[0].host < cold[0].host,
+                "FP8 MLA must account for both hot and cold rows");
+        auto fp4 = plan(R"("kv":"fp4","concurrency":1,"speculative":"dfly")");
+        require(!fp4.empty() && !has(fp4[0], "--mla"), "FP4 must use expanded KV");
         for (auto method : {"mtp", "dflash2", "dspark"}) {
             bool rejected = false;
             try {
@@ -113,7 +119,7 @@ int main() {
         hy::checkpoint = hy::Checkpoint::Native;
         auto b = plan(R"("concurrency":4,"kv":"fp8","resident":512)");
         require(!b.empty() && b[0].batch == 4 && b[0].dtype == "fp8" && !b[0].width && b[0].chunk <= 512 &&
-                    !has(b[0], "--mla") && !has(b[0], "--spread"),
+                    has(b[0], "--mla") && !has(b[0], "--spread"),
                 "bad batch plan");
         auto c = plan(R"("cards":2,"parallel":"pp","offload":"deny")");
         require(!c.empty() && !c[0].hybrid && c[0].parallel == "pp", "bad PP plan");

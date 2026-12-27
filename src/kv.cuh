@@ -1,15 +1,13 @@
 #pragma once
 #include "primitives.cuh"
+#include "kv_layout.h"
 namespace hy {
 // The optional KV encodings share a BF16 scale per group of 32. A head
 // contains 192 key + 256 value elements, then 14 scales and alignment.
-__host__ __device__ inline int kvUnits(int bits) {
-    return bits == 16 ? 448 : bits == 8 ? 240 : 128;
-}
-// Cache strides use per-head units. A latent row is one shared 512-vector
-// across 32 heads. DFly always consumes the unquantized latent.
 inline int cacheUnits(const Options &o, int heads, bool draft) {
-    return heads == 32 && (draft || o.mla != Mla::Off) ? 512 / 32 : kvUnits(o.kvBits);
+    if (o.mla != Mla::Off)
+        return heads == 32 ? latentUnits(o.kvBits) : kvUnits(16);
+    return draft ? LatentBF16 : kvUnits(o.kvBits);
 }
 __device__ inline unsigned code4(float x) {
     // E2M1 nearest, ties to even. Magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6.
@@ -21,8 +19,11 @@ __device__ inline float value4(unsigned x) {
     float v = float((0x0c08060403020100ull >> (8 * (x & 7))) & 255) * .5f;
     return (x & 8) ? -v : v;
 }
+__device__ inline bool fp8Cache(int units) {
+    return units == ExpandedFP8 || units == LatentFP8;
+}
 __device__ inline void quantStore(B *dst, int units, int t, Vec v) {
-    bool fp8 = units == 240;
+    bool fp8 = fp8Cache(units);
     float a = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
@@ -50,11 +51,16 @@ __device__ inline void quantStore(B *dst, int units, int t, Vec v) {
 __device__ inline Vec quantLoad(const B *src, int units, int t) {
     float scale = f(src[units - 16 + t / 4]);
     Vec value;
-    if (units == 240) {
-        auto bits = reinterpret_cast<const unsigned long long *>(src)[t];
+    if (fp8Cache(units)) {
+        uint2 bits = reinterpret_cast<const uint2 *>(src)[t];
+        float a[4], z[4];
+        unpack4(bits.x, a);
+        unpack4(bits.y, z);
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            value.x[i] = b(f8(Byte(bits >> (8 * i))) * scale);
+        for (int i = 0; i < 4; ++i) {
+            value.x[i] = b(a[i] * scale);
+            value.x[i + 4] = b(z[i] * scale);
+        }
     } else {
         unsigned bits = reinterpret_cast<const unsigned *>(src)[t];
 #pragma unroll
