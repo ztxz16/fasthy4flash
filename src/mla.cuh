@@ -130,7 +130,7 @@ struct MlaWorkspace {
         // cuBLAS may change the reduction tree when the column count
         // changes. Verify with exactly the two single-row GEMVs used by
         // ordinary decoding, including for the last partial draft.
-        int columns = n <= MaxVerifyRows ? 1 : n;
+        int columns = n <= MaxVerifyRows && !mm.legacy ? 1 : n;
         auto w = static_cast<const B *>(a.kvb.w);
         for (int row = 0; row < n; row += columns)
             mm.multiply(CUBLAS_OP_N, 512, columns, 192, w, 512, q + row * 32 * 256, 32 * 256,

@@ -231,6 +231,75 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         write(row + 8, col, acc[i].z, acc[i].w);
     }
 }
+// Each split covers exactly 32 keys. Reuse one KV tile across all heads;
+// do not emulate BF16 MMA with warp shuffles on pre-Ampere devices.
+__global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *absorbed, const B *q,
+                          float *partials) {
+    constexpr int Heads = 4, Threads = 32 * 32 / Heads;
+    static_assert(MlaDecodeSplits == 64);
+    __shared__ __align__(16) B tile[32][584];
+    __shared__ float prob[32][32];
+    int r = blockIdx.y, pos = c.bind(base, r, 32);
+    int begin = blockIdx.x * 32, valid = min(32, visibleKeys(pos) - begin);
+    if (valid <= 0)
+        return;
+    int t = threadIdx.x, lane = t % 32, h = t / 32 * Heads;
+    int offset = (r * gridDim.x + blockIdx.x) * 32;
+    for (int i = t; i < 32 * 72; i += Threads) {
+        int row = i / 72, v = i % 72;
+        int k = begin + min(row, valid - 1);
+        int index = pos < 2048 ? k : chosen[r * 512 + k / 4] * 4 + k % 4;
+        const B *p = v < 64 ? c.read(index, 32, c.rows ? c.rows[r].high : base[-1]) + v * 8
+                            : c.pe + index * 64 + (v - 64) * 8;
+        *reinterpret_cast<Vec *>(tile[row] + v * 8) = vec(p);
+    }
+    __syncthreads();
+    float dot[Heads]{};
+#pragma unroll 4
+    for (int i = 0; i < 72; ++i) {
+        Vec k = vec(tile[lane] + i * 8);
+#pragma unroll
+        for (int j = 0; j < Heads; ++j) {
+            int idx = r * 32 + h + j;
+            Vec a = vec(i < 64 ? absorbed + idx * 512 + i * 8 : q + idx * 256 + 192 + (i - 64) * 8);
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                dot[j] = fmaf(f(k.x[u]), f(a.x[u]), dot[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < Heads; ++j) {
+        float score = lane < valid ? dot[j] * .0625f : -CUDART_INF_F;
+        float maximum = mlaMax(score);
+        float p = __expf(score - maximum);
+        float sum = warp(p);
+        prob[h + j][lane] = roundB(p);
+        if (!lane)
+            *reinterpret_cast<float2 *>(partials + (offset + h + j) * 514 + 512) = make_float2(maximum, sum);
+    }
+    __syncthreads();
+    float acc[Heads][16]{};
+#pragma unroll 2
+    for (int i = 0; i < 32; ++i) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            unsigned bits = pairB(tile[i] + 64 * v + lane * 2);
+            float x = f(B(bits)), y = f(B(bits >> 16));
+#pragma unroll
+            for (int j = 0; j < Heads; ++j) {
+                float p = prob[h + j][i];
+                acc[j][2 * v] = fmaf(p, x, acc[j][2 * v]);
+                acc[j][2 * v + 1] = fmaf(p, y, acc[j][2 * v + 1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < Heads; ++j)
+#pragma unroll
+        for (int v = 0; v < 8; ++v)
+            *reinterpret_cast<float2 *>(partials + (offset + h + j) * 514 + 64 * v + lane * 2) =
+                make_float2(acc[j][2 * v], acc[j][2 * v + 1]);
+}
 __global__ void mlaMerge(const int *base, const Placement *rows, int splits, const float *partials, B *out,
                          float *lse) {
     int r = blockIdx.y, head = blockIdx.x, tid = threadIdx.x;

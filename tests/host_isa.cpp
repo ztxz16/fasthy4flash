@@ -91,8 +91,10 @@ void checkProjection(const host::Kernels &kernel, Format format, int type = -1) 
             expected[r * HostTile + j] = rounded(v);
         }
     }
-    for (int n : {1, 2, 4, 6, 8}) {
-        if (n > work.batchLimit)
+    // AVX2 INT4 verification accepts odd widths and extends the prefill limit to eight.
+    const bool verifyInt4 = kernel.isa == HostIsa::AVX2 && format == Format::Int4;
+    for (int n = 1; n <= rows; ++n) {
+        if (!verifyInt4 && (n > work.batchLimit || (n > 1 && n % 2)))
             continue;
         work.count = n;
         if (n > 1)

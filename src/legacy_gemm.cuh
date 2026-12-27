@@ -22,23 +22,27 @@ struct Gemm {
     }
 };
 
-// MLA absorption and expansion in decode have only one column per head.
-// Use the contiguous dimension for the warp in both matrix orientations.
-template <bool Transposed, class Out> __global__ void gemv(Gemm g, Out *y) {
+// MLA verification shares the same weight panel across tokens. The
+// reduction order of each column is identical to the single-token GEMV.
+template <bool Transposed, int N, class Out> __global__ void gemv(Gemm g, Out *y) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = Transposed ? t / 32 : t, col = blockIdx.y;
+    int row = Transposed ? t / 32 : t;
     if (row >= g.rows)
         return;
-    float v = 0;
+    float v[N]{};
 #pragma unroll 4
-    for (int i = Transposed ? t % 32 : 0; i < g.k; i += Transposed ? 32 : 1)
-        v = fmaf(g.weight<Transposed>(row, i), g.input(col, i), v);
-    if constexpr (Transposed) {
-        v = warp(v);
-        if (t % 32)
-            return;
+    for (int i = Transposed ? t % 32 : 0; i < g.k; i += Transposed ? 32 : 1) {
+        float a = g.weight<Transposed>(row, i);
+#pragma unroll
+        for (int c = 0; c < N; ++c)
+            v[c] = fmaf(a, g.input(N == 1 ? 0 : min(c, g.cols - 1), i), v[c]);
     }
-    g.store(y, row, col, v);
+#pragma unroll
+    for (int c = 0; c < N; ++c) {
+        float value = Transposed ? warp(v[c]) : v[c];
+        if (c < g.cols && (!Transposed || t % 32 == 0))
+            g.store(y, row, c, value);
+    }
 }
 
 namespace wmma = nvcuda::wmma;
@@ -201,7 +205,13 @@ template <bool Transposed, class Out, bool Aligned = false> __global__ void gemm
 template <bool Transposed, class Out> void launch(cudaStream_t stream, Gemm g, Out *y, int batch) {
     if (g.cols <= 8) {
         int threads = g.rows * (Transposed ? 32 : 1);
-        gemv<Transposed><<<dim3((threads + 127) / 128, g.cols, batch), 128, 0, stream>>>(g, y);
+        dim3 grid((threads + 127) / 128, 1, batch);
+        if (g.cols == 1)
+            gemv<Transposed, 1><<<grid, 128, 0, stream>>>(g, y);
+        else if (g.cols <= 4)
+            gemv<Transposed, 4><<<grid, 128, 0, stream>>>(g, y);
+        else
+            gemv<Transposed, 8><<<grid, 128, 0, stream>>>(g, y);
     } else {
         dim3 grid((g.rows + Side - 1) / Side, (g.cols + Side - 1) / Side, batch);
         if constexpr (Transposed) {

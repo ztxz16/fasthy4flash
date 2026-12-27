@@ -12,7 +12,8 @@
 namespace hy {
 // NumPy PCG64(seed + 10007 * layer_id), compressed vocabulary of 92620.
 // These constants are part of the released tokenizer/checkpoint contract.
-inline void gather(const Memory &mem, int layer, const int *ids, B *out, bool bigram = true) {
+inline void gather(const Memory &mem, int layer, const int *ids, B *out, bool bigram = true,
+                   int firstHead = 0, int endHead = 16) {
     static constexpr uint64_t factors[4][3] = {{81853575799317, 39690085502883, 24229915018165},
                                                {19457948045719, 44729556510419, 84779352922315},
                                                {72974230057307, 21530602121221, 55998057243097},
@@ -26,6 +27,8 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out, bool bi
             continue;
         for (int j = 0; j < 8; ++j) {
             int h = (i - 1) * 8 + j;
+            if (h < firstHead || h >= endHead)
+                continue;
             size_t row = mem.offset[h] + hash % mem.sizes[h];
             if (mem.rowBytes) {
                 alignas(16) Byte buffer[96 * sizeof(float)];

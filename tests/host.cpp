@@ -1,4 +1,5 @@
 #include "weights.h"
+#include "draft_window.h"
 #include "quant_blocks.h"
 #include "placement.h"
 #include <algorithm>
@@ -7,6 +8,23 @@
 #include <iostream>
 using namespace hy;
 int main() {
+    DraftWindow draft;
+    float peaks[] = {1.f, .99f, .96f, .99f, 1.f, .95f, .96f};
+    require(draft.graph(7, 8) == 7 && draft.graph(7, 4) == 3 && draft.graph(7, 1) == 0,
+            "DFly graph choice ignored remaining rows");
+    require(draft.prefix(7, 7, peaks, true) == 7, "DFly shortened a confident draft");
+    draft.observe(7, 7, 0, 25);
+    draft.observe(7, 7, 0, 25);
+    require(draft.graph(7, 8) == 3, "DFly missed repeated rejection");
+    draft.observe(3, 3, 0, 14);
+    draft.observe(3, 3, 0, 14);
+    require(!draft.graph(7, 8) && !draft.graph(7, 8) && draft.graph(7, 8) == 3,
+            "DFly ordinary decoding did not expire");
+    draft.observe(3, 3, 3, 14);
+    require(draft.graph(7, 8) == 7 && draft.graph(2, 8) == 2, "DFly failed to restore depth");
+    peaks[2] = .2f;
+    require(draft.prefix(7, 7, peaks, true) == 2 && !draft.prefix(7, 0, nullptr, true),
+            "DFly ignored a confidence or exchange boundary");
     // NVFP4 uses raw E4M3 scales. Only GGUF F8 weights reserve +/-0x7f for NaN.
     for (int i = 0; i < 256; ++i) {
         Byte code = Byte(i);

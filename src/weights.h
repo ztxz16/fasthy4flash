@@ -144,7 +144,12 @@ constexpr bool memoryLayer(int i) {
 // One transaction per mixed layer. Indexed by temporary (not resident) slot.
 // Victims return to a mapped CPU slot or the pinned host transfer packet.
 struct Promotions {
+    // Halve the influence of each preceding band of prompt routes.
+    static constexpr int Band = 16, Recent = 8 * Band;
+    static constexpr int Newest = 1 << (Recent / Band - 1);
+    static constexpr int Mass = Band * (2 * Newest - 1);
     int counts[Experts], map[Experts], hot[Experts], cold[Experts];
+    int recent[Experts], moved;
 };
 struct Store {
     Model model{};
@@ -154,8 +159,10 @@ struct Store {
     Store(const std::string &, const Options &, int first, int end, bool streamExperts = false);
     ~Store();
     int exchangeWindow() const;
-    void update(int rows);
-    void promote(int layer, int rows, const int *staged, int limit, Promotions &plan);
+    Promotions *decodePlan = nullptr; // Mapped per-layer storage owned by the engine.
+    bool update(int rows);
+    void promote(int layer, int rows, const int *staged, int limit, Promotions &plan,
+                 bool useRecent = false);
     Store(const Store &) = delete;
     Store &operator=(const Store &) = delete;
 

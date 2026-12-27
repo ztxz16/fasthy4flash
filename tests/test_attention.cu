@@ -258,6 +258,11 @@ template <int Heads, int Length> void checkAttention(int first) {
         <<<dim3(Heads, n), 1024>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, nullptr, z.ptr);
     GPU(cudaDeviceSynchronize());
     require(std::equal(a.ptr, a.ptr + total, z.ptr), "Parallel attention reduction mismatch");
+    if constexpr (Heads == 64) {
+        attendWindow<<<dim3((n + 1) / 2, Heads), 512>>>(base.ptr + 2, c, n, q.ptr, gate.ptr, sink.ptr, z.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(a.ptr, a.ptr + total, z.ptr), "Paired verification changed sliding attention");
+    }
     tiledAttention<Heads, Length>
         <<<dim3(Heads, (n + 15) / 16), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, n, z.ptr, work.ptr);
     GPU(cudaDeviceSynchronize());

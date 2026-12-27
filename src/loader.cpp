@@ -478,6 +478,7 @@ class Transfers {
         readers.read(dst, t, offset, t.bytes - offset, stripe ? tileBytes : 2ul << 20);
     }
 };
+constexpr int ExchangePeriod = 128;
 } // namespace
 struct HotSet {
     using Policy = flrt::moe::MoeFrequencyPolicy;
@@ -494,18 +495,24 @@ struct HotSet {
         policy.SetResidents(owner.data());
         policy.SetExclusivePrefix(keep);
     }
-    void observe(int rows, int keep, Stats &stats) {
+    void observe(int rows, int keep, Stats &stats, const int *recent = nullptr, int weight = 1) {
         for (int id = 0; id < Experts; ++id) {
             stats.lookups += counts[id];
             if (physical[id] < keep)
                 stats.hits += counts[id];
+            // Charge real routes once. Only the ranking sees the reweighting.
+            counts[id] *= weight;
+            if (recent)
+                counts[id] += (rows / 256) * recent[physical[id]];
         }
-        policy.ObservePrefill(0, counts, rows);
+        const int samples = rows * weight + (recent ? (rows / 256) * Promotions::Mass : 0);
+        policy.ObservePrefill(0, counts, samples);
         std::sort(order.begin(), order.end(), [&](int a, int b) {
             float x = policy.Score(a), y = policy.Score(b);
             return x == y ? a < b : x > y;
         });
     }
+    void select(int keep, const int *staged, int limit, Promotions &plan, Stats &stats);
     int admit(int id) {
         auto a = policy.SelectPrefill(id, 0, active);
         if (a.slot < 0)
@@ -521,6 +528,7 @@ struct Store::Allocations {
     std::array<std::unique_ptr<HotSet>, Layers> hot;
     std::vector<Byte> transit;
     int period = 0, limit = 0, workers = 1;
+    bool tracking = false;
     IndexFiles input;
     std::vector<std::unique_ptr<HostArena>> host;
     std::vector<void *> gpu;
@@ -1124,7 +1132,6 @@ Store::Store(const string &dir, const Options &o, int first, int end, bool strea
                                        : "cpu");
 }
 namespace {
-constexpr int ExchangePeriod = 128;
 
 // TP holds one stripe of each plane per rank. EP holds all planes on
 // the slot owner. CPU slots contain contiguous gate and up matrices.
@@ -1184,50 +1191,86 @@ void exchangeStripe(const Layer &l, const Expert &e, Partition p, int hot, int c
 }
 } // namespace
 int Store::exchangeWindow() const {
-    return ExchangePeriod - mem->period;
+    // Start with a broader sample before charging for large swaps.
+    // The verifier and ordinary decode share these exact boundaries.
+    int window = decodePlan ? (mem->tracking ? Promotions::Band : ExchangePeriod / 2) : ExchangePeriod;
+    return window - mem->period;
 }
 // Executed by the packing callback. This layer has already routed the
 // current chunk, so only its next invocation will see the new owners.
-void Store::promote(int layer, int rows, const int *staged, int limit, Promotions &plan) {
-    // The caller only stages promotions on layers with a device map.
+void Store::promote(int layer, int rows, const int *staged, int limit, Promotions &plan,
+                    bool useRecent) {
     auto &h = *mem->hot[layer];
     const int keep = model.layers[layer].resident;
     std::copy_n(plan.counts, Experts, h.counts.data());
-    h.observe(mem->period + rows, keep, stats);
+    const int period = mem->period + rows;
+    h.observe(period, keep, stats, useRecent ? plan.recent : nullptr);
+    h.select(keep, staged, limit, plan, stats);
+    h.promoted = true;
+}
+void HotSet::select(int keep, const int *staged, int limit, Promotions &plan, Stats &stats) {
     int next = 0;
     std::fill_n(plan.hot, limit, -1);
-    for (int id : h.order) {
+    for (int id : order) {
         if (next == limit)
             break;
-        const int cold = h.physical[id];
-        if (cold < keep || !h.counts[id])
+        const int cold = physical[id];
+        if (cold < keep || !counts[id])
             continue;
         const int slot = staged ? staged[cold] : next;
         if (slot < 0 || slot >= limit || plan.hot[slot] >= 0)
             continue;
         plan.cold[slot] = cold - keep;
-        plan.hot[slot] = h.admit(id);
+        plan.hot[slot] = admit(id);
         if (plan.hot[slot] >= 0) {
             ++next;
-            h.active[id] = 1; // Do not evict a second time in the same transaction.
+            active[id] = 1; // Do not evict a second time in the same transaction.
             ++stats.exchanged;
         }
     }
-    std::fill(h.active.begin(), h.active.end(), 0);
-    std::copy_n(h.physical.data(), Experts, plan.map);
-    h.promoted = true;
+    std::fill(active.begin(), active.end(), 0);
+    std::copy_n(physical.data(), Experts, plan.map);
+    plan.moved = next;
 }
 // Change ownership only at a completed step. Unlike a mirrored cache, both
 // payload and scales are exchanged in the checkpoint's exact representation.
 // The graph sees stable addresses and a refreshed logical -> physical map.
-void Store::update(int rows) {
+bool Store::update(int rows) {
     if (!mem->limit)
-        return;
+        return false;
+    const bool ready = rows >= exchangeWindow();
     mem->period += rows;
-    if (mem->period < ExchangePeriod)
-        return;
-    int period = mem->period;
+    if (!ready)
+        return false;
+    const int period = mem->period;
     mem->period = 0;
+    mem->tracking = true;
+    // Below 512 rows there are no promotions from prefill staging
+    // buffers. Collect all mapped histograms behind a single fence.
+    if (decodePlan && rows < 512) {
+        for (auto &entry : mem->hot) {
+            if (!entry)
+                continue;
+            auto &l = model.layers[entry->layer];
+            auto &p = decodePlan[entry->layer];
+            GPU(cudaMemcpyAsync(p.counts, l.counts, sizeof(p.counts), cudaMemcpyDeviceToHost));
+            GPU(cudaMemsetAsync(l.counts, 0, sizeof(p.counts)));
+        }
+        GPU(cudaStreamSynchronize(nullptr));
+        for (auto &entry : mem->hot) {
+            if (!entry)
+                continue;
+            auto &h = *entry;
+            auto &p = decodePlan[h.layer];
+            const int keep = model.layers[h.layer].resident;
+            std::copy_n(p.counts, Experts, h.counts.data());
+            // Two samples per accepted row give decode a 64-token
+            // half-life with the runtime's 128-row frequency estimator.
+            h.observe(period, keep, stats, nullptr, period < ExchangePeriod ? 2 : 1);
+            h.select(keep, nullptr, Promotions::Band, p, stats);
+        }
+        return true;
+    }
     for (auto &entry : mem->hot) {
         if (!entry)
             continue;
@@ -1291,5 +1334,6 @@ void Store::update(int rows) {
         }
     }
     GPU(cudaStreamSynchronize(nullptr));
+    return false;
 }
 } // namespace hy

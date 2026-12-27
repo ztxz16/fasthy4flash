@@ -66,6 +66,18 @@ void checkMla() {
         if (split > 1)
             mlaMerge<<<dim3(32, n), 256>>>(nullptr, c.rows, split, scratch.ptr, out.ptr, lse.ptr);
         GPU(cudaDeviceSynchronize());
+        if (plan.packed && split == MlaDecodeSplits) {
+            Buffer<float> partials(split * heads * 514);
+            mlaVerify<<<dim3(split, n), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, partials.ptr);
+            GPU(cudaDeviceSynchronize());
+            for (int r = 0; r < n; ++r) {
+                int keys = positions[r] < 2048 ? positions[r] + 1 : 2045 + positions[r] % 4;
+                int size = ((keys + 31) / 32) * 32 * 514;
+                int start = r * split * 32 * 514;
+                require(std::equal(scratch.ptr + start, scratch.ptr + start + size, partials.ptr + start),
+                        "Decode MLA partials changed");
+            }
+        }
         double worst = 0;
         for (int r = 0; r < n; r++)
             for (int h = 0; h < 32; h += 5) {

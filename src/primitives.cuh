@@ -82,12 +82,24 @@ __device__ inline float f8(Byte x) {
 }
 __device__ inline void unpack4(unsigned bits, float (&values)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-    // Pre-Ada CUDA normalizes each subnormal in a loop. Decode directly
-    // to FP32 and preserve the canonical NaN of the packed conversion.
+    // Align each E4M3 payload with the low four exponent bits of
+    // binary16. The two biases differ by eight. Rescale in FP32
+    // before the first FMA, including for subnormals and signed zero.
+    auto pair = [](unsigned code) {
+        unsigned u = ((code & 0x007f007fu) << 7) | ((code & 0x00800080u) << 8);
+        return __half22float2(*reinterpret_cast<__half2 *>(&u));
+    };
+    float2 even = pair(bits), odd = pair(bits >> 8);
+    values[0] = even.x * 256.f;
+    values[1] = odd.x * 256.f;
+    values[2] = even.y * 256.f;
+    values[3] = odd.y * 256.f;
+    unsigned nanMask = ((bits & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
+    if (nanMask) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        unsigned code = (bits >> (8 * i)) & 255;
-        values[i] = (code & 127) == 127 ? __uint_as_float(0x7fffffff) : gg::e4m3(code);
+        for (int j = 0; j < 4; ++j)
+            if (nanMask & (128u << (8 * j)))
+                values[j] = __uint_as_float(0x7fffffff);
     }
 #else
 #pragma unroll
@@ -145,15 +157,16 @@ template <bool FP8, int K = 0> __device__ inline float dotRow(MatrixView w, cons
         int width = K ? K : w.k;
         auto q = static_cast<const Byte *>(w.w) + size_t(row) * width;
         auto scale = w.scale + (row / 128) * (width / 128);
+#pragma unroll 2
         for (int col = (threadIdx.x % 32) * 4; col < width; col += 128) {
             auto src = reinterpret_cast<const unsigned *>(q + col);
             unsigned block = K ? __ldcs(src) : *src;
-            auto z = *reinterpret_cast<const unsigned long long *>(x + col);
+            auto z = *reinterpret_cast<const uint2 *>(x + col);
             float partial = 0, values[4];
             unpack4(block, values);
 #pragma unroll
             for (int j = 0; j < 4; ++j)
-                partial = fmaf(values[j], f(B(z >> (16 * j))), partial);
+                partial = fmaf(values[j], f(B((j < 2 ? z.x : z.y) >> (16 * (j & 1)))), partial);
             v = fmaf(partial, f(scale[col / 128]), v);
         }
     }

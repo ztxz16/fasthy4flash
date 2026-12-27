@@ -159,7 +159,6 @@ int run(int argc, char **argv) {
         else if (arg == "--confidence") {
             if (i + 1 < argc && string(argv[i + 1]) == "auto") {
                 ++i;
-                opt.confidence = 0.80f;
                 opt.automatic = true;
             } else {
                 opt.confidence = real();

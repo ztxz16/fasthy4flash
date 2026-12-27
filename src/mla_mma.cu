@@ -23,7 +23,10 @@ void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen,
         packMla<false><<<(length * 72 + 255) / 256, 256, 0, stream>>>(c.kv, c.pe, keys, length, wide);
         plan.packed<<<dim3(1, n), 256, plan.bytes, stream>>>(c, base, chosen, work, keys, latent, lse, split, wide);
     }
-    plan.kernel<<<dim3(count, n), 256, plan.bytes, stream>>>(c, base, chosen, absorbed, q, latent, lse, split, wide);
+    if (plan.packed && count == MlaDecodeSplits)
+        mlaVerify<<<dim3(count, n), 256, 0, stream>>>(c, base, chosen, absorbed, q, split);
+    else
+        plan.kernel<<<dim3(count, n), 256, plan.bytes, stream>>>(c, base, chosen, absorbed, q, latent, lse, split, wide);
     if (count > 1)
         mlaMerge<<<dim3(32, n), 256, 0, stream>>>(base, c.rows, count, split, latent, lse);
 }

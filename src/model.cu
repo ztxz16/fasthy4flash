@@ -8,6 +8,7 @@
 #include "draft.cuh"
 #include "draft_attention.cuh"
 #include "engram.cuh"
+#include "draft_window.h"
 #include <algorithm>
 #include <cstdio>
 #include <chrono>
@@ -20,12 +21,55 @@ __global__ void copyStreams(B *dst, const B *src) {
     int index = blockIdx.x * blockDim.x + threadIdx.x;
     reinterpret_cast<Vec *>(dst)[index] = reinterpret_cast<const Vec *>(src)[index];
 }
+__global__ void countRecent(const Task *t, int n, int *hist) {
+    __shared__ int h[Experts];
+    for (int i = threadIdx.x; i < Experts; i += blockDim.x)
+        h[i] = 0;
+    __syncthreads();
+    for (int j = threadIdx.x; j < Promotions::Recent * Routes; j += blockDim.x) {
+        int age = j / Routes;
+        atomicAdd(h + t[n - 1 - age].id[j % Routes], Promotions::Newest >> (age / Promotions::Band));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < Experts; i += blockDim.x)
+        hist[i] = h[i];
+}
+// For short verification blocks the router and the input projection
+// reuse the same BF16 weights across all queries. Preserve dotRow's
+// eight-element chunks, warp reduction and output rounding.
+template <int N>
+__global__ void projectRoutes(MatrixView router, MatrixView in, const B *x, float *scores, Task *tasks, int n) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    bool score = i < Experts;
+    auto w = score ? router : in;
+    int row = score ? i : i - Experts;
+    float sum[N]{};
+#pragma unroll 2
+    for (int col = (threadIdx.x % 32) * 8; col < Hidden; col += 256) {
+        int index = row * Hidden + col;
+        Vec a = w.tails ? restore(w, index) : vec(static_cast<const B *>(w.w) + index);
+#pragma unroll
+        for (int t = 0; t < N; ++t)
+            sum[t] = dot8(a, vec(x + min(t, n - 1) * Hidden + col), sum[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        float v = warp(sum[t]);
+        if (threadIdx.x % 32 == 0 && t < n) {
+            if (score)
+                scores[t * Experts + row] = sig(v);
+            else
+                tasks[t].x[row] = b(v);
+        }
+    }
+}
 struct Resources {
     int device;
     cudaStream_t stream{}, side{}, upload{};
     cudaEvent_t packed{}, uploaded{};
     cudaEvent_t ready{}, finished{};
-    cudaGraphExec_t draft{}, verify[18]{}, batch[9]{};
+    cudaEvent_t moved[2][Layers]{};
+    cudaGraphExec_t draft[8]{}, verify[18]{}, batch[9]{};
     cublasHandle_t handle{};
     Workspace dev;
     std::vector<void *> host;
@@ -50,8 +94,9 @@ struct Resources {
         cudaStreamSynchronize(side);
         if (upload)
             cudaStreamSynchronize(upload);
-        if (draft)
-            cudaGraphExecDestroy(draft);
+        for (auto v : draft)
+            if (v)
+                cudaGraphExecDestroy(v);
         for (auto v : verify)
             if (v)
                 cudaGraphExecDestroy(v);
@@ -61,6 +106,10 @@ struct Resources {
         cublasDestroy(handle);
         for (auto p : host)
             cudaFreeHost(p);
+        for (auto &rank : moved)
+            for (auto e : rank)
+                if (e)
+                    cudaEventDestroy(e);
         cudaEventDestroy(ready);
         cudaEventDestroy(finished);
         cudaStreamDestroy(stream);
@@ -124,6 +173,7 @@ struct Engine::Impl {
     B *keys, *queries, *weights, *memInput, *memStage, *memProj, *memX;
     Byte *prefetch[2]{};
     int window = 0;
+    bool exchanging = false;
     Task *packets, *cpuPacket;
     // Live state across a suspended MoE. All transient GEMM and attention
     // buffers stay on the same stream and can be reused by the next chunk.
@@ -158,6 +208,7 @@ struct Engine::Impl {
     DraftPages draftPages[5]{};
     B *ring = nullptr, *draftH = nullptr, *low = nullptr;
     float *confidenceOut = nullptr, *hostConfidence = nullptr;
+    DraftWindow adaptive;
     int *predictions = nullptr;
     bool verifying = false;
     bool hasHidden = false;
@@ -407,6 +458,16 @@ struct Engine::Impl {
         const bool direct = store->direct;
         if (direct)
             initPrefetch(n);
+        if (window && stageInt4 && o.adaptiveExchange && o.exchange && o.batch == 1 && owned) {
+            store->decodePlan = res.allocate<Promotions>(Layers, true);
+            if (signals) {
+                for (int rank : {1, 0}) {
+                    GPU(cudaSetDevice(rank));
+                    for (int i = 1; i < Layers; ++i)
+                        GPU(cudaEventCreateWithFlags(&res.moved[rank][i], cudaEventDisableTiming));
+                }
+            }
+        }
         size_t stageSize = 0;
         B *hostSum = nullptr;
         for (int i = first; i < end; ++i) {
@@ -562,7 +623,9 @@ struct Engine::Impl {
                 else
                     attend<64, false, true>
                         <<<dim3(heads, n), 256, 0, stream>>>(base, c, q, gate, a.sink, chosen, att);
-            } else if (n <= 2 && heads == 32)
+            } else if (heads == 64 && n >= 2 && n <= MaxVerifyRows && !batching && opts.dp == 1 && mm.legacy)
+                attendWindow<<<dim3((n + 1) / 2, heads), 512, 0, stream>>>(base, c, n, q, gate, a.sink, att);
+            else if (n <= 2 && heads == 32)
                 attend<32, false, false, 32>
                     <<<dim3(heads, n), 1024, 0, stream>>>(base, c, q, gate, a.sink, chosen, att);
             else if (n <= 2)
@@ -628,8 +691,10 @@ struct Engine::Impl {
         else
             residualNorm<<<n, 768, 0, s>>>(l.attn, h, y, nullptr, post);
     }
-    void dense(const Layer &l, int n) {
+    void dense(const Layer &l, int n, cudaStream_t stream = nullptr) {
         Matmul mm = this->mm;
+        cudaStream_t s = stream ? stream : this->s;
+        mm.stream = s;
         // Shared experts use only 1536 of the 13824 allocated columns.
         // Preserve the concurrent staging window by packing into the spare
         // FFN columns. Leave space for one uncompressed projection.
@@ -746,6 +811,37 @@ struct Engine::Impl {
         auto down = rank ? stripes.ranks.front()->out : cpuOut;
         return {p, {gu, down, scales, scales + 2 * count * Width * Groups}};
     }
+    void updateExperts(int n) {
+        if (!store->update(n))
+            return;
+        auto &r = *stripes.ranks.front();
+        for (int rank : {1, 0}) {
+            auto stream = rank ? r.upload : res.side;
+            GPU(cudaSetDevice(rank));
+            for (int i = std::max(first, 1); i < end; ++i) {
+                const auto &l = store->model.layers[i];
+                auto *p = store->decodePlan + i;
+                if (!l.map || !p->moved)
+                    continue;
+                const auto &shard = l.ranks[rank];
+                if (shard.part.begin != shard.part.end && shard.part.width) {
+                    // Leave SMs available for draft and target work.
+                    promoteInt4<<<8, 256, 0, stream>>>(shard.weights, shard.part, l.cold, l.cold,
+                                                       p, true, {}, Experts, p->moved);
+                    GPU(cudaGetLastError());
+                }
+                if (!rank)
+                    GPU(cudaMemcpyAsync(const_cast<int *>(l.map), p->map, sizeof(p->map), cudaMemcpyHostToDevice, stream));
+                if (res.moved[rank][i])
+                    GPU(cudaEventRecord(res.moved[rank][i], stream));
+            }
+            if (rank)
+                GPU(cudaEventRecord(r.uploaded, stream));
+        }
+        GPU(cudaStreamWaitEvent(res.side, r.uploaded));
+        GPU(cudaEventRecord(res.finished, res.side));
+        exchanging = true;
+    }
     void fetchWindow(const Layer &l, int n) {
         if (!windowCount(l, n))
             return;
@@ -775,16 +871,18 @@ struct Engine::Impl {
     }
     void windowExperts(const Layer &l, int n, Dispatch &d) {
         auto &r = *stripes.ranks.front();
-        int swaps = d.swaps(n);
+        int swaps = d.windowSwaps();
         if (swaps) {
             GPU(cudaEventRecord(res.ready, s));
             GPU(cudaStreamWaitEvent(res.side, res.ready));
+            countRecent<<<1, 256, 0, res.side>>>(packets, n, reinterpret_cast<int *>(scores));
+            GPU(cudaMemcpyAsync(d.plan->recent, scores, sizeof(d.plan->recent), cudaMemcpyDeviceToHost, res.side));
             GPU(cudaMemcpyAsync(d.plan->counts, l.counts, sizeof(d.plan->counts),
                                 cudaMemcpyDeviceToHost, res.side));
             GPU(cudaMemsetAsync(l.counts, 0, sizeof(d.plan->counts), res.side));
             GPU(cudaLaunchHostFunc(res.side, [](void *ctx) {
                 auto &d = *static_cast<Dispatch *>(ctx);
-                d.store->promote(d.layer, d.rows, nullptr, d.swaps(d.rows), *d.plan);
+                d.store->promote(d.layer, d.rows, nullptr, d.windowSwaps(), *d.plan, true);
             }, &d));
         }
         // cpuOut has just been released by the router. Borrow it
@@ -799,24 +897,33 @@ struct Engine::Impl {
         GPU(cudaEventRecord(res.uploaded, res.upload));
         dense(l, n);
         expertGPU<Format::Int4>(l, n, true);
+        GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
         if (swaps) {
             GPU(cudaEventRecord(res.ready, s));
             GPU(cudaStreamWaitEvent(res.side, res.ready));
             GPU(cudaStreamWaitEvent(res.side, r.uploaded));
             GPU(cudaStreamWaitEvent(res.side, res.uploaded));
-            for (auto &shard : l.ranks) {
+            GPU(cudaEventRecord(res.finished, res.side));
+            for (int rank : {1, 0}) {
+                auto &shard = l.ranks[rank];
                 auto p = shard.part;
-                if (p.begin == p.end)
+                GPU(cudaSetDevice(rank));
+                if (p.begin == p.end || !p.width)
                     continue;
-                promoteInt4<<<16, 256, 0, res.side>>>(shard.weights, p, local.weights, l.cold,
-                    d.plan, true, peer.weights, local.part.end - l.resident, swaps);
+                auto stream = rank ? r.upload : res.side;
+                if (rank)
+                    GPU(cudaStreamWaitEvent(stream, res.finished));
+                promoteInt4<<<24, 256, 0, stream>>>(shard.weights, p, local.weights, l.cold, d.plan,
+                                                    true, peer.weights, local.part.end - l.resident, swaps);
+                if (rank)
+                    GPU(cudaEventRecord(r.uploaded, stream));
             }
+            GPU(cudaStreamWaitEvent(res.side, r.uploaded));
             GPU(cudaMemcpyAsync(const_cast<int *>(l.map), d.plan->map, sizeof(d.plan->map),
                                 cudaMemcpyHostToDevice, res.side));
             GPU(cudaEventRecord(res.finished, res.side));
         }
         GPU(cudaSetDevice(r.device));
-        GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
         for (bool gate : {true, false})
             r.group.shard(r.stream, n, peer, r.packets, r.mid, gpuOut, gate, true);
         GPU(cudaEventRecord(r.ready, r.stream));
@@ -894,7 +1001,16 @@ struct Engine::Impl {
         // The side stream may already be uploading staged experts into the
         // host result window. Only the dedicated projection scratch is free.
         mm.transient = nullptr;
-        if (!fuse && (!d.direct || !kstage))
+        // For short graph replays the shared branch only uses GEMVs and
+        // its own gu/up/shared buffers. Route to both ranks concurrently.
+        const bool overlap = mapped && res.upload && n <= MaxVerifyRows && l.resident &&
+                             stripes.duplex && !kstage;
+        if (overlap) {
+            GPU(cudaEventRecord(res.ready, s));
+            GPU(cudaStreamWaitEvent(res.upload, res.ready));
+            dense(l, n, res.upload);
+            GPU(cudaEventRecord(res.uploaded, res.upload));
+        } else if (!fuse && (!d.direct || !kstage))
             dense(l, n);
         if (upload > firstBytes) {
             // The shared FFN has now released mm.scratch. Overlap the
@@ -991,6 +1107,8 @@ struct Engine::Impl {
         }
         if (peerSlots)
             GPU(cudaStreamWaitEvent(s, stripes.ranks.front()->ready));
+        if (overlap)
+            GPU(cudaStreamWaitEvent(s, res.uploaded));
         if (mapped)
             waitExperts<<<1, 1, 0, s>>>(signals, i);
         else if (l.resident < Experts)
@@ -1009,6 +1127,10 @@ struct Engine::Impl {
         // the shared gate/up. Its down projection still runs in expertGate.
         bool fuse = n <= 8 && l.resident > 0 && opts.tp == 1;
         bool mapped = capturingDecode && l.resident < Experts;
+        if (mapped && res.moved[0][i]) {
+            for (auto &rank : res.moved)
+                GPU(cudaStreamWaitEvent(s, rank[i], cudaEventWaitExternal));
+        }
         int rows = Width + Experts + (fuse && !mapped ? Width : 0);
         bool large = n >= 128 && opts.fastPrefill && !l.router.scale && !l.in.scale;
         if (large) {
@@ -1019,6 +1141,17 @@ struct Engine::Impl {
             mm.multiply(CUBLAS_OP_T, Width, n, Hidden, mm.dense(l.in), Hidden, x, Hidden, packets->x,
                         sizeof(Task) / sizeof(B));
             topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, true);
+        } else if (n >= 2 && n <= MaxVerifyRows && mm.legacy && !fuse && mm.verify && !l.router.scale &&
+                   !l.in.scale) {
+            constexpr int blocks = (Experts + Width) / 4;
+            if (n == 2)
+                projectRoutes<2><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
+            else if (n <= 4)
+                projectRoutes<4><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
+            else
+                projectRoutes<8><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
+            topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, false,
+                                         verifying && l.map ? candidateRoutes + i * n * Routes : nullptr);
         } else
             routerIn<<<dim3(rows / 8, n), 256, 0, s>>>(
                 l.router, l.in, x, scores, packets, l.gate, l.up, gu, counters, l.bias, l.map, l.counts,
@@ -1157,10 +1290,9 @@ struct Engine::Impl {
         correctLow<Packed><<<16, 256, 0, s>>>(d.down, gu, d.slot + t, low);
         correctLogits<Packed><<<Vocab / 8, 256, 0, s>>>(d.out, low, logits + t * Vocab);
     }
-    void propose() {
+    void propose(int n) {
         const auto &m = store->model;
         auto &d = m.draft;
-        int n = opts.dfly;
         mm.verify = true;
         GPU(cudaMemcpyAsync(input - 2, control - 2, 4 * sizeof(int), cudaMemcpyHostToDevice, s));
         draftInit<<<n, 256, 0, s>>>(input, m.embed, ring, d.embedNorm, d.targetNorm, draftH, memProj);
@@ -1229,8 +1361,11 @@ struct Engine::Impl {
         GPU(cudaSetDevice(device));
         GPU(cudaStreamSynchronize(s));
         if (opts.graph) {
-            if (opts.dfly)
-                capture(res.draft, [&] { propose(); });
+            if (opts.dfly) {
+                if (opts.automatic && opts.dfly > DraftWindow::Short)
+                    capture(res.draft[DraftWindow::Short], [&] { propose(DraftWindow::Short); });
+                capture(res.draft[opts.dfly], [&] { propose(opts.dfly); });
+            }
             capturingDecode = signals != nullptr;
             for (int phase = 0; phase <= (opts.context > 2048); ++phase) {
                 indexQueries = phase != 0;
@@ -1273,18 +1408,26 @@ struct Engine::Impl {
         control[-1] = seq().highWater;
         control[0] = used;
         control[1] = anchor;
-        if (opts.graph)
-            GPU(cudaGraphLaunch(res.draft, s));
-        else
-            propose();
-        GPU(cudaStreamSynchronize(s));
-        // Never verify across a placement change. The next token must
-        // see the same CPU/GPU owners as in a one-row greedy step.
+        // Do not speculate across a change of expert placement.
         if (opts.exchange)
             limit = std::min(limit, store->exchangeWindow());
+        if (opts.automatic)
+            width = adaptive.graph(width, limit);
+        else if (limit < 2)
+            width = 0;
+        if (width) {
+            if (opts.graph)
+                GPU(cudaGraphLaunch(res.draft[width], s));
+            else
+                propose(width);
+            GPU(cudaStreamSynchronize(s));
+        }
+        int attempted = std::min(width, limit - 1);
+        width = opts.automatic ? adaptive.prefix(opts.dfly, attempted, hostConfidence, store->stats.hostLayers)
+                               : attempted;
         int block[8] = {anchor};
         proposed = 0;
-        while (proposed < width && proposed + 1 < limit && hostConfidence[proposed] >= opts.confidence &&
+        while (proposed < width && (opts.automatic || hostConfidence[proposed] >= opts.confidence) &&
                unsigned(predictions[proposed]) < Vocab) {
             if (mayStop && mayStop(predictions[proposed]))
                 break;
@@ -1308,7 +1451,10 @@ struct Engine::Impl {
             ++count;
         } while (count <= proposed && answer[count - 1] == block[count]);
         if (opts.exchange && proposed)
-            store->update(count);
+            updateExperts(count);
+        if (opts.automatic)
+            adaptive.observe(attempted, proposed, count - 1,
+                             std::chrono::duration<double, std::milli>(Clock::now() - start).count());
         store->stats.draft += proposed;
         store->stats.accepted += count - 1;
         used = before + count;
@@ -1323,8 +1469,20 @@ struct Engine::Impl {
             reading = true;
             return;
         }
-        // Parallelize the independent random reads, especially demand faults
-        // on sparse mmap tables. The history is immutable during this phase.
+        // The history is immutable until all reads finish.
+        if (team && n < 32 && opts.engram == Engram::Disk && team->workers() > 1) {
+            // Schedule individual heads to overlap disk misses, even
+            // during one-row graph replay.
+            auto read = [&](int job) {
+                int h = job % 16;
+                int t = job / 16 % n, layer = (job / 16 / n) * 10 + 1;
+                if (layer >= first && layer < end)
+                    gather(store->model.layers[layer].mem, layer, begin + t,
+                           memStage + ((layer / 10) * stride + row + t) * Width, true, h, h + 1);
+            };
+            team->parallelFor(n * 64, &read, [](void *ctx, int i) { (*static_cast<decltype(read) *>(ctx))(i); });
+            return;
+        }
         auto lookup = [&](int t) {
             for (int i = 1; i < Layers; i += 10)
                 if (i >= first && i < end && memoryLayer(i))
@@ -1360,10 +1518,18 @@ struct Engine::Impl {
             control[0] = z.used;
             prepare(current, 0, n, ids, n);
         }
+        const bool replay = (batching || (!current && (n == 1 || verifying))) && emit && opts.graph;
+        // A mapped graph waits for both owners at each MoE layer.
+        // Other paths need the entire exchange before launching.
+        if (exchanging) {
+            if (!(service && !batching && replay))
+                GPU(cudaEventSynchronize(res.finished));
+            exchanging = false;
+        }
         std::copy_n(ids, n, control + 1);
         for (auto &d : dispatch)
             d.rows = n;
-        if ((batching || (!current && (n == 1 || verifying))) && emit && opts.graph) {
+        if (replay) {
             auto &exec = batching ? res.batch[n] : res.verify[(indexQueries ? 9 : 0) + (verifying ? n : 0)];
             if (service && !batching)
                 service->run(exec, s);
@@ -1392,7 +1558,7 @@ struct Engine::Impl {
                                         cudaMemcpyDeviceToHost, s));
         GPU(cudaStreamSynchronize(s));
         if (opts.exchange && !verifying)
-            store->update(n);
+            updateExperts(n);
         if (batching || verifying || (n == 1 && seq().used > 0))
             store->stats.lastBatch = batching ? n : 1;
         if (batching) {
@@ -1575,6 +1741,8 @@ void Engine::rewind(int length) {
             r.reset(stage->s);
         stage->seq().used = length;
         stage->hasHidden = false;
+        if (stage->opts.automatic)
+            stage->adaptive = {};
         if (length < stage->seq().memoLength)
             stage->seq().memoLength = 0;
         if (!length) {

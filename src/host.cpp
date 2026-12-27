@@ -81,7 +81,8 @@ struct HostTeam::State : host::Work {
     }
     void plan() {
         batches.clear();
-        if (count <= Routes || batchLimit == 1)
+        const bool small = count <= 8 * Routes && format == Format::Int4 && kernels.isa == HostIsa::AVX2;
+        if (count < 2 || batchLimit == 1 || (count <= Routes && (!small || jobs[count - 1] < Routes)))
             return;
         int offsets[Experts + 1] = {};
         auto expert = [&](int slot) { return tasks[slot / Routes].id[slot % Routes]; };
@@ -95,7 +96,10 @@ struct HostTeam::State : host::Work {
         for (int id = skip; id < Experts; ++id) {
             while (offset < offsets[id]) {
                 int left = offsets[id] - offset;
-                int n = left >= batchLimit ? batchLimit : left >= 6 ? 6 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+                // Reuse an INT4 expert across all its verification rows.
+                int n = std::min(left, small ? 8 : batchLimit);
+                if (!small && n > 1)
+                    n &= ~1;
                 batches.push_back({offset, n});
                 offset += n;
             }

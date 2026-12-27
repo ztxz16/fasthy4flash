@@ -289,4 +289,95 @@ __global__ void __launch_bounds__(Warps * 32) attend(const int *base, Cache cach
         v += acc[j][tid];
     output[row + tid] = b(roundB(v) * roundB(sig(f(gate[row + tid]))));
 }
+// Reuse the sliding K/V across adjacent verification queries. Shift the PV
+// stripes by the window displacement so every query retains its own order.
+__global__ void attendWindow(const int *base, Cache c, int n, const B *q, const B *gate, const float *sink, B *out) {
+    constexpr int N = 2, Warps = 16;
+    int tid = threadIdx.x, lane = tid % 32, w = tid / 32;
+    int token = blockIdx.x * N, head = blockIdx.y, pos = *base + token;
+    int row = (token * 64 + head) * 256;
+    int start = max(0, pos - 511), ring = start % c.capacity;
+    int end = min(pos + 1, 512) + min(N, n - token) - 1;
+    auto slot = [&](int i) {
+        int index = ring + i;
+        return index >= c.capacity ? index - c.capacity : index;
+    };
+    __shared__ float scores[N][512], acc[N][8][256];
+    Vec query[N];
+    float mx[N], inv[N];
+    int delta[N], count[N];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        int offset = min(t, n - token - 1);
+        query[t] = vec(q + row + 64 * 256 * offset + lane * 8);
+        mx[t] = sink[head];
+        count[t] = min(pos + 1 + offset, 512);
+        delta[t] = pos + 1 + offset - count[t] - start;
+    }
+#pragma unroll 4
+    for (int i = w; i < end; i += Warps) {
+        int idx = slot(i);
+        auto key = lane < 24 ? vec(c.kv + (size_t(idx) * 64 + head) * 448 + lane * 8)
+                             : vec(c.pe + idx * 64 + (lane - 24) * 8);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            float v = warp(dot8(query[t], key, 0)) * .0625f;
+            int j = i - delta[t];
+            if (unsigned(j) < unsigned(count[t])) {
+                if (!lane)
+                    scores[t][j] = v;
+                mx[t] = fmaxf(mx[t], v);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        mx[t] = reduce<true>(mx[t]);
+        float sum = 0;
+        if (tid < 256)
+            for (int i = tid; i < count[t]; i += 256) {
+                float p = __expf(scores[t][i] - mx[t]);
+                sum += p;
+                scores[t][i] = p;
+            }
+        inv[t] = 1.f / (reduce(sum) + __expf(sink[head] - mx[t]));
+    }
+    constexpr int Pack = 64 / Warps;
+    int stripe = w % 8, col = ((w / 8) * 32 + lane) * Pack;
+    float result[N][Pack]{};
+#pragma unroll 4
+    for (int i = stripe; i < end; i += 8) {
+        auto src = c.kv + (size_t(slot(i)) * 64 + head) * 448 + 192 + col;
+        auto val = *reinterpret_cast<const uint2 *>(src);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            int j = i - delta[t];
+            if (unsigned(j) < unsigned(count[t])) {
+                float p = roundB(scores[t][j] * inv[t]);
+#pragma unroll
+                for (int k = 0; k < Pack; ++k)
+                    result[t][k] = fmaf(p, f(B((k < 2 ? val.x : val.y) >> ((k % 2) * 16))), result[t][k]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t)
+#pragma unroll
+        for (int j = 0; j < Pack; ++j)
+            acc[t][(stripe + 8 - delta[t]) % 8][col + j] = result[t][j];
+    __syncthreads();
+    if (tid >= 256)
+        return;
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        if (token + t < n) {
+            float v = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                v += acc[t][j][tid];
+            int idx = row + t * 64 * 256 + tid;
+            out[idx] = b(roundB(v) * roundB(sig(f(gate[idx]))));
+        }
+    }
+}
 } // namespace hy

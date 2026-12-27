@@ -314,35 +314,6 @@ struct Sampler {
         return ranks[size - 1];
     }
 };
-// Short per-request calibration. Account for useful tokens, including the
-// target correction. A low-yield stretch temporarily returns to single-step
-// evaluation and rechecks later without carrying state across clients.
-struct DraftPolicy {
-    int warm = 4, skip = 0, samples = 0, tokens = 0;
-    double base = 0, elapsed = 0;
-    bool tryDraft() const { return warm == 0 && skip == 0; }
-    void record(bool draft, int n, double seconds) {
-        if (!draft) {
-            if (warm) {
-                base += seconds / 4;
-                --warm;
-            } else {
-                base += .125 * (seconds - base);
-                if (skip)
-                    --skip;
-            }
-            return;
-        }
-        elapsed += seconds;
-        tokens += n;
-        if (++samples == 8) {
-            if (elapsed > base * tokens * 1.02)
-                skip = 16;
-            samples = tokens = 0;
-            elapsed = 0;
-        }
-    }
-};
 using Stream = std::function<void(std::string_view, bool, const Score *)>;
 inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt, const Request &r,
                        const Stream &emit = {}) {
@@ -374,7 +345,6 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
                            tok, out);
     double first = now();
     out.ttft = first - t;
-    DraftPolicy policy;
     bool reasoning = r.think;
     if (r.tools.required) {
         out.toolText = "<tool_calls:opensource>";
@@ -406,10 +376,8 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
         if (i) {
             if (pos == n) {
                 int drafts = 0;
-                bool autoMode = opt.automatic && opt.dfly && !logits;
                 bool useDraft = opt.dfly && !logits && r.maxTokens - i >= 2 &&
-                                ids.size() + i - 1 + opt.dfly < size_t(opt.context) &&
-                                (!autoMode || policy.tryDraft());
+                                ids.size() + i - 1 + opt.dfly < size_t(opt.context);
                 double start = now(), draftTime = 0;
                 if (useDraft)
                     n = slot.exclusive([&](Engine &engine) {
@@ -420,8 +388,6 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
                     n = 1;
                 }
                 double elapsed = now() - start;
-                if (autoMode)
-                    policy.record(useDraft, n, elapsed);
                 out.record(elapsed, draftTime, r.timings && opt.batch == 1);
                 out.verify += drafts > 0;
                 out.draft += drafts;

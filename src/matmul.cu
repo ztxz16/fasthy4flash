@@ -44,19 +44,19 @@ __device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (
     if constexpr (FP8) {
         auto p = static_cast<const Byte *>(w.w) + size_t(row) * w.k;
         auto scale = w.scale + (row / 128) * (w.k / 128);
+#pragma unroll 2
         for (int i = lane * 4; i < w.k; i += 128) {
-            unsigned bits = *reinterpret_cast<const unsigned *>(p + i);
+            unsigned bits = __ldcs(reinterpret_cast<const unsigned *>(p + i));
             float v[4];
             unpack4(bits, v);
             float sc = f(scale[i / 128]);
 #pragma unroll
             for (int t = 0; t < N; ++t) {
-                unsigned long long z =
-                    *reinterpret_cast<const unsigned long long *>(x + min(t, n - 1) * w.k + i);
+                uint2 z = *reinterpret_cast<const uint2 *>(x + (N == 8 ? min(t, n - 1) : t) * w.k + i);
                 float acc = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
-                    acc = fmaf(v[j], f(B(z >> (16 * j))), acc);
+                    acc = fmaf(v[j], f(B((j < 2 ? z.x : z.y) >> (16 * (j & 1)))), acc);
                 sum[t] = fmaf(acc, sc, sum[t]);
             }
         }

@@ -100,8 +100,9 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
     }
 }
 __global__ void topRoutes(const float *scores, const float *bias, Task *tasks, const int *map = nullptr,
-                          int *counts = nullptr, bool logits = false) {
-    selectRoutes(scores + blockIdx.x * Experts, bias, tasks[blockIdx.x], map, counts, logits);
+                          int *counts = nullptr, bool logits = false, int *deferred = nullptr) {
+    selectRoutes(scores + blockIdx.x * Experts, bias, tasks[blockIdx.x], map, counts, logits,
+                 deferred ? deferred + blockIdx.x * Routes : nullptr);
 }
 // The router retains its FP32 logits. Latent projection and router share
 // the input, launch and dispatch packet, including for CPU-owned layers.
@@ -247,8 +248,16 @@ __device__ inline float expertDot(const Expert &e, const B *x, int slot, int pla
             Vec a = vec(x + col);
             float v = 0;
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                v = fmaf(float(int((q >> (4 * j)) & 15) - 8), f(a.x[j]), v);
+            for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+                // Add the nibble to 2^23 as mantissa bits, then remove
+                // the exponent bias and the signed INT4 zero point.
+                float code = __uint_as_float(0x4b000000u | ((q >> (4 * j)) & 15)) - 8388616.f;
+#else
+                float code = float(int((q >> (4 * j)) & 15) - 8);
+#endif
+                v = fmaf(code, f(a.x[j]), v);
+            }
             sum = fmaf(v, f(s[col / 128]), sum);
         }
         return warp(sum);
@@ -378,6 +387,11 @@ struct Dispatch {
         size_t capacity = size_t(n) * Routes * Width * sizeof(B);
         int slots = int((capacity - StageLayout::Header) / (layout.bytes(1) - StageLayout::Header));
         return std::min(slots, Experts - keep - staged(n));
+    }
+    int windowSwaps() const {
+        // The whole cold partition is staged, so an admission only needs
+        // to write back the previous occupant.
+        return plan ? std::min({128, keep, Experts - keep}) : 0;
     }
     int swaps(int n) const {
         if (!plan || n < 512)

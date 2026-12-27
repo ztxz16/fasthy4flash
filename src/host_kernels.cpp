@@ -266,8 +266,11 @@ template <Format F> void computeFormat(const Work &w, int tid, bool gate) {
             // Consecutive batches usually share an expert. Keep its tile in L2.
             int block = F != Format::BF16 && w.count >= 256 * Routes ? 4 : 1;
 #ifdef HY4_AVX2
-            if constexpr (F == Format::Int4)
+            constexpr bool verifyInt4 = F == Format::Int4;
+            if constexpr (verifyInt4)
                 block = w.count >= 512 * Routes ? 8 : w.count >= 128 * Routes ? 4 : 1;
+#else
+            constexpr bool verifyInt4 = false;
 #endif
             int size = int(w.batches.size());
             int work = (size + block - 1) / block * Width;
@@ -276,7 +279,7 @@ template <Format F> void computeFormat(const Work &w, int tid, bool gate) {
                 for (int j = begin; j < std::min(size, begin + block); ++j) {
                     auto b = w.batches[j];
                     auto ptr = w.ordered.data() + b.first;
-                    if constexpr (batchSize(F) >= 8) {
+                    if constexpr (batchSize(F) >= 8 || verifyInt4) {
                         if (b.n == 8) {
                             tile<F, 8>(w, gate, ptr, col);
                             continue;
@@ -285,6 +288,20 @@ template <Format F> void computeFormat(const Work &w, int tid, bool gate) {
                     if constexpr (batchSize(F) >= 6) {
                         if (b.n == 6) {
                             tile<F, 6>(w, gate, ptr, col);
+                            continue;
+                        }
+                    }
+                    if constexpr (verifyInt4) {
+                        if (b.n == 7) {
+                            tile<F, 7>(w, gate, ptr, col);
+                            continue;
+                        }
+                        if (b.n == 5) {
+                            tile<F, 5>(w, gate, ptr, col);
+                            continue;
+                        }
+                        if (b.n == 3) {
+                            tile<F, 3>(w, gate, ptr, col);
                             continue;
                         }
                     }
