@@ -116,14 +116,16 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    legacy::expertTuring<Gate, Split>(expert, tasks, slots, tile, input, out, part);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     legacy::legacyExpert<Gate, Split>(expert, tasks, slots, tile, input, out, part);
 #else
     const int tid = threadIdx.x, lane = tid % 32;
     const int first = blockIdx.x * (Gate ? 64 : 128);
     const int col = tid / 32 * 16 + lane / 4;
     const int channels = Split ? part.width : Width;
-    const int step = Gate ? channels : 64;
+    const int step = Gate ? channels : (Split && first + 64 >= channels ? 0 : 64);
     const int id = tile.expert - (Split ? part.begin : 0);
     const int origin = id * (Gate ? channels * 2 : channels) + first;
     auto data = static_cast<const unsigned *>(Gate ? expert.gu : expert.down);
@@ -195,7 +197,8 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
                 *ptr = silu(roundB(a), roundB(u), true);
             else {
                 *ptr = b(a);
-                ptr[64] = b(u);
+                if (step)
+                    ptr[64] = b(u);
             }
         }
     };
@@ -222,7 +225,9 @@ void Grouped::project(cudaStream_t stream, int n, Partition part, Expert e, cons
     const B *input = Gate ? nullptr : mid;
     B *dst = Gate ? mid : out;
     if constexpr (Packed && Packs == 4) {
-        dim3 grid(part.width / (Gate ? 64 : 128), limit);
+        // TP stripes are multiples of 64. On an odd W2 tail both halves
+        // read the same 64 channels and only the first half writes back.
+        dim3 grid(Gate ? part.width / 64 : (part.width + 127) / 128, limit);
         groupedExpertTile<Gate, Split><<<grid, 128, 0, stream>>>(e, p, slots, tiles, total, input, dst, part);
     } else {
         dim3 grid(part.width / 64, limit);

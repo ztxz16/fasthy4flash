@@ -195,9 +195,17 @@ StageLayout stageLayout(Expert e) {
 }
 // Keep the original blocks and scales, even when W1 and W2 use different encodings. Only the CPU's
 // packet is edited. The device keeps the original routing and reduction order.
-void HostTeam::stageHot(Expert cold, int resident, int rows, Task *tasks, int count, Byte *buffer) {
+void HostTeam::stageHot(Expert cold, int resident, int rows, Task *tasks, int count, Byte *buffer,
+                        int peer, bool direct) {
     int histogram[Experts] = {}, order[Experts];
+    auto unit = stageLayout(cold);
     auto map = reinterpret_cast<int *>(buffer);
+    // In direct mode only the two maps and the sorted physical slots
+    // are staged. Each device fetches its weights from their owner.
+    size_t offset = direct ? StageLayout::Header : unit.bytes(count);
+    auto second = peer ? reinterpret_cast<int *>(buffer + offset) : nullptr;
+    if (second)
+        std::fill_n(second, Experts, -1);
     for (int i = 0; i < Experts; ++i) {
         map[i] = -1;
         order[i] = i;
@@ -205,38 +213,72 @@ void HostTeam::stageHot(Expert cold, int resident, int rows, Task *tasks, int co
     for (int i = 0; i < rows; ++i)
         for (int id : tasks[i].id)
             ++histogram[id];
-    std::partial_sort(order + resident, order + resident + count, order + Experts, [&](int a, int b) {
+    std::partial_sort(order + resident, order + resident + count + peer, order + Experts, [&](int a, int b) {
         return histogram[a] > histogram[b] || (histogram[a] == histogram[b] && a < b);
     });
     for (int i = 0; i < count; ++i)
         map[order[resident + i]] = i;
+    for (int i = 0; i < peer; ++i) {
+        int id = order[resident + count + i];
+        map[id] = -2; // Owned by the peer. Skip the local scatter and promotion.
+        second[id] = i;
+    }
     for (int i = 0; i < rows; ++i)
         for (int &id : tasks[i].id)
-            if (map[id] >= 0)
+            if (map[id] != -1)
                 id = -1;
+    if (direct) {
+        std::copy_n(order + resident, count + peer, map + 2 * Experts);
+        return;
+    }
     // Split each projection into four independent stripes for short chunks.
-    auto unit = stageLayout(cold);
-    int parts = count * 3 < workers() ? 4 : 1;
+    int parts = (count + peer) * 3 < workers() ? 4 : 1;
     auto copy = [&](int index) {
         int j = index / parts / 3, proj = index / parts % 3;
         int id = order[resident + j] - resident;
+        Byte *dst = buffer;
+        int capacity = count;
+        if (j >= count) {
+            j -= count;
+            dst += unit.bytes(count);
+            capacity = peer;
+        }
         bool down = proj == 2;
         int source = down ? id : id * 2 + proj;
         int target = down ? j : j * 2 + proj;
         auto stripe = [&](const void *src, size_t base, size_t size) {
             size_t slice = size / parts;
             size_t offset = (index % parts) * slice;
-            std::memcpy(buffer + base + target * size + offset,
+            std::memcpy(dst + base + target * size + offset,
                         static_cast<const Byte *>(src) + source * size + offset, slice);
         };
         if (down)
-            stripe(cold.down, unit.downOffset(count), unit.down);
+            stripe(cold.down, unit.downOffset(capacity), unit.down);
         else
             stripe(cold.gu, StageLayout::Header, unit.gu);
         if (unit.scale)
-            stripe(down ? cold.downScale : cold.guScale, unit.scaleOffset(count, down), unit.scale);
+            stripe(down ? cold.downScale : cold.guScale, unit.scaleOffset(capacity, down), unit.scale);
     };
-    parallelFor(count * 3 * parts, &copy, [](void *p, int i) { (*static_cast<decltype(copy) *>(p))(i); });
+    parallelFor((count + peer) * 3 * parts, &copy, [](void *p, int i) { (*static_cast<decltype(copy) *>(p))(i); });
+}
+void HostTeam::restoreCold(Expert cold, int count, const Byte *buffer, int limit, const Promotions &plan) {
+    auto src = stageLayout(cold).view(buffer, count, cold);
+    auto copy = [&](int index) {
+        int j = index / 3, plane = index % 3;
+        if (plan.hot[j] < 0)
+            return;
+        bool down = plane == 2;
+        int from = down ? j : 2 * j + plane;
+        int to = down ? plan.cold[j] : 2 * plan.cold[j] + plane;
+        auto replace = [&](const void *dst, const void *data, size_t bytes) {
+            std::memcpy(static_cast<Byte *>(const_cast<void *>(dst)) + to * bytes,
+                        static_cast<const Byte *>(data) + from * bytes, bytes);
+        };
+        replace(down ? cold.down : cold.gu, down ? src.down : src.gu, Matrix / 2);
+        replace(down ? cold.downScale : cold.guScale, down ? src.downScale : src.guScale,
+                Width * Groups * sizeof(B));
+    };
+    parallelFor(limit * 3, &copy, [](void *p, int i) { (*static_cast<decltype(copy) *>(p))(i); });
 }
 void HostTeam::run(Expert experts, int resident, int n, const Task *tasks, B *out, int layer) {
     auto &s = *state;

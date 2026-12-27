@@ -1,5 +1,6 @@
 #pragma once
 #include "attention_launch.cuh"
+#include "attention_mma.cuh"
 
 namespace hy {
 // One CTA reuses a 32-token tile for both K and V across all 32 heads.
@@ -44,9 +45,30 @@ __device__ inline float mlaMax(float x) {
 }
 // Small batches use several independent ranges per row. Their unnormalized
 // FP32 numerators and softmax statistics are merged before BF16 conversion.
-template <bool Compact>
+// The normalized latent has a smaller peak than the absorbed queries.
+// Use an extra exponent for small values. Scales cancel before softmax
+// and at the final normalization, never modifying the stored KV.
+constexpr float KeyShift = 2048.f;
+// Pack the 512 data and 64 rotary channels together. Outliers in
+// queries affect a single position, those in keys can affect all rows.
+template <bool Query> static __global__ void packMla(const B *src, const B *pe, B *dst, int rows, int *wide) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = i / 72, v = i % 72;
+    if (r >= rows)
+        return;
+    const B *p = v < 64 ? src + r * 512 + v * 8 : pe + (r + 1) * (Query ? 256 : 64) - 64 + (v - 64) * 8;
+    bool bad = false;
+    reinterpret_cast<Vec *>(dst)[i] = shiftedAttention(vec(p), bad, Query ? AttentionShift : KeyShift);
+    if (bad)
+        atomicExch(wide + (Query ? 1 + r / 32 : 0), 1);
+}
+
+template <bool Compact, bool Packed = false>
 __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const int *chosen, const B *absorbed,
-                                              const B *q, B *out, float *lse, float *partials) {
+                                              const B *q, B *out, float *lse, float *partials,
+                                              const int *wide) {
+    if (wide && bool(wide[0] | wide[1 + blockIdx.y]) == Packed)
+        return;
     int r = blockIdx.y, pos = c.bind(base, r, 32);
     int count = visibleKeys(pos);
     int span = 2048 / gridDim.x, begin = blockIdx.x * span, stop = min(count, begin + span);
@@ -78,7 +100,8 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
     // query fragments in registers, prefetch the next tile during QK/PV.
     for (int i = t; i < 32 * 72; i += 256) {
         int head = i / 72, v = i % 72, idx = r * 32 + head;
-        const B *p = v < 64 ? absorbed + idx * 512 + v * 8 : q + idx * 256 + 192 + (v - 64) * 8;
+        const B *p = Packed ? absorbed + idx * 576 + v * 8
+                            : v < 64 ? absorbed + idx * 512 + v * 8 : q + idx * 256 + 192 + (v - 64) * 8;
         copyAsync16(v < keep * 2 ? matrixAddr(s.kv[stages - 1], head, v) : matrixAddr(tail, head, v - keep * 2),
                     p);
     }
@@ -95,11 +118,11 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         int j = t / 8, v = t % 8;
         int k = min(start + j, stop - 1);
         int index = pos >= 2048 ? s.groups[k / 4] * 4 + k % 4 : k;
-        auto key = c.read(index, 32, c.rows ? c.rows[r].high : base[-1]);
+        auto key = Packed ? q + index * 576 : c.read(index, 32, c.rows ? c.rows[r].high : base[-1]);
 #pragma unroll
         for (int i = 0; i < 64; i += 8)
             copyAsync16(matrixAddr(s.kv[stage], j, i + v), key + (i + v) * 8);
-        copyAsync16(matrixAddr(s.kv[stage], j, 64 + v), c.pe + index * 64 + v * 8);
+        copyAsync16(matrixAddr(s.kv[stage], j, 64 + v), (Packed ? key + 512 : c.pe + index * 64) + v * 8);
         commitCopies();
     };
     // Wait for just the query. The first key tile can still be in flight.
@@ -133,7 +156,7 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
             uint4 a = i < keep * 2 ? qs[i / 2]
                                    : loadMatrix4(matrixAddr(tail, h + lane % 16, i - keep * 2 + lane / 16));
             uint2 k2 = mlaK(matrixAddr(s.kv[stage], w % 4 * 8 + lane % 8, i + (lane / 8) % 2));
-            mma(dot, a.x, a.y, a.z, a.w, k2.x, k2.y);
+            attentionMma<Packed>(dot, a.x, a.y, a.z, a.w, k2.x, k2.y);
         }
         int col = w % 4 * 8 + part;
         s.dot[row][col] = dot.x;
@@ -143,13 +166,14 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         __syncthreads();
 #pragma unroll
         for (int head = w; head < 32; head += 8) {
-            float score = start + lane < stop ? s.dot[head][lane] * .0625f : -CUDART_INF_F;
+            float score = start + lane < stop ? s.dot[head][lane] *
+                                (Packed ? .0625f / (AttentionShift * KeyShift) : .0625f) : -CUDART_INF_F;
             float prev = maximum[head / 8];
             float mx = fmaxf(prev, mlaMax(score));
             float factor = __expf(prev - mx);
             float prob = __expf(score - mx);
             float sum = warp(prob);
-            s.prob[head][lane] = b(prob);
+            s.prob[head][lane] = attentionProb<Packed>(prob);
             sums[head / 8] = sums[head / 8] * factor + sum;
             maximum[head / 8] = mx;
             if (!lane)
@@ -171,8 +195,8 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
 #pragma unroll
             for (int f = 0; f < 16; f += 2) {
                 uint4 v4 = mlaV(matrixAddr(s.kv[stage], i + lane % 16, w % 4 * 16 + f + lane / 16));
-                mma(acc[f], a0, a1, a2, a3, v4.x, v4.y);
-                mma(acc[f + 1], a0, a1, a2, a3, v4.z, v4.w);
+                attentionMma<Packed>(acc[f], a0, a1, a2, a3, v4.x, v4.y);
+                attentionMma<Packed>(acc[f + 1], a0, a1, a2, a3, v4.z, v4.w);
             }
         }
     }
@@ -195,7 +219,7 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
     }
     auto write = [&](int head, int col, float a, float b1) {
         if (gridDim.x == 1) {
-            float inv = 1.f / s.sum[head];
+            float inv = (Packed ? 1.f / (ProbabilityShift * KeyShift) : 1.f) / s.sum[head];
             *reinterpret_cast<unsigned *>(out + (r * 32 + head) * 512 + col) = bits(b(a * inv), b(b1 * inv));
         } else
             *reinterpret_cast<float2 *>(partials + (offset + head) * 514 + col) = make_float2(a, b1);
@@ -252,7 +276,12 @@ inline NativeMla prepareMla(int device) {
     GPU(cudaFuncGetAttributes(&attr, mlaMma<false>));
     auto kernel = attr.sharedSizeBytes + bytes > size_t(limit) ? mlaMma<true> : mlaMma<false>;
     GPU(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    return {kernel, bytes};
+    NativeMla plan{kernel, bytes};
+    if (turingAttention(device)) {
+        plan.packed = mlaMma<false, true>;
+        GPU(cudaFuncSetAttribute(plan.packed, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    }
+    return plan;
 }
 inline int mlaSplits(int n) {
     int count = 1;

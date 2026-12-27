@@ -301,10 +301,60 @@ __global__ void combine(const B *gpu, const B *cpu, const Task *tasks, int keep,
     float v = 0;
 #pragma unroll
     for (int j = 0; j < Routes; ++j) {
-        const B *matrix = (t.id[j] < keep || (map && map[t.id[j]] >= 0)) ? gpu : cpu;
+        const B *matrix = (t.id[j] < keep || (map && map[t.id[j]] != -1)) ? gpu : cpu;
         v = fmaf(t.weight[j], f(matrix[(blockIdx.y * Routes + j) * Width + col]), v);
     }
     out[blockIdx.y * Width + col] = b(v);
+}
+// Resident W2 has finished. Read replacements from the immutable GPU
+// staging area. Write each victim to its physical host slot in direct
+// mode, or into the pinned return packet for the packing callback.
+__device__ inline void exchangeInt4(Expert resident, Partition part, Expert in, Expert out, const Promotions *plan,
+                                    int j, bool direct, Expert peer, int cut) {
+    int hot = plan->hot[j];
+    if (hot < part.begin || hot >= part.end)
+        return;
+    int slot = hot - part.begin;
+    int source = cut ? plan->cold[j] : j;
+    if (cut && source >= cut) {
+        source -= cut;
+        in = peer;
+    }
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    int victim = direct ? plan->cold[j] : source;
+    auto move = [&](const void *gpu, const void *stage, const void *host, int rowBytes, int copies) {
+        int stripe = part.width * rowBytes / sizeof(uint4);
+        int width = Width * rowBytes / sizeof(uint4);
+        int offset = part.col * rowBytes / sizeof(uint4);
+        auto dst = static_cast<uint4 *>(const_cast<void *>(gpu)) + slot * copies * stripe;
+        auto src = static_cast<const uint4 *>(stage) + source * copies * width + offset;
+        auto backup = static_cast<uint4 *>(const_cast<void *>(host)) + victim * copies * width + offset;
+        for (int plane = 0; plane < copies; ++plane) {
+#pragma unroll 4
+            for (int i = index; i < stripe; i += gridDim.x * blockDim.x) {
+                uint4 v = dst[i];
+                dst[i] = src[i];
+                backup[i] = v;
+            }
+            dst += stripe;
+            src += width;
+            backup += width;
+        }
+    };
+    move(resident.gu, in.gu, out.gu, Width / 2, 2);
+    move(resident.down, in.down, out.down, Width / 2, 1);
+    move(resident.guScale, in.guScale, out.guScale, Groups * sizeof(B), 2);
+    move(resident.downScale, in.downScale, out.downScale, Groups * sizeof(B), 1);
+}
+__global__ void promoteInt4(Expert resident, Partition part, Expert in, Expert out, const Promotions *plan,
+                            bool direct = false, Expert peer = {}, int cut = 0, int count = 0) {
+    // A few persistent blocks saturate the link without occupying the
+    // remaining SMs, which can run the temporary expert projections.
+    if (cut) {
+        for (int j = 0; j < count; ++j)
+            exchangeInt4(resident, part, in, out, plan, j, direct, peer, cut);
+    } else
+        exchangeInt4(resident, part, in, out, plan, blockIdx.y, direct, peer, cut);
 }
 struct Dispatch {
     HostTeam *team;
@@ -318,17 +368,47 @@ struct Dispatch {
     StageLayout layout{};
     size_t spare = 0;
     int stageLimit = 0;
+    Store *store = nullptr;
+    Promotions *plan = nullptr;
+    bool direct = false;
+    bool peerStage = false;
+    int peerCount(int n) const {
+        if (!peerStage || n < 2048)
+            return 0;
+        size_t capacity = size_t(n) * Routes * Width * sizeof(B);
+        int slots = int((capacity - StageLayout::Header) / (layout.bytes(1) - StageLayout::Header));
+        return std::min(slots, Experts - keep - staged(n));
+    }
+    int swaps(int n) const {
+        if (!plan || n < 512)
+            return 0;
+        // At most one swap per 64 input rows. Do not turn short
+        // extension requests or speculative verification into bulk DMA.
+        return std::min(staged(n), std::min(64, n / 64));
+    }
     int staged(int n) const {
         // Short, fully host-resident chunks benefit more from compact
         // route sums and running the next chunk's GPU prefix concurrently.
         if (!stageLimit || (!keep && n < 2048))
             return 0;
+        if (direct && n >= 2048) {
+            size_t capacity = size_t(n) * Routes * Width * sizeof(B) + spare;
+            int slots = int((capacity - StageLayout::Header) / (layout.bytes(1) - StageLayout::Header));
+            return std::min(slots, stageLimit);
+        }
         int k = layout.slots(n, spare);
         return k < stageLimit ? k : stageLimit;
     }
     static void CUDART_CB pack(void *ctx) {
         auto &d = *static_cast<Dispatch *>(ctx);
-        d.team->stageHot(d.cold, d.keep, d.rows, d.tasks, d.staged(d.rows), d.stage);
+        d.team->stageHot(d.cold, d.keep, d.rows, d.tasks, d.staged(d.rows), d.stage,
+                         d.peerCount(d.rows), d.direct);
+        if (int limit = d.swaps(d.rows))
+            d.store->promote(d.layer, d.rows, reinterpret_cast<const int *>(d.stage), limit, *d.plan);
+    }
+    static void CUDART_CB restore(void *ctx) {
+        auto &d = *static_cast<Dispatch *>(ctx);
+        d.team->restoreCold(d.cold, d.staged(d.rows), d.stage, d.swaps(d.rows), *d.plan);
     }
     bool compact(int n) const { return sum && n >= 128 && !staged(n); }
     static void CUDART_CB run(void *ctx) {

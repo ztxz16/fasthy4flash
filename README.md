@@ -69,7 +69,7 @@ M=/models/Hy4.1-flash-INT4
 | `--layers N` | 最后 N 个 MoE 层可混推，默认 41。更早的专家层必须全部放在 GPU。空间不足时退出 |
 | `--spread` | 静态混推时把 GPU 专家名额均分到允许混推的层，支持单卡、TP 和 EP。默认关闭。启用后关闭跨分块流水。不能与动态交换、磁盘专家、纯 GPU 或 PP 组合。调整放置可能改变输出 |
 | `--threads N` / `--load-threads N` | 主机专家线程数和加载线程上限，默认 64 和 48。每阶段读取线程数取两者较小值。Runtime 自动选择可用 NUMA 节点，普通主机使用本地布局 |
-| `--exchange off\|auto\|N` | 默认关闭。官方 INT4、BF16、RadixArk NVFP4 和 GGUF 均可用，支持 TP 和 EP。每累计至少 128 行按访问频次交换 GPU 和 CPU 专家。DFly 只计确认的行。auto 每个混合层至多交换 2 个，正整数指定上限。需可写 CPU 权重，与 `--disk`、`--gpu` 和 `--spread` 互斥 |
+| `--exchange off\|auto\|N` | 默认关闭。官方 INT4、BF16、RadixArk NVFP4 和 GGUF 均可用，支持 TP 和 EP。每累计至少 128 行按访问频次交换 GPU 和 CPU 专家。DFly 只计确认的行。正整数指定每层上限。auto 通常至多交换 2 个，AVX2 混推官方 INT4 时可复用大块预填充的临时专家，每层最多 64 个。需可写 CPU 权重，与 `--disk`、`--gpu` 和 `--spread` 互斥 |
 | `--disk` | 仅官方 INT4、BF16 可映射冷专家，降低启动时的拷贝和驻留要求。随机缺页会影响性能 |
 | `--ssd-cache GiB` | 单卡模式下隐含 `--disk`。用固定大小的主存缓存最近用过的专家。按整份专家向下取整。此预算不含文件页缓存、Engram、工作区和 KV。关闭动态交换后可用 |
 | `--host-mb N` / `--device-mb N` | 前者为预热后可执行程序 C++ 分配池的 MiB 上限，默认 512。后者是每卡 CUDA 计算工作区的 MiB 上限，默认 0 按实际形状预分配。权重、KV 和锁页区另计。启动时 `WORKSPACE` 显示实占和预留 |
@@ -103,6 +103,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
 双卡混推时，先给主卡留足稠密层、KV 和工作区空间，再用 `--cache` 按卡分配预算。比如官方 INT4 的路由专家共约 71.35 GiB，`--cache 26,26 --dfly 0` 时约 19.35 GiB 留在主存。直连 CLI 启用 DFly2.1 时可改用 `--cache 27.1899603,26 --dfly 4`，为主卡的草稿另加约 1.19 GiB，保持主模型专家分配不变。
+
+双卡双向 P2P、AVX2 主机、官方 INT4 及内存中的专家可试 `--tp 2 --ep 2 --exchange auto --chunk 8192 --engram disk --mla native`。主存专家可能在启动时锁页，增加加载时间和不可换出的内存。显存充足时，引擎会在启动时分配跨层复用的专家预取区。设置 `--device-mb` 后沿用固定工作区。
 
 静态混推和动态交换都只常驻一份专家权重。提高驻卡总量可以减少主存用量。`--exchange auto` 已包含按层均分，交换会产生搬运开销，也可能因归约顺序变化而改变生成结果。希望固定放置时使用 `--spread`。可用 `--engram disk` 减少进程中映射的 Engram 文件页，仍会使用系统文件缓存，冷读性能取决于存储设备。该选项与 `--disk` 映射冷专家相互独立。
 

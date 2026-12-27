@@ -491,20 +491,22 @@ void checkExperts() {
     require(std::sqrt(err / ref) < 0.002, "Grouped projection mismatch");
     // Give both kernels the same narrow, nonzero expert and column
     // offsets. The other columns remain live as inputs to W2.
-    Partition part{1, count, 64, 256};
     Grouped work{slots.ptr, tiles.ptr, total.ptr};
     size_t bytes = batch * Routes * Width * sizeof(B);
-    GPU(cudaMemcpy(wideMid.ptr, intermediate.ptr, bytes, cudaMemcpyDeviceToDevice));
-    GPU(cudaMemset(grouped.ptr, 0, bytes));
-    GPU(cudaMemset(wide.ptr, 0, bytes));
-    work.project<true, true, 2, true>(nullptr, batch, part, e, batchTasks.ptr, intermediate.ptr, grouped.ptr);
-    work.project<false, true, 2, true>(nullptr, batch, part, e, batchTasks.ptr, intermediate.ptr, grouped.ptr);
-    work.project<true, true, 4, true>(nullptr, batch, part, e, batchTasks.ptr, wideMid.ptr, wide.ptr);
-    work.project<false, true, 4, true>(nullptr, batch, part, e, batchTasks.ptr, wideMid.ptr, wide.ptr);
-    GPU(cudaDeviceSynchronize());
-    require(std::equal(grouped.ptr, grouped.ptr + batch * Routes * Width, wide.ptr), "W2 shard mismatch");
-    require(std::equal(intermediate.ptr, intermediate.ptr + batch * Routes * Width, wideMid.ptr),
-            "W1 shard mismatch");
+    for (int width : {64, 256, 448, 1088}) {
+        Partition part{1, count, 64, width};
+        GPU(cudaMemcpy(wideMid.ptr, intermediate.ptr, bytes, cudaMemcpyDeviceToDevice));
+        GPU(cudaMemset(grouped.ptr, 0, bytes));
+        GPU(cudaMemset(wide.ptr, 0, bytes));
+        work.project<true, true, 2, true>(nullptr, batch, part, e, batchTasks.ptr, intermediate.ptr, grouped.ptr);
+        work.project<false, true, 2, true>(nullptr, batch, part, e, batchTasks.ptr, intermediate.ptr, grouped.ptr);
+        work.project<true, true, 4, true>(nullptr, batch, part, e, batchTasks.ptr, wideMid.ptr, wide.ptr);
+        work.project<false, true, 4, true>(nullptr, batch, part, e, batchTasks.ptr, wideMid.ptr, wide.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(grouped.ptr, grouped.ptr + batch * Routes * Width, wide.ptr), "W2 shard mismatch");
+        require(std::equal(intermediate.ptr, intermediate.ptr + batch * Routes * Width, wideMid.ptr),
+                "W1 shard mismatch");
+    }
 
     // Stage two of three cold experts in a different order. Both have
     // eight complete tiles and a tail. Leave all other route slots intact.
@@ -535,13 +537,123 @@ void checkExperts() {
         auto map = reinterpret_cast<const int *>(window.ptr);
         require(map[resident] == -1 && map[resident + 1] == 0 && map[resident + 2] == 1,
                 "INT4 hot expert order");
+        // Two maps plus the physical source order suffice for direct DMA.
+        std::vector<Task> split(batchTasks.ptr, batchTasks.ptr + batch);
+        std::vector<int> header(3 * Experts);
+        avx.stageHot(e, resident, batch, split.data(), 1, reinterpret_cast<Byte *>(header.data()), 1, true);
+        require(header[resident] == -1 && header[resident + 1] == 0 && header[resident + 2] == -2 &&
+                    header[Experts + resident + 1] == -1 && header[Experts + resident + 2] == 0 &&
+                    header[2 * Experts] == resident + 1 && header[2 * Experts + 1] == resident + 2,
+                "INT4 peer stage mapping");
+        for (int i = 0; i < batch; ++i)
+            require(std::equal(split[i].id, split[i].id + Routes, copy[i].id), "Staged route left on CPU");
         std::fill_n(grouped.ptr, host.size(), 0);
         avx.run(e, resident, batch, copy.data(), grouped.ptr);
         work.stagedInt4(nullptr, batch, staged, layout.view(window.ptr, staged, e), batchTasks.ptr,
                         intermediate.ptr, grouped.ptr, map);
         GPU(cudaDeviceSynchronize());
         require(std::equal(host.begin(), host.end(), grouped.ptr), "INT4 staging changed BF16 output");
+
+        // Cross the 512-row transition with a partial final tile. The
+        // reference uses compact IDs, the staging kernel sees physical IDs.
+        constexpr int large = 513, elements = large * Routes * Width;
+        Buffer<Task> src(large), compact(large);
+        Buffer<int> index(large * Experts);
+        Buffer<Tile> routes(large * Routes / 8 + Experts);
+        Buffer<B> tmp(elements), ref(elements), result(elements);
+        Grouped g{index.ptr, routes.ptr, total.ptr};
+        for (int i = 0; i < large; ++i) {
+            src[i] = compact[i] = batchTasks[i % batch];
+            for (int &id : compact[i].id)
+                id = map[id] >= 0 ? map[id] : Experts - 1;
+        }
+        auto expert = layout.view(window.ptr, staged, e);
+        GPU(cudaMemset(ref.ptr, 0x28, elements * sizeof(B)));
+        GPU(cudaMemset(result.ptr, 0x28, elements * sizeof(B)));
+        g.launch(nullptr, large, staged, expert, compact.ptr, tmp.ptr, ref.ptr);
+        g.stagedInt4(nullptr, large, staged, expert, src.ptr, tmp.ptr, result.ptr, map);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(ref.ptr, ref.ptr + elements, result.ptr), "Large INT4 staging changed output");
     }
+}
+void checkPromotions() {
+    // A split at 7/24 of an expert exercises nontrivial gate/up pitches,
+    // both scale planes, reordered victims, and a rejected admission.
+    constexpr int count = 3;
+    StageLayout layout{Matrix / 2, Matrix / 2, Width * Groups * sizeof(B)};
+    size_t bytes = layout.bytes(count);
+    Buffer<Byte> staged(bytes), returned(bytes), cold(bytes);
+    Buffer<Promotions> plan(1);
+    std::mt19937 rng(75);
+    for (size_t i = 0; i < bytes; ++i) {
+        staged[i] = Byte(rng());
+        returned[i] = 0;
+        cold[i] = 1;
+    }
+    for (int i = 0; i < count; ++i) {
+        plan[0].hot[i] = i == 1 ? -1 : 2 - i;
+        plan[0].cold[i] = i;
+    }
+    auto in = layout.view(staged.ptr, count, {});
+    auto out = layout.view(returned.ptr, count, {});
+    auto dst = layout.view(cold.ptr, count, {});
+    Buffer<Byte> direct(bytes);
+    std::fill_n(direct.ptr, bytes, 1);
+    auto victims = layout.view(direct.ptr, count, {});
+    std::vector<Byte> expected(bytes, 1);
+    auto ref = layout.view(expected.data(), count, {});
+    for (auto p : {Partition{0, count, 0, 448}, Partition{0, count, 448, Width - 448}}) {
+        StageLayout shard{size_t(p.width) * Width / 2, size_t(p.width) * Width / 2,
+                          size_t(p.width) * Groups * sizeof(B)};
+        Buffer<Byte> data(shard.bytes(count));
+        for (size_t i = 0; i < shard.bytes(count); ++i)
+            data[i] = Byte(rng());
+        auto gpu = shard.view(data.ptr, count, {});
+        std::vector<Byte> copy(data.ptr, data.ptr + shard.bytes(count));
+        Buffer<Byte> streamed(copy.size());
+        std::copy(copy.begin(), copy.end(), streamed.ptr);
+        auto check = shard.view(copy.data(), count, {});
+        for (int j : {0, 2}) {
+            auto swap = [&](const void *device, const void *src, const void *target, int planes, int stride) {
+                size_t width = p.width * stride;
+                for (int k = 0; k < planes; ++k) {
+                    auto to = (planes * j + k) * Width * stride + p.col * stride;
+                    auto row = static_cast<Byte *>(const_cast<void *>(device)) +
+                               (planes * plan[0].hot[j] + k) * width;
+                    std::copy_n(row, width, static_cast<Byte *>(const_cast<void *>(target)) + to);
+                    std::copy_n(static_cast<const Byte *>(src) + to, width, row);
+                }
+            };
+            swap(check.gu, in.gu, ref.gu, 2, Width / 2);
+            swap(check.down, in.down, ref.down, 1, Width / 2);
+            swap(check.guScale, in.guScale, ref.guScale, 2, Groups * sizeof(B));
+            swap(check.downScale, in.downScale, ref.downScale, 1, Groups * sizeof(B));
+        }
+        dim3 grid(p.width * (Width / 2) / (256 * sizeof(uint4)), count);
+        promoteInt4<<<grid, 256>>>(gpu, p, in, out, plan.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(copy.begin(), copy.end(), data.ptr), "Promoted INT4 stripe changed");
+
+        // Cold slot zero is local, the other two belong to the peer. Reverse
+        // the list so the input and victim must use physical, not plan, IDs.
+        auto gu = static_cast<const Byte *>(in.gu) + Matrix;
+        auto down = static_cast<const Byte *>(in.down) + Matrix / 2;
+        Expert peer{gu, down, in.guScale + 2 * Width * Groups, in.downScale + Width * Groups};
+        auto reverse = [&] {
+            std::swap(plan[0].hot[0], plan[0].hot[2]);
+            std::swap(plan[0].cold[0], plan[0].cold[2]);
+        };
+        reverse();
+        auto weights = shard.view(streamed.ptr, count, {});
+        promoteInt4<<<16, 256>>>(weights, p, in, victims, plan.ptr, true, peer, 1, count);
+        GPU(cudaDeviceSynchronize());
+        reverse();
+        require(std::equal(copy.begin(), copy.end(), streamed.ptr), "Dual-window INT4 promotion changed");
+    }
+    HostTeam team(4, 1, Format::Int4);
+    team.restoreCold(dst, count, returned.ptr, count, plan[0]);
+    require(std::equal(expected.begin(), expected.end(), cold.ptr), "Evicted INT4 stripe changed");
+    require(std::equal(expected.begin(), expected.end(), direct.ptr), "Direct INT4 eviction changed");
 }
 void checkDecodeDispatch() {
     constexpr int maxRows = 8;
@@ -587,6 +699,56 @@ void checkDecodeDispatch() {
     }
 }
 
+// Repeated bigrams with different leading tokens must only share the
+// first half. Include the two tokens before a chunk boundary.
+void checkReadAhead() {
+    constexpr int n = 513;
+    Model model{};
+    std::vector<int> vocab(120819), ids(n + 2);
+    std::vector<B> table(16 * 7 * 96), out(n * 4 * Width);
+    for (int i = 0; i < int(table.size()); ++i)
+        table[i] = B(i + 1);
+    for (int i = 0; i < int(vocab.size()); ++i)
+        vocab[i] = i % 11;
+    for (int i = 0; i < int(ids.size()); ++i)
+        ids[i] = i % 3 == 0 ? (i % 5) : (i % 3 == 1 ? 125000 : 8);
+    for (int j = 0; j < 4; ++j) {
+        auto &m = model.layers[1 + 10 * j].mem;
+        m.mode = Engram::Disk;
+        m.lookup = vocab.data();
+        for (int h = 0; h < 16; ++h) {
+            m.sizes[h] = 7;
+            m.offset[h] = 7 * h;
+        }
+        m.embedding = table.data();
+    }
+    EngramReader reader(4, n);
+    reader.begin(model, ids.data() + 2, n, out.data());
+    bool failed = false;
+    try {
+        reader.wait(3);
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    reader.drain();
+    require(failed, "Bad Engram descriptor was ignored");
+    for (int j = 0; j < 4; ++j)
+        model.layers[1 + 10 * j].mem.mode = Engram::Mmap;
+    for (int rows : {n, n - 11}) {
+        reader.begin(model, ids.data() + 2, rows, out.data());
+        for (int j = 0; j < 4; ++j) {
+            reader.wait(j);
+            for (int i = 0; i < rows; ++i) {
+                B gold[Width];
+                int layer = 1 + 10 * j;
+                gather(model.layers[layer].mem, layer, ids.data() + 2 + i, gold);
+                require(std::equal(gold, gold + Width, out.data() + (j * rows + i) * Width),
+                        "Pipelined Engram lookup changed table contents");
+            }
+        }
+        std::reverse(ids.begin(), ids.end());
+    }
+}
 void checkEngram() {
     constexpr int n = 3;
     Memory mem{};
@@ -640,6 +802,7 @@ void testExperts() {
     checkResidualDot();
     checkParallelRoutes();
     checkDecodeDispatch();
+    checkPromotions();
     checkExperts();
     // Compare full and partial 64-token staged tiles against the
     // 32-token resident path, including both sides of the tile boundary.
@@ -647,6 +810,7 @@ void testExperts() {
     checkQuantizedExperts(3, {0,  1,  2,  3,  6,  7,  8,  9,  10, 11, 15, 16, 17,  18, 19,
                               20, 21, 22, 29, 30, 34, 35, 39, 40, 41, 42, 43, 133, 143});
     checkEngram();
+    checkReadAhead();
     checkRouter();
 }
 void testProjection();

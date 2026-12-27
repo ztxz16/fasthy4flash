@@ -141,14 +141,21 @@ constexpr bool sparse(int i) {
 constexpr bool memoryLayer(int i) {
     return i % 10 == 1 && i < 40;
 }
+// One transaction per mixed layer. Indexed by temporary (not resident) slot.
+// Victims return to a mapped CPU slot or the pinned host transfer packet.
+struct Promotions {
+    int counts[Experts], map[Experts], hot[Experts], cold[Experts];
+};
 struct Store {
     Model model{};
     Stats stats;
     bool projectionScalesFit = true;
-    Store(const std::string &, const Options &, int first, int end);
+    bool direct = false; // All host INT4 planes are DMA-ready and UVA mapped.
+    Store(const std::string &, const Options &, int first, int end, bool streamExperts = false);
     ~Store();
     int exchangeWindow() const;
     void update(int rows);
+    void promote(int layer, int rows, const int *staged, int limit, Promotions &plan);
     Store(const Store &) = delete;
     Store &operator=(const Store &) = delete;
 
@@ -192,7 +199,9 @@ struct HostTeam {
     HostIsa isa() const;
     const char *backend() const;
     void run(Expert experts, int resident, int n, const Task *tasks, B *out, int layer = 0);
-    void stageHot(Expert cold, int resident, int rows, Task *tasks, int count, Byte *buffer);
+    void stageHot(Expert cold, int resident, int rows, Task *tasks, int count, Byte *buffer,
+                  int peer = 0, bool direct = false);
+    void restoreCold(Expert cold, int count, const Byte *buffer, int limit, const Promotions &plan);
     void sumRoutes(int n, const Task *tasks, const B *out, B *sum);
     // Synchronous. The caller owns the context until all workers return.
     void parallelFor(int count, void *context, void (*fn)(void *, int));

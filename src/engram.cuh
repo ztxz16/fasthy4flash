@@ -1,12 +1,18 @@
 #pragma once
 #include "device.cuh"
 #include "quant_blocks.h"
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <fastllm_runtime/file.h>
 namespace hy {
 // NumPy PCG64(seed + 10007 * layer_id), compressed vocabulary of 92620.
 // These constants are part of the released tokenizer/checkpoint contract.
-inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
+inline void gather(const Memory &mem, int layer, const int *ids, B *out, bool bigram = true) {
     static constexpr uint64_t factors[4][3] = {{81853575799317, 39690085502883, 24229915018165},
                                                {19457948045719, 44729556510419, 84779352922315},
                                                {72974230057307, 21530602121221, 55998057243097},
@@ -16,7 +22,7 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
         int id = ids[-i];
         int key = mem.lookup[id < 120818 ? id : 120002];
         hash ^= uint64_t(key) * factors[layer / 10][i];
-        if (i == 0)
+        if (i == 0 || (i == 1 && !bigram))
             continue;
         for (int j = 0; j < 8; ++j) {
             int h = (i - 1) * 8 + j;
@@ -62,6 +68,139 @@ inline void gather(const Memory &mem, int layer, const int *ids, B *out) {
         }
     }
 }
+// Only the first table is needed at layer 1. Read the others while
+// previous layers run. The host MoE team remains independent: its CUDA
+// callbacks must never wait on disk. The pinned destinations are disjoint.
+class EngramReader {
+    std::vector<int> order;
+    struct Source { int bigram, trigram; };
+    std::vector<Source> source;
+    std::mutex mutex;
+    std::condition_variable start, done;
+    std::vector<std::thread> workers;
+    std::exception_ptr failure;
+    unsigned epoch = 0;
+    bool stop = false;
+    int remaining[4]{};
+    std::atomic<int> cursor[4]{};
+    const Model *model = nullptr;
+    const int *ids = nullptr;
+    B *output = nullptr;
+    int rows = 0;
+
+    // Use the full token IDs, not hashes. Equal IDs imply identical
+    // lookups even when different layers compress their vocabulary differently.
+    void plan() {
+        for (int i = 0; i < rows; ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.begin() + rows, [&](int a, int b) {
+            for (int j = 0; j < 3; ++j)
+                if (ids[a - j] != ids[b - j])
+                    return ids[a - j] < ids[b - j];
+            return a < b;
+        });
+        int two = order[0], three = two;
+        for (int j = 0; j < rows; ++j) {
+            int i = order[j];
+            if (ids[i] != ids[two] || ids[i - 1] != ids[two - 1])
+                two = three = i;
+            else if (ids[i - 2] != ids[three - 2])
+                three = i;
+            source[i] = {two, three};
+        }
+    }
+    void work() {
+        std::unique_lock lock(mutex);
+        for (unsigned seen = 0;;) {
+            start.wait(lock, [&] { return stop || seen != epoch; });
+            if (stop)
+                return;
+            seen = epoch;
+            for (int j = 0; j < 4; ++j) {
+                lock.unlock();
+                int layer = j * 10 + 1;
+                try {
+                    for (;;) {
+                        int i = cursor[j].fetch_add(1, std::memory_order_relaxed);
+                        if (i >= rows)
+                            break;
+                        auto src = source[i];
+                        if (src.bigram == i || src.trigram == i)
+                            gather(model->layers[layer].mem, layer, ids + i, output + (j * rows + i) * Width,
+                                   src.bigram == i);
+                    }
+                } catch (...) {
+                    std::lock_guard guard(mutex);
+                    if (!failure)
+                        failure = std::current_exception();
+                }
+                lock.lock();
+                if (!--remaining[j])
+                    done.notify_all();
+            }
+        }
+    }
+    void finish() {
+        {
+            std::lock_guard lock(mutex);
+            stop = true;
+        }
+        start.notify_all();
+        for (auto &t : workers)
+            t.join();
+    }
+
+  public:
+    EngramReader(int threads, int chunk) : order(chunk), source(chunk) {
+        try {
+            for (int i = 0; i < threads; ++i)
+                workers.emplace_back([this] { work(); });
+        } catch (...) {
+            finish();
+            throw;
+        }
+    }
+    ~EngramReader() { finish(); }
+    void begin(const Model &m, const int *tokens, int count, B *dst) {
+        std::lock_guard lock(mutex);
+        model = &m;
+        ids = tokens;
+        output = dst;
+        rows = count;
+        plan();
+        failure = nullptr;
+        for (auto &left : remaining)
+            left = workers.size();
+        for (auto &ticket : cursor)
+            ticket.store(0, std::memory_order_relaxed);
+        ++epoch;
+        start.notify_all();
+    }
+    void drain() {
+        std::unique_lock lock(mutex);
+        done.wait(lock, [&] { return !remaining[3]; });
+    }
+    void wait(int j) {
+        {
+            std::unique_lock lock(mutex);
+            done.wait(lock, [&] { return !remaining[j]; });
+            if (failure)
+                std::rethrow_exception(failure);
+        }
+        B *table = output + j * rows * Width;
+        for (int i = 0; i < rows; ++i) {
+            auto src = source[i];
+            auto copy = [&](int first, int offset) {
+                if (i != first)
+                    std::memcpy(table + i * Width + offset, table + first * Width + offset,
+                                Width / 2 * sizeof(B));
+            };
+            copy(src.bigram, 0);
+            copy(src.trigram, Width / 2);
+        }
+    }
+};
+
 __global__ void memoryNorm(Memory mem, const B *table, B *out) {
     int t = threadIdx.x, p = blockIdx.y * Width + blockIdx.x * 96 + t;
     int source = p;

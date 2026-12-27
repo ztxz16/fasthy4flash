@@ -18,8 +18,12 @@ __global__ void gatherPart(Partition p, const Task *tasks, const B *local, B *ro
 }
 struct Rank {
     int device;
-    cudaStream_t stream{};
-    cudaEvent_t ready{};
+    cudaStream_t stream{}, upload{};
+    cudaEvent_t ready{}, uploaded{};
+    void enableImport() {
+        GPU(cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking));
+        GPU(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming));
+    }
     Task *packets{};
     NvScale *nv = nullptr;
     Placement *slots = nullptr;
@@ -53,6 +57,12 @@ struct Rank {
         cudaSetDevice(device);
         if (stream)
             cudaStreamSynchronize(stream);
+        if (upload) {
+            cudaStreamSynchronize(upload);
+            cudaStreamDestroy(upload);
+        }
+        if (uploaded)
+            cudaEventDestroy(uploaded);
         if (ready)
             cudaEventDestroy(ready);
         if (stream)
@@ -109,7 +119,7 @@ struct Stripes {
     }
     template <bool Gate, Format F>
     void phase(cudaStream_t stream, const Layer &l, Grouped group, Task *tasks, B *mid, B *out, int n,
-               bool grouped, bool ep) {
+               bool grouped, bool ep, bool directOut) {
         // With two-way P2P, send each W1 stripe directly to the opposite
         // rank while it sends its own. The writes target disjoint columns.
         bool exchange = duplex && !ep;
@@ -136,10 +146,12 @@ struct Stripes {
                                             cudaMemcpyDeviceToDevice, sub));
                 shard.weights.nv = r->nv;
             }
-            work<Gate, F>(sub, shard, r->group, r->packets, r->mid, r->out, n, grouped);
+            // Grouped W2 writes only its assigned routes and columns.
+            // Writing them directly leaves r->out available during W1/W2.
+            work<Gate, F>(sub, shard, r->group, r->packets, r->mid, directOut ? out : r->out, n, grouped);
             if (!Gate || !ep) {
                 int blocks = n * Routes * (p.width / 8) / 128;
-                if (blocks)
+                if (blocks && (Gate || !directOut))
                     gatherPart<<<blocks, 128, 0, sub>>>(p, r->packets, Gate ? r->mid : r->out,
                                                         Gate ? mid : out);
                 GPU(cudaEventRecord(r->ready, sub));
@@ -162,9 +174,9 @@ struct Stripes {
     }
     template <Format F>
     void run(cudaStream_t s, const Layer &l, Grouped group, Task *tasks, B *mid, B *out, int n, bool grouped,
-             bool ep) {
-        phase<true, F>(s, l, group, tasks, mid, out, n, grouped, ep);
-        phase<false, F>(s, l, group, tasks, mid, out, n, grouped, ep);
+             bool ep, bool directOut = false) {
+        phase<true, F>(s, l, group, tasks, mid, out, n, grouped, ep, directOut);
+        phase<false, F>(s, l, group, tasks, mid, out, n, grouped, ep, directOut);
     }
 };
 } // namespace hy

@@ -19,6 +19,7 @@ struct Options {
     float confidence = 0;
     bool automatic = false;
     bool spread = false; // Distribute the fixed expert cache across the hybrid layers.
+    bool adaptiveExchange = false; // Allow larger prefill admissions from the staging window.
     double ssdCache = 0; // GiB of hot CPU experts backed by mapped checkpoint shards
     double cache = -1;   // GiB per device for routed experts and draft, negative means automatic
     bool vision = false, history = false, fastPrefill = true, gpu = false, graph = true, disk = false;

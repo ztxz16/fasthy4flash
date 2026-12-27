@@ -265,6 +265,10 @@ template <Format F> void computeFormat(const Work &w, int tid, bool gate) {
         if (!w.batches.empty()) {
             // Consecutive batches usually share an expert. Keep its tile in L2.
             int block = F != Format::BF16 && w.count >= 256 * Routes ? 4 : 1;
+#ifdef HY4_AVX2
+            if constexpr (F == Format::Int4)
+                block = w.count >= 512 * Routes ? 8 : w.count >= 128 * Routes ? 4 : 1;
+#endif
             int size = int(w.batches.size());
             int work = (size + block - 1) / block * Width;
             for (int start = tid * HostTile; start < work; start += w.threads * HostTile) {

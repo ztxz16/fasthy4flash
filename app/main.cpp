@@ -141,7 +141,8 @@ int run(int argc, char **argv) {
             opt.spread = true;
         else if (arg == "--exchange") {
             string v = value();
-            if (v == "auto")
+            opt.adaptiveExchange = v == "auto";
+            if (opt.adaptiveExchange)
                 opt.exchange = 2;
             else if (v == "off")
                 opt.exchange = 0;

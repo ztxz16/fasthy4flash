@@ -75,6 +75,17 @@ __global__ void stagedProjection(Expert e, const Task *tasks, Grouped work, B *m
 } // namespace
 void Grouped::stagedInt4(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *mid, B *out,
                          const int *map) const {
+    // Use the same grouped projection as resident experts. Only the
+    // original-to-staged ID map differs, and W2 reuses the W1 routing.
+    if (n >= 512) {
+        route<4>(s, n, {0, keep}, p, map);
+        int limit = keep + (n * Routes + 31) / 32;
+        groupedExpertTile<true, false><<<dim3(Width / 64, limit), 128, 0, s>>>(
+            e, p, slots, tiles, total, nullptr, mid, {});
+        groupedExpertTile<false, false><<<dim3(Width / 128, limit), 128, 0, s>>>(
+            e, p, slots, tiles, total, mid, out, {});
+        return;
+    }
     static_assert(Width % (2 * StagePairs) == 0);
     route<StageRows / 8>(s, n, {0, keep}, p, map);
     int limit = keep + (n * Routes + StageRows - 1) / StageRows;
@@ -125,15 +136,11 @@ void Grouped::run(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *m
 void Grouped::shard(cudaStream_t stream, int n, const Shard &shard, const Task *tasks, B *mid, B *out,
                     bool gate, bool packed) const {
     auto p = shard.part;
-    // TP may leave an odd number of 64-channel stripes. Use the narrower W2 tile for those shards.
     auto dispatch = [&](auto phase) {
         constexpr bool Gate = decltype(phase)::value;
-        if (packed) {
-            if (p.width % 128 == 0)
-                project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out);
-            else
-                project<Gate, true, 2, true>(stream, n, p, shard.weights, tasks, mid, out);
-        } else
+        if (packed)
+            project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out);
+        else
             project<Gate, false, 1, true>(stream, n, p, shard.weights, tasks, mid, out);
     };
     if (gate)

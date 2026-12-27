@@ -62,7 +62,7 @@ void checkMla() {
                 int(plan.kernel == mlaMma<true>));
     for (int split : {1, mlaSplits(n), 64}) {
         plan.kernel<<<dim3(split, n), 256, plan.bytes>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, out.ptr,
-                                                         lse.ptr, scratch.ptr);
+                                                         lse.ptr, scratch.ptr, nullptr);
         if (split > 1)
             mlaMerge<<<dim3(32, n), 256>>>(nullptr, c.rows, split, scratch.ptr, out.ptr, lse.ptr);
         GPU(cudaDeviceSynchronize());
@@ -87,4 +87,57 @@ void checkMla() {
 
 void testMla() {
     checkMla();
+    int device;
+    GPU(cudaGetDevice(&device));
+    auto plan = prepareMla(device);
+    if (!plan.packed)
+        return;
+    constexpr int n = 257, history = 2045, length = n + history, heads = n * 32;
+    Buffer<B> kv(length * 512), pe(length * 64), a(heads * 512), q(heads * 256);
+    Buffer<B> x(heads * 576), keys(length * 576), z(heads * 512), gold(heads * 512);
+    Buffer<int> selection(n * 512), flags(n + 1), pos(3);
+    Buffer<float> lse(heads), ref(heads);
+    pos[0] = history;
+    pos[1] = length;
+    pos[2] = history;
+    auto init = [](B *dst, int size) {
+        for (int i = 0; i < size; ++i)
+            dst[i] = encodeB(((int((unsigned(i) * 2654435769u) >> 22) - 512) / 768.f));
+    };
+    init(q.ptr, heads * 256);
+    init(a.ptr, heads * 512);
+    init(kv.ptr, length * 512);
+    init(pe.ptr, length * 64);
+    for (int i = 0; i < n * 512; ++i)
+        selection[i] = i % 512 + (history + i / 512 + 1) / 4 - 512;
+    int wide = 39;
+    q[wide * 32 * 256 + 192] = encodeB(100.f);
+    Cache c{kv.ptr, pe.ptr, nullptr, nullptr, length, length, nullptr};
+    c.units = 16;
+    dim3 grid(1, n);
+    plan.kernel<<<grid, 256, plan.bytes>>>(c, pos.ptr + 2, selection.ptr, a.ptr, q.ptr, gold.ptr, ref.ptr,
+                                          nullptr, nullptr);
+    GPU(cudaMemset(flags.ptr, 0, sizeof(int) * (n + 1)));
+    packMla<true><<<(heads * 72 + 255) / 256, 256>>>(a.ptr, q.ptr, x.ptr, heads, flags.ptr);
+    packMla<false><<<(length * 72 + 255) / 256, 256>>>(kv.ptr, pe.ptr, keys.ptr, length, flags.ptr);
+    plan.packed<<<grid, 256, plan.bytes>>>(c, pos.ptr + 2, selection.ptr, x.ptr, keys.ptr, z.ptr, lse.ptr,
+                                          nullptr, flags.ptr);
+    plan.kernel<<<grid, 256, plan.bytes>>>(c, pos.ptr + 2, selection.ptr, a.ptr, q.ptr, z.ptr, lse.ptr,
+                                          nullptr, flags.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(flags[wide + 1] != 0, "MLA wide query flag missing");
+    double error = 0, norm = 0;
+    for (int i = 0; i < heads * 512; ++i) {
+        if (i / (32 * 512) == wide)
+            require(z[i] == gold[i], "MLA wide query mismatch");
+        double y = readB(gold[i]), d = readB(z[i]) - y;
+        error += d * d;
+        norm += y * y;
+    }
+    std::printf("Packed MLA relative L2 %.8g\n", std::sqrt(error / norm));
+    require(std::sqrt(error / norm) < 0.002, "Packed MLA mismatch");
+    kv[0] = encodeB(256.f);
+    packMla<false><<<(length * 72 + 255) / 256, 256>>>(kv.ptr, pe.ptr, keys.ptr, length, flags.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(flags[0] != 0, "MLA wide KV flag missing");
 }

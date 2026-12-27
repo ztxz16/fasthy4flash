@@ -10,6 +10,9 @@ void Matmul::multiply(cublasOperation_t op, int m, int n, int k, const void *a, 
                       Out *y, int ldy, int batch, long long sa, long long sx, long long sy, float scale) const {
 #ifdef HY4_LEGACY_GEMM
     if (legacy) {
+        if (transient && n >= 256 && accelerated(op, m, n, k, static_cast<const B *>(a), lda, x, ldx, y,
+                                                ldy, batch, sa, sx, sy, scale))
+            return;
         legacy::Gemm g{static_cast<const B *>(a), x, m, n, k, lda, ldx, ldy, scale, sa, sx, sy};
         if (op == CUBLAS_OP_T)
             legacy::launch<true>(stream, g, y, batch);

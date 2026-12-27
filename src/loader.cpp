@@ -1,4 +1,5 @@
 #include "weights.h"
+#include "host_kernels.h"
 #include "gguf.h"
 #include "placement.h"
 #include "dense_encoder.h"
@@ -149,7 +150,31 @@ struct HostArena {
         if (!base)
             throw std::bad_alloc();
     }
-    ~HostArena() { flrt::host::release(base, bytes); }
+    bool pinned = false;
+    bool pin() {
+        auto rc = cudaHostRegister(base, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (rc != cudaSuccess) {
+            if (rc != cudaErrorMemoryAllocation && rc != cudaErrorHostMemoryAlreadyRegistered &&
+                rc != cudaErrorNotSupported && rc != cudaErrorInvalidValue)
+                GPU(rc);
+            cudaGetLastError();
+            return false;
+        }
+        pinned = true;
+        void *mapped = nullptr;
+        GPU(cudaHostGetDevicePointer(&mapped, base, 0));
+        return mapped == base;
+    }
+    void unpin() {
+        if (pinned) {
+            cudaHostUnregister(base);
+            pinned = false;
+        }
+    }
+    ~HostArena() {
+        unpin();
+        flrt::host::release(base, bytes);
+    }
     HostArena(const HostArena &) = delete;
 };
 // Reuse the same pinned workers for checkpoint reads. A worker owns the same
@@ -460,6 +485,7 @@ struct HotSet {
     std::array<int, Experts> physical, owner, order;
     std::vector<int> counts, active;
     int layer;
+    bool promoted = false;
     HotSet(int id, int keep)
         : policy(std::vector<int>(Experts, 0), std::vector<int>(keep, 0), 1), counts(Experts, 0),
           active(Experts, 0), layer(id) {
@@ -468,9 +494,31 @@ struct HotSet {
         policy.SetResidents(owner.data());
         policy.SetExclusivePrefix(keep);
     }
+    void observe(int rows, int keep, Stats &stats) {
+        for (int id = 0; id < Experts; ++id) {
+            stats.lookups += counts[id];
+            if (physical[id] < keep)
+                stats.hits += counts[id];
+        }
+        policy.ObservePrefill(0, counts, rows);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            float x = policy.Score(a), y = policy.Score(b);
+            return x == y ? a < b : x > y;
+        });
+    }
+    int admit(int id) {
+        auto a = policy.SelectPrefill(id, 0, active);
+        if (a.slot < 0)
+            return -1;
+        int cold = physical[id], hot = a.slot;
+        policy.Admit(0, a);
+        std::swap(physical[owner[hot]], physical[id]);
+        std::swap(owner[hot], owner[cold]);
+        return hot;
+    }
 };
 struct Store::Allocations {
-    std::vector<std::unique_ptr<HotSet>> hot;
+    std::array<std::unique_ptr<HotSet>, Layers> hot;
     std::vector<Byte> transit;
     int period = 0, limit = 0, workers = 1;
     IndexFiles input;
@@ -479,7 +527,12 @@ struct Store::Allocations {
     std::vector<int> openFiles;
     std::vector<std::pair<int, void *>> remote;
     explicit Allocations(const Path &dir) : input(dir) {}
+    void unpin() {
+        for (auto &b : host)
+            b->unpin();
+    }
     ~Allocations() {
+        unpin();
         for (auto fd : openFiles)
             close(fd);
         int prev = 0;
@@ -515,7 +568,7 @@ struct Store::Allocations {
     }
 };
 Store::~Store() = default;
-Store::Store(const string &dir, const Options &o, int first, int end)
+Store::Store(const string &dir, const Options &o, int first, int end, bool streamExperts)
     : mem(std::make_unique<Allocations>(dir)) {
     auto cfg = load(Path(dir) / "config.json");
     auto &c = field(cfg, "text_config");
@@ -890,8 +943,18 @@ Store::Store(const string &dir, const Options &o, int first, int end)
     int lastDense = Layers - o.layers;
     require(budget >= expertBudget(std::min(end, lastDense)), "Expert budget cannot hold GPU-only layers");
     const bool spread = o.spread || o.exchange;
-    mem->limit = o.exchange;
     require(o.tp > 1 || std::min(budget, allExperts) <= free, "Expert budget exceeds free VRAM");
+    // Pin directly after first touch so the kernel cannot swap out the
+    // first layers while the rest of the checkpoint is still being read.
+    // Leave headroom for staging, file-backed pages and other host work.
+    size_t pinLimit = 0;
+    if (streamExperts && model.format == Format::Int4 && budget < allExperts &&
+        hy::host::select(HostIsa::AVX512BF16).isa == HostIsa::AVX2) {
+        long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page > 0)
+            pinLimit = size_t(pages) * page / 8 * 7;
+        direct = allExperts - budget <= pinLimit;
+    }
     // Spread by expert count. Equal byte quotas would leave fewer
     // resident experts in layers whose GGUF blocks are larger.
     size_t remaining = allExperts / Experts;
@@ -909,7 +972,9 @@ Store::Store(const string &dir, const Options &o, int first, int end)
         budget -= stride * keep;
         layer.resident = keep;
         if (o.exchange && keep > 0 && keep < Experts) {
-            auto &hot = mem->hot.emplace_back(std::make_unique<HotSet>(i, keep));
+            mem->limit = o.exchange;
+            auto &hot = mem->hot[i];
+            hot = std::make_unique<HotSet>(i, keep);
             mem->transit.resize(std::max(mem->transit.size(), stride));
             Tensor map{
                 reinterpret_cast<const Byte *>(hot->physical.data()), "I32", {Experts}, Experts * sizeof(int)};
@@ -953,6 +1018,11 @@ Store::Store(const string &dir, const Options &o, int first, int end)
             if (keep < Experts) {
                 const void *cold =
                     host(t, bytes, o.disk, scale ? 0 : HostTile * (quant ? Width / 2 : Width * 2));
+                if (direct && (stats.hostBytes + (Experts - keep) * stride > pinLimit ||
+                               !mem->host.back()->pin())) {
+                    mem->unpin();
+                    direct = false;
+                }
                 if (n == Width) {
                     if (scale)
                         layer.cold.downScale = static_cast<const B *>(cold);
@@ -1116,11 +1186,42 @@ void exchangeStripe(const Layer &l, const Expert &e, Partition p, int hot, int c
 int Store::exchangeWindow() const {
     return ExchangePeriod - mem->period;
 }
+// Executed by the packing callback. This layer has already routed the
+// current chunk, so only its next invocation will see the new owners.
+void Store::promote(int layer, int rows, const int *staged, int limit, Promotions &plan) {
+    // The caller only stages promotions on layers with a device map.
+    auto &h = *mem->hot[layer];
+    const int keep = model.layers[layer].resident;
+    std::copy_n(plan.counts, Experts, h.counts.data());
+    h.observe(mem->period + rows, keep, stats);
+    int next = 0;
+    std::fill_n(plan.hot, limit, -1);
+    for (int id : h.order) {
+        if (next == limit)
+            break;
+        const int cold = h.physical[id];
+        if (cold < keep || !h.counts[id])
+            continue;
+        const int slot = staged ? staged[cold] : next;
+        if (slot < 0 || slot >= limit || plan.hot[slot] >= 0)
+            continue;
+        plan.cold[slot] = cold - keep;
+        plan.hot[slot] = h.admit(id);
+        if (plan.hot[slot] >= 0) {
+            ++next;
+            h.active[id] = 1; // Do not evict a second time in the same transaction.
+            ++stats.exchanged;
+        }
+    }
+    std::fill(h.active.begin(), h.active.end(), 0);
+    std::copy_n(h.physical.data(), Experts, plan.map);
+    h.promoted = true;
+}
 // Change ownership only at a completed step. Unlike a mirrored cache, both
 // payload and scales are exchanged in the checkpoint's exact representation.
 // The graph sees stable addresses and a refreshed logical -> physical map.
 void Store::update(int rows) {
-    if (mem->hot.empty())
+    if (!mem->limit)
         return;
     mem->period += rows;
     if (mem->period < ExchangePeriod)
@@ -1128,30 +1229,26 @@ void Store::update(int rows) {
     int period = mem->period;
     mem->period = 0;
     for (auto &entry : mem->hot) {
+        if (!entry)
+            continue;
         auto &h = *entry;
+        if (h.promoted) {
+            h.promoted = false;
+            continue;
+        }
         auto &l = model.layers[h.layer];
         GPU(cudaMemcpy(h.counts.data(), l.counts, Experts * sizeof(int), cudaMemcpyDeviceToHost));
         GPU(cudaMemcpy(l.counts, h.active.data(), Experts * sizeof(int), cudaMemcpyHostToDevice));
-        for (int id = 0; id < Experts; ++id) {
-            stats.lookups += h.counts[id];
-            if (h.physical[id] < l.resident)
-                stats.hits += h.counts[id];
-        }
-        h.policy.ObservePrefill(0, h.counts, period);
-        std::sort(h.order.begin(), h.order.end(), [&](int a, int b) {
-            float x = h.policy.Score(a), y = h.policy.Score(b);
-            return x == y ? a < b : x > y;
-        });
+        h.observe(period, l.resident, stats);
         int moved = 0;
         for (int id : h.order) {
             if (moved >= mem->limit)
                 break;
             if (h.physical[id] < l.resident || !h.counts[id])
                 continue;
-            auto a = h.policy.SelectPrefill(id, 0, h.active);
-            if (a.slot < 0)
+            int cold = h.physical[id], hot = h.admit(id);
+            if (hot < 0)
                 continue;
-            int cold = h.physical[id], hot = a.slot;
             auto exchange = [&](const Expert &e, Partition p) {
                 exchangeStripe(l, e, p, hot, cold - l.resident, model.format, mem->transit);
             };
@@ -1185,9 +1282,6 @@ void Store::update(int rows) {
                 }
                 GPU(cudaMemcpy(slot, &incoming, sizeof(incoming), cudaMemcpyHostToDevice));
             }
-            h.policy.Admit(0, a);
-            std::swap(h.physical[h.owner[hot]], h.physical[id]);
-            std::swap(h.owner[hot], h.owner[cold]);
             ++moved;
         }
         if (moved) {

@@ -97,6 +97,53 @@ void checkSlidingKV() {
                     "Sliding KV head or token stride mismatch");
 }
 #ifdef HY4_LEGACY_GEMM
+void checkLegacyPacked() {
+    // Include padding, a short tail, individual outliers, coincident
+    // outliers and a row requiring the full-width fallback.
+    constexpr int m = 256, n = 379, k = 128, ld = m + 1, batch = 2, stride = m * k;
+    constexpr int work = 430000;
+    Buffer<B> w(batch * stride), x(n * k), window(work + 1);
+    Buffer<float> y(batch * n * ld);
+    cublasHandle_t handle;
+    GPU(cublasCreate(&handle));
+    Matmul mm{nullptr, handle, window.ptr + work};
+    mm.legacy = true;
+    mm.transient = window.ptr;
+    for (auto op : {CUBLAS_OP_T, CUBLAS_OP_N}) {
+        int lda = op == CUBLAS_OP_T ? k : m;
+        auto at = [&](int i, int r, int j) -> B & {
+            return w[i * stride + (op == CUBLAS_OP_T ? r * k + j : j * m + r)];
+        };
+        for (int i = 0; i < batch; ++i)
+            for (int r = 0; r < m; ++r)
+                for (int j = 0; j < k; ++j) {
+                    int exp = j == 2 ? 40 : j == 9 ? -40 : r % 17 == 0 && j > 118 ? 12 : 0;
+                    at(i, r, j) = encodeB(std::ldexp(float((r + i + j) % 5 - 2), exp));
+                }
+        for (int c = 0; c < n; ++c)
+            for (int j = 0; j < k; ++j)
+                x[c * k + j] = encodeB(std::ldexp(float((c + 3 * j) % 7 - 3),
+                                                 j == 2 ? -40 : j == 9 ? 40 : j == 12 ? 12 : 0));
+        window[work] = 0x2abc;
+        std::fill_n(y.ptr, batch * n * ld, -10000.f);
+        require(mm.accelerated(op, m, n, k, w.ptr, lda, x.ptr, k, y.ptr, ld, batch, stride, 0, n * ld, 0.5f),
+                "Expected accelerated legacy GEMM");
+        GPU(cudaDeviceSynchronize());
+        require(window[work] == 0x2abc, "Legacy GEMM exceeded borrowed workspace");
+        for (int i = 0; i < batch; ++i)
+            for (int c = 0; c < n; ++c) {
+                auto out = y.ptr + (i * n + c) * ld;
+                for (int r = 0; r < m; ++r) {
+                    float ref = 0;
+                    for (int j = 0; j < k; ++j)
+                        ref += readB(at(i, r, j)) * readB(x[c * k + j]);
+                    require(out[r] == ref * 0.5f, "Packed legacy GEMM changed an exact product");
+                }
+                require(out[m] == -10000.f, "Packed legacy GEMM wrote output padding");
+            }
+    }
+    GPU(cublasDestroy(handle));
+}
 void checkLegacyTiles() {
     // Cross a 32-tile token group with a partial second group and padded
     // output rows. Two consecutive FP32 slices sit between WMMA slices.
@@ -213,5 +260,6 @@ void testProjection() {
     checkLegacyGemm<35, 38>();
     checkLegacyGemm<48, 48>();
     checkLegacyTiles();
+    checkLegacyPacked();
 #endif
 }

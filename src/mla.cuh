@@ -126,7 +126,7 @@ struct MlaWorkspace {
 #endif
     }
     void run(Matmul &mm, Attn a, Cache c, const int *base, const int *chosen, int n, B *q, const B *gate,
-             B *absorbed, B *latent, float *lse, B *output) {
+             B *absorbed, B *latent, float *lse, B *output, int history) {
         // cuBLAS may change the reduction tree when the column count
         // changes. Verify with exactly the two single-row GEMVs used by
         // ordinary decoding, including for the last partial draft.
@@ -136,7 +136,8 @@ struct MlaWorkspace {
             mm.multiply(CUBLAS_OP_N, 512, columns, 192, w, 512, q + row * 32 * 256, 32 * 256,
                         absorbed + row * 32 * 512, 32 * 512, 32, 448 * 512, 256, 512);
         if (split) {
-            launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split, native);
+            launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split, native,
+                      mm.transient, history);
         }
 #ifdef HY4_FLASHINFER
         else {

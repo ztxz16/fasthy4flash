@@ -170,6 +170,31 @@ void checkSlidingRing() {
     rotateSliding<<<dim3(16, n), 256>>>(compact, base.ptr + 2, rotated.ptr, latent.ptr, newPe.ptr);
     int device;
     GPU(cudaGetDevice(&device));
+    if (turingAttention(device)) {
+        Buffer<B> work(n * Routes * Width);
+        // One head outside the exact half range must use the original
+        // computation while the other heads can still use Tensor Cores.
+        rotated[(575 * heads + 7) * 256] = encodeB(128.f);
+        tiledAttention<64, 528, true><<<dim3(heads, (n + 15) / 16), 256>>>(
+            base.ptr + 2, compact, rotated.ptr, gate.ptr, sinks.ptr, n, actual.ptr, nullptr, 0, keys.ptr,
+            newPe.ptr);
+        Buffer<B> packed(n * width);
+        slidingTiles(nullptr, compact, base.ptr + 2, n, rotated.ptr, keys.ptr, newPe.ptr, gate.ptr, sinks.ptr,
+                     packed.ptr, false, work.ptr);
+        GPU(cudaDeviceSynchronize());
+        double err = 0, norm = 0;
+        for (int i = 0; i < n * width; ++i) {
+            if ((i / 256) % heads == 7)
+                require(packed[i] == actual[i], "Sliding wide head must use original operands");
+            double x = readB(actual[i]), d = x - readB(packed[i]);
+            err += d * d;
+            norm += x * x;
+        }
+        std::printf("Packed sliding relative L2 %.8g\n", std::sqrt(err / norm));
+        require(std::sqrt(err / norm) < 0.002, "Packed sliding mismatch");
+        init(rotated.ptr, n * width);
+        rotateSliding<<<dim3(16, n), 256>>>(compact, base.ptr + 2, rotated.ptr, latent.ptr, newPe.ptr);
+    }
     if (prepareSliding(device)) {
         slidingTiles(nullptr, compact, base.ptr + 2, n, rotated.ptr, keys.ptr, newPe.ptr, gate.ptr, sinks.ptr,
                      actual.ptr, true);
