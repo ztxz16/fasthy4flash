@@ -103,8 +103,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 
 - `--gpu` 要求全部路由专家上卡。与 `--cache`、`--disk` 互斥。Engram 另行选择。
 - `--pp N` 顺序切层，设备间优先 P2P，无法直连时走锁页缓冲。PP 和 TP 互斥。
-- `--tp N` 切分专家 W1 和 W2 的输出行。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
-- 官方 INT4 在 `--tp 2` 或 `--tp 4` 且 EP 关闭时，还切分目标模型的 Q/KV 展开、注意力门控与输出投影、稠密及共享 FFN、路由专家输出投影和词表。纯 GPU、静态混推和动态交换自动使用同一套分片。BF16 滑窗支持 1 至 8 个会话，双卡每卡负责 32 个头，四卡每卡负责 16 个头。每张卡按会话独立维护所负责头的 KV。各卡 P2P 互通时直接交换激活，其他拓扑经主卡中转。模型保留原始权重精度，矩阵分片和专家放置仍可能改变浮点累加顺序及贪心输出。
+- `--tp N` 切分专家 W1 和 W2 的输出行。N 可为 1、2、3、4、6、8。若任一工作卡无法访问主卡，TP 保留权重分片，通过锁页主存中转激活和结果。此时注意力和 KV 留在主卡，需预留额外主存和主卡显存。启动日志会显示 `transport=pinned host memory`。
+- 官方 INT4 在 `--tp 2` 或 `--tp 4` 且 EP 关闭时，还切分目标模型的 Q/KV 展开、注意力门控与输出投影、稠密及共享 FFN、路由专家输出投影和词表。纯 GPU、静态混推和动态交换自动使用同一套分片。工作卡均能访问主卡时，分布式 BF16 滑窗支持 1 至 8 个会话，双卡每卡负责 32 个头，四卡每卡负责 16 个头。每张卡按会话独立维护所负责头的 KV。各卡 P2P 互通时直接交换激活，其他拓扑经主卡中转。模型保留原始权重精度，矩阵分片和专家放置仍可能改变浮点累加顺序及贪心输出。
 - `--cache` 限制每卡的路由专家和草稿权重。预算外还需预留稠密权重、KV 和工作区。显存紧张时可先减小 `--chunk`、`--context` 或各卡的 `--cache`，并核对启动日志里的 `RANK`、`WEIGHTS`、`HOST` 和 `WORKSPACE`。
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
@@ -213,7 +213,7 @@ fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency
 
 Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
-启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，先确认设备支持 P2P。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，优先选择支持 P2P 的设备。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
 
 ```bash
 "$BIN" --hub-help

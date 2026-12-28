@@ -21,11 +21,19 @@ inline bool tryPeerAccess(int source, int target) {
     if (!can)
         return false;
     auto rc = cudaDeviceEnablePeerAccess(target, 0);
-    if (rc == cudaErrorPeerAccessAlreadyEnabled || rc == cudaErrorTooManyPeers)
+    if (rc == cudaSuccess)
+        return true;
+    if (rc == cudaErrorPeerAccessAlreadyEnabled) {
         cudaGetLastError();
-    else
-        check(rc, "cudaDeviceEnablePeerAccess");
-    return rc != cudaErrorTooManyPeers;
+        return true;
+    }
+    if (rc == cudaErrorTooManyPeers || rc == cudaErrorPeerAccessUnsupported ||
+        rc == cudaErrorNotSupported || rc == cudaErrorNotPermitted || rc == cudaErrorInvalidDevice) {
+        cudaGetLastError();
+        return false;
+    }
+    check(rc, "cudaDeviceEnablePeerAccess");
+    return false;
 }
 } // namespace hy
 #define GPU(expr) ::hy::check((expr), #expr)

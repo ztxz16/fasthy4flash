@@ -99,12 +99,12 @@ struct Rank {
     B *mid{}, *out{};
     Grouped group{};
     Matmul mm{};
-    bool pair = false;
+    bool pair = false, direct = false;
     Workspace memory;
     void init(int id, size_t n, int mb, int parts) {
         device = id;
         GPU(cudaSetDevice(id));
-        require(tryPeerAccess(id, 0), "TP/EP requires peer access to device 0");
+        direct = tryPeerAccess(id, 0);
         GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         GPU(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
         memory.init(id, mb);
@@ -194,6 +194,26 @@ struct Stripes {
     cudaEvent_t signal{};
     bool duplex = false, pair = false, mesh = false;
     bool mappedResults = false;
+    // On a disconnected topology rank zero owns the KV and collects the
+    // disjoint projection columns in mapped, portable host storage. Each
+    // broadcast and its result share the existing fork/join event edges.
+    B *hostInput = nullptr, *hostOutput = nullptr;
+    bool staged() const { return hostInput != nullptr; }
+    B *destination(int rank, B *dst, size_t offset = 0) const {
+        return rank && staged() ? hostOutput + offset : dst;
+    }
+    template <class T>
+    void collect(cudaStream_t stream, T *dst, int rows, int width, int local, size_t offset = 0) const {
+        if (staged() && local < width) {
+            auto *src = reinterpret_cast<T *>(hostOutput + offset);
+            size_t pitch = size_t(width) * sizeof(T);
+            GPU(cudaMemcpy2DAsync(dst + local, pitch, src + local, pitch, pitch - local * sizeof(T),
+                                  rows, cudaMemcpyHostToDevice, stream));
+        }
+    }
+    void upload(cudaStream_t s, const void *src, size_t bytes, size_t offset = 0) const {
+        GPU(cudaMemcpyAsync(reinterpret_cast<Byte *>(hostInput) + offset, src, bytes, cudaMemcpyDeviceToHost, s));
+    }
     int expertBlocks = 0;
     static constexpr size_t MaxPrefetch = 8 << 20;
     size_t prefetchBudget = MaxPrefetch;
@@ -253,10 +273,23 @@ struct Stripes {
             p.state[i] = reinterpret_cast<SlidingState *>(ranks[i]->packets);
         return p;
     }
-    void init(int size, int n, int mb, bool tensor) {
+    void init(int size, int n, int mb, bool tensor, int batch) {
         for (int id = 1; id < size; ++id)
             ranks.emplace_back(std::make_unique<Rank>())->init(id, n, mb, tensor ? size : 0);
         GPU(cudaEventCreateWithFlags(&signal, cudaEventDisableTiming));
+        if (std::any_of(ranks.begin(), ranks.end(), [](const auto &r) { return !r->direct; })) {
+            constexpr unsigned flags = cudaHostAllocPortable | cudaHostAllocMapped;
+            size_t input = std::max(size_t(n) * Routes * Width * sizeof(B),
+                                    size_t(n) * sizeof(Task) + Experts * sizeof(NvScale));
+            size_t output = size_t(n) * Routes * Width * sizeof(B);
+            if (tensor)
+                output = std::max(size_t(n) * 64 * (256 + 256 + 448) * sizeof(B),
+                                  size_t(std::max(batch, 8)) * Vocab * sizeof(float));
+            GPU(cudaHostAlloc(&hostInput, input, flags));
+            GPU(cudaHostAlloc(&hostOutput, output, flags));
+            std::fprintf(stderr, "TP%d transport=pinned host memory, attention and KV on device 0\n", size);
+            return;
+        }
         duplex = size == 2 && tryPeerAccess(0, 1);
         if (tensor) {
             pair = initSliding(0, 64 / size);
@@ -324,6 +357,10 @@ struct Stripes {
         ticket = 1;
     }
     ~Stripes() {
+        if (hostInput)
+            cudaFreeHost(hostInput);
+        if (hostOutput)
+            cudaFreeHost(hostOutput);
         if (signal)
             cudaEventDestroy(signal);
     }
@@ -337,6 +374,22 @@ struct Stripes {
     void parallel(Matmul root, int n, Broadcast a, Fn fn, bool chain = false, Phase phase = Phase::All,
                   NextProjection next = {}) {
         root.partitions = int(ranks.size()) + 1;
+        const B *rootInput = a.x;
+        if (staged()) {
+            require(a.source == Broadcast::Root && !a.task && !a.window.base, "Invalid staged broadcast");
+            size_t width = size_t(n) * (a.pitch ? a.pitch : a.width);
+            upload(root.stream, a.x, width * sizeof(B));
+            a.x = hostInput;
+            if (a.q) {
+                upload(root.stream, a.q, size_t(n) * 1024 * sizeof(B), width * sizeof(B));
+                a.q = hostInput + width;
+                width += size_t(n) * 1024;
+            }
+            if (a.k) {
+                upload(root.stream, a.k, size_t(n) * 512 * sizeof(B), width * sizeof(B));
+                a.k = hostInput + width;
+            }
+        }
         if (!ticket)
             GPU(cudaEventRecord(signal, root.stream));
         for (auto &r : ranks) {
@@ -354,7 +407,7 @@ struct Stripes {
             if (a.task) {
                 static_assert(sizeof(Task) <= 256 * sizeof(Vec));
                 importInputs<<<1, 256, 0, r->stream>>>(nullptr, a, 1, 0, r->packets, r->device);
-            } else if (a.source == Broadcast::Root && (a.q || a.pitch || ticket || n == 1)) {
+            } else if (a.source == Broadcast::Root && (a.q || a.pitch || ticket || n == 1 || staged())) {
                 int size = n * (a.width + (a.q ? 1024 : 0) + (a.k ? 512 : 0) + (a.window.kva ? 576 : 0));
                 importInputs<<<(size + 2047) / 2048, 256, 0, r->stream>>>(input, a, n, size, r->packets,
                                                                          r->device);
@@ -372,7 +425,7 @@ struct Stripes {
                 sync(0, root.stream, next);
             ++ticket;
         }
-        fn(root, 0, a.x);
+        fn(root, 0, rootInput);
         if (ticket) {
             // Workers acknowledge this stage at the start of their next
             // one. A coordinator-only consumer needs just the wait half.
@@ -407,13 +460,15 @@ struct Stripes {
         bool routed = field == &TensorShard::routed && !l.tensors.front().routed.scale;
         unsigned inputTicket = published && (fp8 || routed) && n <= MaxVerifyRows ? ticket : 0;
         parallel(mm, n, input, [&](Matmul &local, int rank, const B *src) {
-            Op o = stripe(l.tensors[rank].*field, rank, src, y);
+            Op o = stripe(l.tensors[rank].*field, rank, src, destination(rank, y));
             if (inputTicket) {
                 int blocks = fp8 ? 0 : prefetchBlocks(o.mat, 256);
                 projectPeer(local.stream, n, o, {link, rank, inputTicket, blocks});
             } else
                 local.run(n, o);
         }, fuseWait, inputTicket ? Phase::Fused : Phase::All, {&l, field});
+        int columns = (l.tensors.front().*field).n;
+        collect(mm.stream, y, n, columns * int(l.tensors.size()), columns);
         return fuseWait ? ProjectionReady{link.inbox[0], ticket, unsigned(ranks.size())} : ProjectionReady{};
     }
     // The worker's output is still in local staging. Exchange each
@@ -439,13 +494,15 @@ struct Stripes {
                 return;
             int panel = width / local.partitions;
             int offset = l.gateOffset(rank);
-            Op gate{w.gateProj, src, gu + offset, width};
+            B *gateOut = destination(rank, gu);
+            B *upOut = destination(rank, up, size_t(n) * width);
+            Op gate{w.gateProj, src, gateOut + offset, width};
             if (fused)
                 sharedFFN<<<dim3(gate.mat.n / 8, n), 256, 0, local.stream>>>(gate.mat, w.upProj, src,
                                                                              gate.y, width);
             else if (local.legacy || local.verify || n <= 3 || w.gateProj.n == panel) {
                 local.partitions = width / w.gateProj.n;
-                local.run(n, gate, {w.upProj, src, up + offset, width});
+                local.run(n, gate, {w.upProj, src, upOut + offset, width});
             } else {
                 // Retain the original cuBLAS reduction tree on both stripes.
                 auto block = [&](MatrixView mat, B *dst, int row) {
@@ -454,9 +511,13 @@ struct Stripes {
                     return Op{mat, src, dst + offset + row, width};
                 };
                 for (int row : {0, panel})
-                    local.run(n, block(w.gateProj, gu, row), block(w.upProj, up, row));
+                    local.run(n, block(w.gateProj, gateOut, row), block(w.upProj, upOut, row));
             }
         }, fused);
+        int owned = l.tensors.front().gateProj.n;
+        collect(mm.stream, gu, n, width, owned);
+        if (!fused)
+            collect(mm.stream, up, n, width, owned, size_t(n) * width);
         if (!fused)
             activate<<<(n * width + 255) / 256, 256, 0, mm.stream>>>(gu, up, gu, n * width);
         project(mm, n, l, &TensorShard::downProj, gu, out);
@@ -464,8 +525,10 @@ struct Stripes {
     void vocabulary(Matmul mm, const Model &m, const B *x, int n, float *scores) {
         parallel(mm, n, {x, Hidden}, [&](Matmul &local, int rank, const B *src) {
             auto w = m.vocab[rank];
-            projectHead(local.stream, w, src, n, scores + rank * w.n);
+            float *dst = rank && staged() ? reinterpret_cast<float *>(hostOutput) : scores;
+            projectHead(local.stream, w, src, n, dst + rank * w.n);
         });
+        collect(mm.stream, scores, n, Vocab, m.vocab.front().n);
     }
     int windowSlots = 1;
     void slidingCache(Cache &c, int slots) {
@@ -670,13 +733,13 @@ struct Stripes {
     template <bool Gate, Format F>
     void phase(cudaStream_t stream, const Layer &l, Grouped group, Task *tasks, B *mid, B *out, int n,
                bool grouped, bool ep, bool directOut, Reduction sum) {
-        auto reduce = [&](cudaStream_t s, Partition p, const B *gpu, const Task *routes) {
+        auto reduce = [&](cudaStream_t s, Partition p, const B *gpu, const Task *routes, B *dst) {
             // Only access cold rows after the host callback completes.
             // A route's output never needs a full broadcast across PCIe.
             if (sum.ready)
                 GPU(cudaStreamWaitEvent(s, sum.ready));
             combine<<<dim3(p.width / 64, n), 64, 0, s>>>(
-                gpu, sum.host, routes, l.resident, sum.dst, nullptr, p.col);
+                gpu, sum.host, routes, l.resident, dst, nullptr, p.col);
         };
         // With two-way P2P, send each W1 stripe directly to the opposite
         // rank while it sends its own. The writes target disjoint columns.
@@ -684,6 +747,14 @@ struct Stripes {
         // One direct peer can drain a full CTA stripe while W1 runs.
         // Fan-out to three peers stalls the MMA loop on long chunks.
         bool fused = Gate && F == Format::Int4 && grouped && mesh && duplex && l.resident == Experts;
+        if (staged()) {
+            if (Gate) {
+                upload(stream, tasks, size_t(n) * sizeof(Task));
+                if constexpr (F == Format::NVFP4)
+                    upload(stream, l.experts.nv, l.resident * sizeof(NvScale), size_t(n) * sizeof(Task));
+            } else if (!ep)
+                upload(stream, mid, size_t(n) * Routes * Width * sizeof(B));
+        }
         if (Gate || !ep)
             GPU(cudaEventRecord(signal, stream));
         for (auto &r : ranks) {
@@ -693,18 +764,23 @@ struct Stripes {
             auto sub = r->stream;
             if (Gate || !ep)
                 GPU(cudaStreamWaitEvent(sub, signal));
-            if constexpr (Gate)
-                GPU(cudaMemcpyAsync(r->packets, tasks, n * sizeof(Task), cudaMemcpyDeviceToDevice, sub));
-            else if (!ep && !exchange && !mesh)
-                GPU(cudaMemcpyAsync(r->mid, mid, n * Routes * Width * sizeof(B), cudaMemcpyDeviceToDevice,
-                                    sub));
+            const auto kind = staged() ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+            if constexpr (Gate) {
+                const Task *src = staged() ? reinterpret_cast<const Task *>(hostInput) : tasks;
+                GPU(cudaMemcpyAsync(r->packets, src, n * sizeof(Task), kind, sub));
+            } else if (!ep && !exchange && !mesh)
+                GPU(cudaMemcpyAsync(r->mid, staged() ? hostInput : mid, size_t(n) * Routes * Width * sizeof(B),
+                                    kind, sub));
             if constexpr (F == Format::NVFP4) {
                 // Reuse a single scratch table across all layers, including
                 // graph replay after a placement change.
                 if constexpr (Gate)
-                    if (p.begin < p.end)
-                        GPU(cudaMemcpyAsync(r->nv, shard.weights.nv, (p.end - p.begin) * sizeof(NvScale),
-                                            cudaMemcpyDeviceToDevice, sub));
+                    if (p.begin < p.end) {
+                        auto *src = shard.weights.nv;
+                        if (staged())
+                            src = reinterpret_cast<const NvScale *>(reinterpret_cast<Task *>(hostInput) + n) + p.begin;
+                        GPU(cudaMemcpyAsync(r->nv, src, (p.end - p.begin) * sizeof(NvScale), kind, sub));
+                    }
                 shard.weights.nv = r->nv;
             }
             // Grouped W2 writes only its assigned routes and columns.
@@ -716,12 +792,12 @@ struct Stripes {
                 // W2 owns complete output columns for every route. Sum on
                 // the owner before crossing PCIe, preserving the route order.
                 if (sum.dst && p.width)
-                    reduce(sub, p, r->out, r->packets);
+                    reduce(sub, p, r->out, r->packets, staged() ? hostOutput : sum.dst);
                 else if (Gate && mesh && blocks && !fused)
                     exchangeRows<<<blocks, 128, 0, sub>>>(p, r->mid, peers(r->device, mid));
                 else if (blocks && !fused && (Gate || !directOut))
                     gatherPart<<<blocks, 128, 0, sub>>>(p, r->packets, Gate ? r->mid : r->out,
-                                                        Gate ? mid : out);
+                                                        staged() ? hostOutput : Gate ? mid : out);
                 GPU(cudaEventRecord(r->ready, sub));
             }
             GPU(cudaGetLastError());
@@ -730,7 +806,7 @@ struct Stripes {
         work<Gate, F>(stream, l.ranks.front(), group, tasks, mid, out, n, grouped,
                       fused ? peers(0, mid) : PeerRows{});
         if (sum.dst && l.ranks.front().part.width)
-            reduce(stream, l.ranks.front().part, out, tasks);
+            reduce(stream, l.ranks.front().part, out, tasks, sum.dst);
         if constexpr (Gate) {
             if (mesh) {
                 auto p = l.ranks.front().part;
@@ -744,9 +820,25 @@ struct Stripes {
                     gatherPart<<<blocks, 128, 0, stream>>>(p, tasks, mid, ranks.front()->mid);
             }
         }
-        if (!Gate || !ep)
+        if (!Gate || !ep) {
             for (auto &r : ranks)
                 GPU(cudaStreamWaitEvent(stream, r->ready));
+            if (staged()) {
+                if (sum.dst)
+                    collect(stream, sum.dst, n, Width, l.ranks.front().part.width);
+                else if (!ep)
+                    collect(stream, Gate ? mid : out, n * Routes, Width, l.ranks.front().part.width);
+                else {
+                    // EP assigns complete routes. Leave rank zero's rows intact.
+                    auto p = l.ranks.front().part;
+                    p.begin = p.end;
+                    p.end = l.resident;
+                    p.width = Width;
+                    p.col = 0;
+                    gatherPart<<<n * Routes * (Width / 8) / 128, 128, 0, stream>>>(p, tasks, hostOutput, out);
+                }
+            }
+        }
     }
     template <Format F>
     void run(cudaStream_t s, const Layer &l, Grouped group, Task *tasks, B *mid, B *out, int n, bool grouped,

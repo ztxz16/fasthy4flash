@@ -279,9 +279,9 @@ struct Engine::Impl {
         // Only the official INT4 checkpoint splits non-expert projections.
         bool defer = tensorParallel(o);
         if (o.tp > 1 && !defer)
-            stripes.init(o.tp, n, o.deviceMB, false);
+            stripes.init(o.tp, n, o.deviceMB, false, o.batch);
         for (int rank = 1; rank < o.dp; ++rank) {
-            require(tryPeerAccess(0, rank), "Attention DP needs bidirectional peer access");
+            require(!stripes.staged() && tryPeerAccess(0, rank), "Attention DP needs bidirectional peer access");
             auto &worker = *stripes.ranks[rank - 1];
             GPU(cudaSetDevice(rank));
             worker.slots = worker.alloc<Placement>(o.batch);
@@ -436,14 +436,14 @@ struct Engine::Impl {
             };
             if (!defer)
                 return streaming();
-            stripes.init(o.tp, n, o.deviceMB, tensor);
+            stripes.init(o.tp, n, o.deviceMB, tensor, o.batch);
             if (stripes.mesh && o.graph)
                 stripes.graphStorage(res.dev);
             // Smaller TP tiles can trigger split-K. Do not round partial
             // FP32 sums to BF16 before the final reduction.
             if (tensor)
                 GPU(cublasSetMathMode(res.handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
-            bool split = tensor && cacheUnits(o, 64, false) == 448;
+            bool split = tensor && !stripes.staged() && cacheUnits(o, 64, false) == 448;
             int length = std::min(o.context, 512 + rewindRows);
             for (int i = first; i < end; ++i) {
                 if (sparse(i))
@@ -633,7 +633,7 @@ struct Engine::Impl {
         bool indexed = indexQueries && stripes.ticket && mla.split && !mm.legacy && !ix.query.scale &&
                        groups <= MlaWorkspace::SplitFloatsPerRow;
         bool decodeRows = n == 1 || (mm.verify && n <= MaxVerifyRows);
-        bool earlyKey = absorbed && !l.tensors.empty() && (!indexQueries || indexed) && decodeRows;
+        bool earlyKey = absorbed && !stripes.staged() && !l.tensors.empty() && (!indexQueries || indexed) && decodeRows;
         bool gated = earlyKey && stripes.mesh && mla.split;
         // The worker's mid buffer holds the local gate beyond its Q
         // scratch. Leave room for all 32 output heads in front of the
@@ -664,7 +664,7 @@ struct Engine::Impl {
             indexNormalize<true><<<dim3(1, n), 128, 0, res.side>>>(input, ix, keys, queries, c);
             GPU(cudaEventRecord(res.finished, res.side));
         }
-        bool direct = !absorbed && n == 1 && !batching;
+        bool direct = !absorbed && n == 1 && !batching && !stripes.staged();
         if (publish) {
             int blocks = AttentionPeers::Blocks + stripes.prefetchBlocks(a.gate, 256, n, 3 << 20);
             if (projectWindowInput)
@@ -738,8 +738,11 @@ struct Engine::Impl {
                 auto op = [&](MatrixView mat, const B *in, B *dst) {
                     return Op{mat, in, dst + rank * mat.n, int(l.tensors.size()) * mat.n};
                 };
-                local.run(n, op(w.qb, latent, q), op(w.gate, src, gate),
-                          absorbed ? Op{} : op(w.kvb, key, kv), {query, latent, queries});
+                size_t plane = size_t(n) * heads * 256;
+                local.run(n, op(w.qb, latent, stripes.destination(rank, q)),
+                          op(w.gate, src, stripes.destination(rank, gate, plane)),
+                          absorbed ? Op{} : op(w.kvb, key, stripes.destination(rank, kv, 2 * plane)),
+                          {query, latent, queries});
             }
         };
         if (l.tensors.empty())
@@ -752,6 +755,14 @@ struct Engine::Impl {
                 inputs.window = {input, a.sink, kva, 64 / opts.tp, c.rows};
             auto phase = sliding.inputTicket || latentTicket ? Stripes::Phase::Fused : Stripes::Phase::All;
             stripes.parallel(mm, n, inputs, expand, distributed || fuseValues, phase, {&l, &TensorShard::gate});
+            if (stripes.staged()) {
+                int width = heads * 256;
+                size_t plane = size_t(n) * width;
+                stripes.collect(s, q, n, width, width / opts.tp);
+                stripes.collect(s, gate, n, width, width / opts.tp, plane);
+                if (!absorbed)
+                    stripes.collect(s, kv, n, heads * 448, heads * 448 / opts.tp, 2 * plane);
+            }
         }
         if (distributed) {
             bool exchange = stripes.mesh && opts.fastPrefill && n >= 32;
@@ -856,9 +867,10 @@ struct Engine::Impl {
                     // the head batch changes. Keep decode and verification
                     // independent of both TP degree and accepted length.
                     int pitch = rank ? localHeads : 32;
+                    B *result = stripes.destination(rank, dst);
                     if (key && !mm.legacy && n <= MaxVerifyRows) {
                         absorbHeads<<<dim3(16, localHeads, n), 32, 0, local.stream>>>(
-                            l.tensors[rank].kvb, part, nullptr, dst + rank * stripe * 2, pitch);
+                            l.tensors[rank].kvb, part, nullptr, result + rank * stripe * 2, pitch);
                         return;
                     }
                     if (!key && (gated || n == 1 || (!mm.legacy && n <= MaxVerifyRows))) {
@@ -870,12 +882,14 @@ struct Engine::Impl {
                             scale = {localGate(rank), factor, stripes.outputs(rank * stripe)};
                         }
                         projectValues<<<dim3(stripe / 8, n), 256, 0, local.stream>>>(
-                            l.tensors[rank].kvb, part, dst + rank * stripe, scale, pitch,
+                            l.tensors[rank].kvb, part, result + rank * stripe, scale, pitch,
                             stripes.link, valueTicket, rank);
                         return;
                     }
-                    mla.project(local, l.tensors[rank].kvb, key, n, rank, part, dst);
+                    mla.project(local, l.tensors[rank].kvb, key, n, rank, part, result);
                 }, gated, phase);
+                int outWidth = key ? 512 : 256;
+                stripes.collect(s, dst, n, 32 * outWidth, localHeads * outWidth);
             };
             mla.run(mm, a, c, input, chosen, n, q, gate, proj, proj + n * 32 * 512, scores, att,
                     seq().used, project, owners, gated);
@@ -1383,7 +1397,7 @@ struct Engine::Impl {
         // the shared gate/up. Its down projection still runs in expertGate.
         bool fuse = n <= 8 && l.resident > 0 && opts.tp == 1;
         bool mapped = capturingDecode && l.resident < Experts;
-        bool striped = (n == 1 && !l.tensors.empty() && (mapped || l.resident == Experts)) ||
+        bool striped = (n == 1 && !stripes.staged() && !l.tensors.empty() && (mapped || l.resident == Experts)) ||
                        (stripes.mesh && mm.verify && n <= MaxVerifyRows && l.resident == Experts);
         if (mapped && res.moved[0][i]) {
             for (auto &rank : res.moved)
