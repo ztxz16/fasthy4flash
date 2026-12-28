@@ -90,19 +90,27 @@ M=/models/Hy4.1-flash-INT4
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 24,26 --engram mmap --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --gpu --tp 2 --engram mmap --mla native --dfly 0 --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 26,26 --spread --threads 96 --engram mmap --mla native --dfly 0 --suite bench/chat.jsonl
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --tp 2 --cache 26,26 --threads 96 --exchange auto \
   --engram mmap --context 8192 --chunk 4096 --mla native --suite bench/throughput.jsonl
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --pp 2 --gpu --engram mmap --suite bench/chat.jsonl
 CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" --gpu --tp 2 --ep 2 --dp 2 --batch 4 --engram mmap --suite bench/throughput.jsonl
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --gpu --tp 4 --engram mmap --mla native --dfly 0 --suite bench/chat.jsonl
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --tp 4 --cache 15,15,15,15 --spread --threads 96 --engram mmap --mla native --dfly 0 --suite bench/chat.jsonl
 CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite bench/chat.jsonl
 ```
 
 - `--gpu` 要求全部路由专家上卡。与 `--cache`、`--disk` 互斥。Engram 另行选择。
 - `--pp N` 顺序切层，设备间优先 P2P，无法直连时走锁页缓冲。PP 和 TP 互斥。
-- `--tp N` 切分专家 W1 和 W2 的输出行，稠密层与投影保留在主卡。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
+- `--tp N` 切分专家 W1 和 W2 的输出行。需要各工作卡能访问主卡，N 可为 1、2、3、4、6、8。
+- 官方 INT4 在 `--tp 2` 或 `--tp 4` 且 EP 关闭时，还切分目标模型的 Q/KV 展开、注意力门控与输出投影、稠密及共享 FFN、路由专家输出投影和词表。纯 GPU、静态混推和动态交换自动使用同一套分片。BF16 滑窗支持 1 至 8 个会话，双卡每卡负责 32 个头，四卡每卡负责 16 个头。每张卡按会话独立维护所负责头的 KV。各卡 P2P 互通时直接交换激活，其他拓扑经主卡中转。模型保留原始权重精度，矩阵分片和专家放置仍可能改变浮点累加顺序及贪心输出。
+- `--cache` 限制每卡的路由专家和草稿权重。预算外还需预留稠密权重、KV 和工作区。显存紧张时可先减小 `--chunk`、`--context` 或各卡的 `--cache`，并核对启动日志里的 `RANK`、`WEIGHTS`、`HOST` 和 `WORKSPACE`。
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
 双卡混推时，先给主卡留足稠密层、KV 和工作区空间，再用 `--cache` 按卡分配预算。比如官方 INT4 的路由专家共约 71.35 GiB，`--cache 26,26 --dfly 0` 时约 19.35 GiB 留在主存。直连 CLI 启用 DFly2.1 时可改用 `--cache 27.1899603,26 --dfly 4`，为主卡的草稿另加约 1.19 GiB，保持主模型专家分配不变。
+
+四卡显存接近上限时，可以减少主卡的专家分片，把更多行放到工作卡。官方 INT4、双向 P2P、单会话下可从 `--tp 4 --cache 16.85,18.45,18.6,17.8 --spread --context 8192 --chunk 2048 --engram mmap --mla native --dfly 0` 开始试。观察 `WEIGHTS` 的 `host_experts_GiB` 确认剩余主存占用。不同显卡的驱动、图和工作区开销不同，显存不足时继续减小预算。
 
 双卡双向 P2P、AVX2 主机、官方 INT4 及内存中的专家可试 `--tp 2 --ep 2 --exchange auto --chunk 8192 --engram disk --mla native`。主存专家可能在启动时锁页，增加加载时间和不可换出的内存。显存充足时，引擎会在启动时分配跨层复用的专家预取区。设置 `--device-mb` 后沿用固定工作区。
 

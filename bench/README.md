@@ -19,17 +19,22 @@ cmake -DBIN="$BIN" -DMODEL="$M" -DCACHE=44 -DTHREADS=96 \
 "$BIN" "$M" --engram mmap --cache 44 --threads 96 --mla native --dfly 0 --suite bench/agent.jsonl
 ```
 
-## 双卡混推与交换
+## 双卡和四卡混推与交换
 
 启用 `BUILD_TESTING` 并构建 `exchange_test` 后，下面第一条命令使用第 2 号层，分别检查单卡、TP 条带与 EP 整专家。可用官方 INT4、BF16、RadixArk NVFP4 或受支持的 GGUF 检查点。在两卡采用不同预算，连续触发四轮交换。每轮核对 GPU 和 CPU 各槽的权重字节、量化缩放和分片覆盖范围。该测试依赖两张卡和检查点，单独运行。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 build/exchange_test "$M"
+CUDA_VISIBLE_DEVICES=0,1,2,3 build/exchange_test "$M" --tp4
 CUDA_VISIBLE_DEVICES=0,1 cmake -DBIN="$BIN" -DMODEL="$M" -DCACHE=26 -DTHREADS=96 \
   -DMLA=native -DTP_EXCHANGE=ON -P bench/verify.cmake
+CUDA_VISIBLE_DEVICES=0,1,2,3 cmake -DBIN="$BIN" -DMODEL="$M" -DCACHE=15 -DTHREADS=96 \
+  -DMLA=native -DTP=4 -DSPREAD=ON -P bench/verify.cmake
 ```
 
-`TP_EXCHANGE` 使用 `--tp 2 --exchange auto`。可使用官方 INT4、RadixArk NVFP4 或 GGUF 加独立草稿。对 GGUF 可传 `-DDRAFT_MODEL="$DRAFT"`。两卡各用 `CACHE` GiB，草稿预算仅加在主卡上。两次运行从相同放置开始，逐请求比较 `ids`、`expert_hits`、`expert_lookups` 和 `exchanged`。评估内存时分别记录加载峰值、服务期间常驻集和系统文件缓存。
+`exchange_test --tp4` 额外检查主卡不持有路由专家分片、三张工作卡分片宽度不同的情况。
+
+`TP` 可指定 1、2 或 4。各卡的路由专家预算均为 `CACHE` GiB，草稿预算仅加在主卡上。两次运行从相同放置开始，逐请求比较 `ids`。`TP_EXCHANGE=ON` 默认使用双卡，也可显式传 `-DTP=4`。此时启用 `--exchange auto`，额外核对 `expert_hits`、`expert_lookups` 和 `exchanged`，不可同时启用 `SPREAD`。可使用官方 INT4、RadixArk NVFP4 或 GGUF 加独立草稿。对 GGUF 可传 `-DDRAFT_MODEL="$DRAFT"`。评估内存时分别记录加载峰值、服务期间常驻集和系统文件缓存。
 
 ## 单路解码
 
