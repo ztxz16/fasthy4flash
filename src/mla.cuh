@@ -70,13 +70,12 @@ __global__ void projectValues(MatrixView kvb, const B *latent, B *output, ValueG
 }
 // Global KV consists of one normalized 512-vector plus a shared rotary key.
 // The original [32,448,512] KV projection stays in checkpoint order.
-__global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *base, ProjectionReady ready = {}) {
-    int row = blockIdx.y, t = threadIdx.x, pos = c.bind(base, row, 32);
+__device__ inline void packLatentHead(Cache c, const B *k, const B *kva, B *q, int pos, int head) {
+    int row = blockIdx.y, t = threadIdx.x % 64;
     int phase = c.rotary(pos, t);
-    B *x = q + (row * 32 + blockIdx.x) * 256 + 192;
-    ready.wait();
+    B *x = q + (row * 32 + head) * 256 + 192;
     B v = rope(x, t, phase, 1e7f);
-    if (!blockIdx.x) {
+    if (!head) {
         B *dst = c.write(pos, 32);
         Vec value = vec(k + row * 512 + t * 8);
         if (c.units == LatentFP8)
@@ -87,6 +86,11 @@ __global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *b
     }
     __syncthreads();
     x[t] = v;
+}
+__global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *base, ProjectionReady ready = {}) {
+    int pos = c.bind(base, blockIdx.y, 32);
+    ready.wait();
+    packLatentHead(c, k, kva, q, pos, blockIdx.x);
 }
 __global__ void mlaGate(B *output, const B *gate, const float *lse, const float *sink) {
     int h = blockIdx.x, i = h * 256 + threadIdx.x;
@@ -148,6 +152,7 @@ struct MlaPlan {
 #endif
 
 struct MlaWorkspace {
+    static constexpr int SplitFloatsPerRow = MlaDecodeSplits * 32 * (512 + 2);
     NativeMla native{};
     float *split = nullptr;
 #ifdef HY4_FLASHINFER
@@ -159,7 +164,7 @@ struct MlaWorkspace {
     template <class Pool> void init(Pool &r, [[maybe_unused]] int n, Mla backend, bool fp8) {
         if (backend == Mla::Native) {
             native = initNativeMla(r.device, fp8);
-            split = r.template allocate<float>(MaxVerifyRows * MlaDecodeSplits * 32 * 514);
+            split = r.template allocate<float>(MaxVerifyRows * SplitFloatsPerRow);
             return;
         }
 #ifdef HY4_FLASHINFER

@@ -191,8 +191,8 @@ __device__ inline bool beginAttention(const StripeBarrier &ready, MatrixView gat
 }
 // Global attention consumes Q on the owner before absorption. The
 // coordinator keeps the full Q stride, while workers use a local stripe.
-template <int N>
-__global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeBarrier ready) {
+template <int N, bool Indexed>
+__global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeBarrier ready, Op index) {
     if (!beginAttention(ready, gate.mat))
         return;
     int row = (blockIdx.x - ready.blocks) * 8 + threadIdx.x / 32;
@@ -202,7 +202,12 @@ __global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeB
         row -= q.mat.n;
     o.mat.k = query ? 1024 : Hidden;
     float values[N]{};
-    dotRows<N, true>(o.mat, row, o.x, n, values);
+    if (Indexed && !query && row >= gate.mat.n) {
+        row -= gate.mat.n;
+        o = index;
+        dotRows<N, false>(o.mat, row, o.x, n, values);
+    } else
+        dotRows<N, true>(o.mat, row, o.x, n, values);
     if (!(threadIdx.x % 32)) {
 #pragma unroll
         for (int j = 0; j < N; ++j)
@@ -270,10 +275,13 @@ __global__ void windowRows(int n, Cache cache, const int *base, const B *kva, Op
                                                  : b(values[j]);
     }
 }
-void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready) {
-    int blocks = (q.mat.n + gate.mat.n) / 8 + ready.blocks;
+void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index) {
+    int blocks = (q.mat.n + gate.mat.n + index.mat.n) / 8 + ready.blocks;
     forRows(n, [&](auto rows) {
-        latentRows<decltype(rows)::value><<<blocks, 256, 0, s>>>(n, q, gate, ready);
+        if (index.mat.n)
+            latentRows<decltype(rows)::value, true><<<blocks, 256, 0, s>>>(n, q, gate, ready, index);
+        else
+            latentRows<decltype(rows)::value, false><<<blocks, 256, 0, s>>>(n, q, gate, ready, index);
     });
 }
 void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B *kva, Op q, Op gate,

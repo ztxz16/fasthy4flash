@@ -165,6 +165,9 @@ void checkKV() {
         require(std::sqrt(err / ref) < (bits == 8 ? 0.04 : 0.13), "KV roundtrip error too large");
     }
 }
+__global__ void publishTestGroup(int start, Index ix, Cache c, const B *keys) {
+    publishIndexKeys(start + blockIdx.y, ix, c, keys);
+}
 void checkIndexRing() {
     constexpr int n = 32, chunk = 9, rows = Cache::poolRows(chunk);
     static_assert(rows == 12);
@@ -203,6 +206,66 @@ void checkIndexRing() {
     run(c, 15, chunk);
     run(c, 24, 8);
     require(std::equal(ref.ptr, ref.ptr + n / 4 * 128, actual.ptr), "Index ring lost a partial group");
+    std::fill_n(actual.ptr, n / 4 * 128, encodeB(0));
+    std::fill_n(ring.ptr, rows * 128, encodeB(0));
+    auto publish = [&](int start, int count) {
+        publishTestGroup<<<dim3(1, count), 128>>>(start, ix, c, input.ptr + start * 128);
+        GPU(cudaDeviceSynchronize());
+    };
+    publish(0, 3);
+    publish(3, 8);
+    publish(11, 5);
+    publish(16, 7);
+    publish(15, 8);
+    publish(23, 1);
+    publish(24, 8);
+    require(std::equal(ref.ptr, ref.ptr + n / 4 * 128, actual.ptr), "Fused index update changed a group");
+}
+void checkWindowInput() {
+    constexpr int tail = Hidden + 1024 + 512, words = tail + 576;
+    Buffer<B> w(1600 * Hidden), x(Hidden), normWeights(1536);
+    Buffer<B> q(1024), raw(576), k(512), pe(64), packet(words);
+    Buffer<B> refQ(1024), refRaw(576), refK(512), refPe(64);
+    Buffer<unsigned> counts(2);
+    Buffer<int> pos(1);
+    std::mt19937 rng(420);
+    auto fill = [&](B *p, int n) {
+        for (int i = 0; i < n; ++i)
+            p[i] = encodeB((int(rng() % 257) - 128) / 256.f);
+    };
+    fill(w.ptr, 1600 * Hidden);
+    fill(normWeights.ptr, 1536);
+    Attn a{};
+    a.qa = {w.ptr, nullptr, 1024, Hidden};
+    a.kva = {w.ptr + 1024 * Hidden, nullptr, 576, Hidden};
+    a.qnorm = normWeights.ptr;
+    a.knorm = normWeights.ptr + 1024;
+    Cache c{}, ref{};
+    c.capacity = ref.capacity = 1;
+    c.pe = pe.ptr;
+    ref.pe = refPe.ptr;
+    AttentionPeers peers{};
+    peers.rows.dst[0] = packet.ptr;
+    peers.hidden = x.ptr;
+    counts[0] = counts[1] = 0;
+    Matmul mm{nullptr, nullptr, nullptr, true};
+    for (int start : {0, 512, 2049}) {
+        pos[0] = start;
+        fill(x.ptr, Hidden);
+        mm.run(1, {a.qa, x.ptr, refQ.ptr}, {a.kva, x.ptr, refRaw.ptr});
+        latentNormalize<<<2, 256>>>(pos.ptr, ref, a, refQ.ptr, refRaw.ptr, refK.ptr, 64);
+        latentNormalize<true, true><<<AttentionPeers::Blocks + AttentionPeers::Extra, 256>>>(
+            pos.ptr, c, a, q.ptr, raw.ptr, k.ptr, 64, peers, counts.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(!counts[0] && !counts[1], "Window input counters did not reset");
+        require(std::equal(refQ.ptr, refQ.ptr + 1024, q.ptr) && std::equal(refK.ptr, refK.ptr + 512, k.ptr) &&
+                    std::equal(refPe.ptr, refPe.ptr + 64, pe.ptr), "Fused window normalization changed");
+        require(std::equal(x.ptr, x.ptr + Hidden, packet.ptr) &&
+                    std::equal(refQ.ptr, refQ.ptr + 1024, packet.ptr + Hidden) &&
+                    std::equal(refK.ptr, refK.ptr + 512, packet.ptr + Hidden + 1024) &&
+                    std::equal(refRaw.ptr + 512, refRaw.ptr + 576, packet.ptr + tail + 512),
+                "Window peer input or positional key changed");
+    }
 }
 void checkWindowProjection() {
     // Compare the fused write with projection + packKV across a wrap.
@@ -213,7 +276,7 @@ void checkWindowProjection() {
     Buffer<B> scale(width * (1024 + Hidden) / (128 * 128)), wk(entry * 512);
     Buffer<B> x(rows * Hidden), qa(rows * 1024), key(rows * 512), kva(rows * 576);
     Buffer<B> q(rows * width), gate(rows * width), refQ(rows * width), refGate(rows * width);
-    Buffer<B> latent(rows * width * 2);
+    Buffer<B> latent(rows * width * 2), index(rows * 128), refIndex(rows * 128);
     Buffer<B> expanded(rows * entry), kv(cap * entry), pe(cap * 64), refKV(cap * entry), refPE(cap * 64);
     Buffer<int> base(1);
     std::mt19937 rng(616);
@@ -235,14 +298,16 @@ void checkWindowProjection() {
     MatrixView qb{weights.ptr, scale.ptr, width, 1024};
     MatrixView g{weights.ptr + width * 1024, scale.ptr + width * 1024 / (128 * 128), width, Hidden};
     MatrixView kb{wk.ptr, nullptr, entry, 512};
+    MatrixView ib{wk.ptr, nullptr, 128, 1024};
     Matmul mm{nullptr, nullptr, nullptr, true};
     base[0] = cap * 97 - 3;
-    for (int n : {8, 2, 7, 3, 6, 4, 5}) {
+    for (int n : {8, 2, 7, 3, 6, 4, 5, 1}) {
         fill(x.ptr, n * Hidden);
         fill(qa.ptr, n * 1024);
         fill(key.ptr, n * 512);
         fill(kva.ptr, n * 576);
-        mm.run(n, {qb, qa.ptr, refQ.ptr}, {g, x.ptr, refGate.ptr}, {kb, key.ptr, expanded.ptr});
+        mm.run(n, {qb, qa.ptr, refQ.ptr}, {g, x.ptr, refGate.ptr}, {kb, key.ptr, expanded.ptr},
+               {ib, qa.ptr, refIndex.ptr});
         projectLatent(nullptr, n, {qb, qa.ptr, latent.ptr, 2 * width}, {g, x.ptr, gate.ptr},
                       {{}, 0, 0, 2});
         GPU(cudaDeviceSynchronize());
@@ -250,6 +315,10 @@ void checkWindowProjection() {
             require(std::equal(refQ.ptr + j * width, refQ.ptr + (j + 1) * width, latent.ptr + j * 2 * width),
                     "Latent query changed");
         require(std::equal(refGate.ptr, refGate.ptr + n * width, gate.ptr), "Latent gate changed");
+        projectLatent(nullptr, n, {qb, qa.ptr, latent.ptr, 2 * width}, {g, x.ptr, gate.ptr},
+                      {{}, 0, 0, 2}, {ib, qa.ptr, index.ptr});
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(refIndex.ptr, refIndex.ptr + n * 128, index.ptr), "Index query changed");
         packKV<<<dim3(heads, n), 64>>>(ref, expanded.ptr, kva.ptr, refQ.ptr, base.ptr, heads, 0, true);
         projectWindow(nullptr, n, c, base.ptr, kva.ptr, {qb, qa.ptr, q.ptr}, {g, x.ptr, gate.ptr}, kb, key.ptr);
         GPU(cudaDeviceSynchronize());
@@ -515,6 +584,7 @@ void testAttention() {
     checkLatentSpill();
     checkKV();
     checkIndexRing();
+    checkWindowInput();
     checkWindowProjection();
     checkSlidingRing();
     checkAttention<64, 528>(1000);

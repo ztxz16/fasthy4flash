@@ -42,7 +42,7 @@ void projectHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits)
 void projectDraftGate(cudaStream_t s, int n, MatrixView gate, MatrixView up, const B *x, B *out);
 struct Cache;
 void projectPeer(cudaStream_t s, int n, Op op, StripeBarrier ready);
-void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready);
+void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index = {});
 void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B *kva, Op q, Op gate,
                    MatrixView kv, const B *key, StripeBarrier ready = {});
 } // namespace hy

@@ -24,37 +24,63 @@ struct SlidingState {
 };
 struct AttentionPeers {
     static constexpr int Blocks = 2 + (Hidden + 2047) / 2048;
+    static constexpr int QueryTiles = 1024 / 8, KeyTiles = 576 / 8;
+    static constexpr int Extra = QueryTiles + KeyTiles - 2;
     PeerRows rows;
     SlidingState *state[3]{};
     const B *hidden = nullptr;
 };
-// Decode writes the expanded KV directly to the ring. The query and key
-// rotations operate on adjacent pairs, so no transposed staging is needed.
-template <bool Publish = false>
-__global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, const B *kv, B *k, int heads,
-                                AttentionPeers peers = {}) {
+// For a single sliding row, the last projection tile of each matrix
+// normalizes and publishes just that latent. No CTA waits for another
+// to be scheduled. The counters are zero on entry and reset on exit.
+template <bool Publish = false, bool Project = false>
+__global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, B *kv, B *k, int heads,
+                                AttentionPeers peers = {}, unsigned *counts = nullptr) {
+    static_assert(!Project || Publish);
     int token = blockIdx.y, rows = gridDim.y;
     q += token * 1024;
     kv += token * 576;
     k += token * 512;
+    int block = blockIdx.x;
+    if constexpr (Project) {
+        constexpr int tiles = AttentionPeers::QueryTiles + AttentionPeers::KeyTiles;
+        if (block < tiles) {
+            bool key = block >= AttentionPeers::QueryTiles;
+            int row = (block - (key ? AttentionPeers::QueryTiles : 0)) * 8 + threadIdx.x / 32;
+            auto mat = key ? a.kva : a.qa;
+            float v = dotRow<false, Hidden>(mat, peers.hidden, row);
+            if (!(threadIdx.x % 32))
+                (key ? kv : q)[row] = b(v);
+            __syncthreads();
+            bool last = false;
+            if (!threadIdx.x) {
+                cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(counts[int(key)]);
+                last = count.fetch_add(1, cuda::memory_order_acq_rel) ==
+                       (key ? AttentionPeers::KeyTiles : AttentionPeers::QueryTiles) - 1;
+                if (last)
+                    count.store(0, cuda::memory_order_relaxed);
+            }
+            if (!__syncthreads_or(last))
+                return;
+            block = int(key);
+        } else
+            block -= AttentionPeers::Extra;
+    }
     if constexpr (Publish) {
-        if (blockIdx.x >= AttentionPeers::Blocks) {
-            prefetchTile(a.gate.w, AttentionPeers::Blocks);
+        if (block >= AttentionPeers::Blocks) {
+            prefetchTile(a.gate.w, AttentionPeers::Blocks + (Project ? AttentionPeers::Extra : 0));
             return;
         }
         // Send hidden rows concurrently with the two RMS reductions. The
         // global latent path only needs hidden and normalized Q on peers.
-        if (blockIdx.x >= 2) {
-            int i = (blockIdx.x - 2) * blockDim.x + threadIdx.x;
+        if (block >= 2) {
+            int i = (block - 2) * blockDim.x + threadIdx.x;
             if (i < Hidden / 8) {
                 int index = token * (Hidden / 8) + i;
                 peers.rows.store(index, vec(peers.hidden + 8 * index));
             }
             int localHeads = peers.state[1] ? 16 : 32;
             if (heads == 64 && i < localHeads) {
-                if (i < 8)
-                    peers.rows.store((rows * (Hidden + 1024 + 512) + token * 576 + 512) / 8 + i,
-                                     vec(kv + 512 + i * 8));
                 if (token)
                     return;
 #pragma unroll
@@ -71,24 +97,28 @@ __global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, cons
             return;
         }
     }
-    int n = blockIdx.x ? 512 : 1024;
-    const B *x = blockIdx.x ? kv : q;
-    B *y = blockIdx.x ? k : q;
-    const B *w = blockIdx.x ? a.knorm : a.qnorm;
+    int n = block ? 512 : 1024;
+    const B *x = block ? kv : q;
+    B *y = block ? k : q;
+    const B *w = block ? a.knorm : a.qnorm;
     float r = rms(x, n);
     for (int i = threadIdx.x; i < n; i += blockDim.x)
         y[i] = norm(x[i], r, w[i]);
     if constexpr (Publish) {
-        if (!blockIdx.x || heads == 64) {
+        if (block && heads == 64 && threadIdx.x < 8) {
+            int tail = rows * (Hidden + 1024 + 512) + token * 576 + 512;
+            peers.rows.store(tail / 8 + threadIdx.x, vec(kv + 512 + threadIdx.x * 8));
+        }
+        if (!block || heads == 64) {
             __syncthreads();
-            int start = rows * (Hidden + (blockIdx.x ? 1024 : 0)) + token * n;
+            int start = rows * (Hidden + (block ? 1024 : 0)) + token * n;
             if (threadIdx.x < n / 8)
                 peers.rows.store(start / 8 + threadIdx.x, vec(y + threadIdx.x * 8));
         }
         if (heads == 32 || rows > 1 || cache.rows)
             return; // packLatent or packKV owns the rotary key.
     }
-    if (blockIdx.x && threadIdx.x < 64)
+    if (block && threadIdx.x < 64)
         cache.pe[(*base % cache.capacity) * 64 + threadIdx.x] =
             rope(kv + 512, threadIdx.x, cache.rotary(*base, threadIdx.x), heads == 32 ? 1e7f : 1e4f);
 }
@@ -219,6 +249,31 @@ __device__ inline void publishPool(int pos, Index ix, Cache cache) {
     cache.groups[(pos / 4) * 128 + i] =
         i < 64 ? pooled[i] : rope(pooled + 64, i - 64, cache.rotary(pos - 3, i - 64), 1e7f);
 }
+// A decode block has at most eight consecutive rows from one request.
+// The final new row in each four-key group owns its update. Older rows
+// are already in the ring, including the prefix of a rewound group.
+__device__ inline void publishIndexKeys(int pos, Index ix, Cache cache, const B *key) {
+    int row = blockIdx.y;
+    if (pos % 4 != 3 && row + 1 != gridDim.y)
+        return;
+    for (int i = min(row, pos % 4); i >= 0; --i) {
+        const B *x = key + (row - i) * 128;
+        int t = threadIdx.x;
+        float r = rms(x, 128);
+        cache.unpooled(pos - i)[t] = norm(x[t], r, ix.gamma[t]);
+    }
+    __syncthreads();
+    publishPool(pos, ix, cache);
+}
+__device__ inline void rotateIndexQuery(int pos, Cache cache, B *query, int head) {
+    int t = threadIdx.x;
+    if (t < 64) {
+        B *q = query + blockIdx.y * 2048 + head * 128 + 64;
+        B v = rope(q, t, cache.rotary(pos, t), 1e7f);
+        __syncwarp();
+        q[t] = v;
+    }
+}
 template <bool Incremental = false>
 __global__ void indexNormalize(const int *base, Index ix, const B *key, B *query, Cache cache) {
     int pos = cache.bind(base, blockIdx.y, 32), t = threadIdx.x;
@@ -230,12 +285,8 @@ __global__ void indexNormalize(const int *base, Index ix, const B *key, B *query
             __syncthreads();
             publishPool(pos, ix, cache);
         }
-    } else if (t < 64) {
-        B *q = query + blockIdx.y * 2048 + (blockIdx.x - 1) * 128 + 64;
-        B v = rope(q, t, cache.rotary(pos, t), 1e7f);
-        __syncwarp();
-        q[t] = v;
-    }
+    } else
+        rotateIndexQuery(pos, cache, query, blockIdx.x - 1);
 }
 __global__ void poolKeys(const int *base, Index ix, Cache cache) {
     int pos = cache.bind(base, blockIdx.x, 32);

@@ -15,6 +15,19 @@
 
 namespace hy {
 namespace {
+// Independent CTA roles publish MLA and index data in one pass. Only
+// the rotary attention heads depend on completion of the TP projections.
+__global__ void publishLatent(Cache c, const int *base, const B *k, const B *kva, B *q,
+                              ProjectionReady ready, Index ix, const B *keys, B *queries) {
+    int pos = c.bind(base, blockIdx.y, 32);
+    if (blockIdx.x < 16) {
+        ready.wait();
+        packLatentHead(c, k, kva, q, pos, blockIdx.x * 2 + threadIdx.x / 64);
+    } else if (blockIdx.x == 16)
+        publishIndexKeys(pos, ix, c, keys);
+    else
+        rotateIndexQuery(pos, c, queries, blockIdx.x - 17);
+}
 // cudaMemcpyPeerAsync cannot be captured on some driver versions. Use the
 // peer mapping directly and keep each stage's graph local to its device.
 __global__ void copyStreams(B *dst, const B *src) {
@@ -370,8 +383,8 @@ struct Engine::Impl {
         kv = q + n * headSize;
         gate = kv + n * kvSize;
         att = gate + n * headSize;
-        // Global MLA uses 32 query heads and never expands KV. Selection
-        // completes before either latent projection touches this region.
+        // Non-fused MLA selects before writing the absorbed queries.
+        // The fused decoder moves index scores into the idle MLA workspace.
         constexpr size_t mlaHeads = 32 * 256;
         if (o.mla != Mla::Off && size_t(groups) * sizeof(float) <= (headSize - mlaHeads + kvSize) * sizeof(B))
             groupScores = reinterpret_cast<float *>(q + n * mlaHeads);
@@ -607,9 +620,12 @@ struct Engine::Impl {
             ix.weight = {};
         }
         bool absorbed = heads == 32 && opts.mla != Mla::Off;
-        // Index selection borrows the absorbed-query region. Delay this
-        // projection until after selection whenever it is active.
-        bool earlyKey = absorbed && !l.tensors.empty() && !indexQueries &&
+        // The absorbed queries must survive sparse selection. In a TP
+        // decode graph, index scores can use the native split-K buffer
+        // until the attention kernel takes it over on the same stream.
+        bool indexed = indexQueries && stripes.ticket && mla.split && !mm.legacy && !ix.query.scale &&
+                       groups <= MlaWorkspace::SplitFloatsPerRow;
+        bool earlyKey = absorbed && !l.tensors.empty() && (!indexQueries || indexed) &&
                         (n == 1 || (mm.verify && n <= MaxVerifyRows));
         bool gated = earlyKey && stripes.mesh && mla.split;
         // The worker's mid buffer holds the local gate beyond its Q
@@ -624,10 +640,16 @@ struct Engine::Impl {
         };
         if (c.cold)
             spill<<<dim3(absorbed ? 1 : 7, n), 256, 0, s>>>(c, input);
-        mm.run(n, {a.qa, x, qa}, {a.kva, x, kva}, {ix.key, x, keys}, {ix.weight, x, weights});
+        // mixCounts belongs to the same stream. The residual only uses
+        // it for multi-row verification, and resets it before returning.
+        bool projectWindowInput = distributed && n == 1 && !batching && stripes.mesh && stripes.ticket &&
+                                  !mm.legacy && !a.qa.scale && !a.kva.scale;
+        if (!projectWindowInput)
+            mm.run(n, {a.qa, x, qa}, {a.kva, x, kva}, {ix.key, x, keys}, {ix.weight, x, weights});
         // The short graph still builds index groups for a later switch
         // to sparse decoding. No consumer needs them in this layer yet.
-        bool poolAside = (n == 1 || batching) && stripes.ticket && !indexQueries && c.groups;
+        bool publishIndex = gated && stripes.ticket && !batching && c.groups && (indexQueries || n > 1);
+        bool poolAside = !publishIndex && (n == 1 || batching) && stripes.ticket && !indexQueries && c.groups;
         if (poolAside) {
             GPU(cudaEventRecord(res.ready, s));
             GPU(cudaStreamWaitEvent(res.side, res.ready));
@@ -638,8 +660,12 @@ struct Engine::Impl {
         bool publish = stripes.mesh && (n == 1 || (mm.verify && n <= MaxVerifyRows)) && (absorbed || distributed);
         if (publish) {
             int blocks = AttentionPeers::Blocks + stripes.prefetchBlocks(a.gate, 256, n, 3 << 20);
-            latentNormalize<true><<<dim3(blocks, n), 256, 0, s>>>(
-                input, c, a, qa, kva, k, heads, stripes.attentionPeers(x));
+            if (projectWindowInput)
+                latentNormalize<true, true><<<blocks + AttentionPeers::Extra, 256, 0, s>>>(
+                    input, c, a, qa, kva, k, heads, stripes.attentionPeers(x), mixCounts);
+            else
+                latentNormalize<true><<<dim3(blocks, n), 256, 0, s>>>(
+                    input, c, a, qa, kva, k, heads, stripes.attentionPeers(x));
         } else if (direct)
             latentNormalize<<<2, 256, 0, s>>>(input, c, a, qa, kva, k, heads);
         else
@@ -680,11 +706,13 @@ struct Engine::Impl {
                 int start = rank * w.qb.n;
                 Op queryOp{w.qb, latent, part, rank ? stripe : full};
                 Op gateOp{w.gate, src, localGate(rank), gated ? stripe : full};
+                Op index{query, latent, queries};
                 if (latentTicket)
                     projectLatent(local.stream, n, queryOp, gateOp,
-                                  {stripes.link, rank, latentTicket, rank ? stripes.prefetchBlocks(w.gate, 256) : 0});
+                                  {stripes.link, rank, latentTicket, rank ? stripes.prefetchBlocks(w.gate, 256) : 0},
+                                  index);
                 else
-                    local.run(n, queryOp, gateOp);
+                    local.run(n, queryOp, gateOp, index);
                 absorbHeads<<<dim3(16, localHeads, n), 32, 0, local.stream>>>(
                     w.kvb, part, q + start, q + n * full + start * 2, rank ? localHeads : 32);
             } else if (direct) {
@@ -728,10 +756,14 @@ struct Engine::Impl {
             ProjectionReady ready{};
             if (fuseValues)
                 ready = {stripes.link.inbox[0], stripes.ticket, unsigned(stripes.ranks.size())};
-            packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input, ready);
+            if (publishIndex)
+                publishLatent<<<dim3(indexQueries ? 33 : 17, n), 128, 0, s>>>(
+                    c, input, k, kva, q, ready, ix, keys, queries);
+            else
+                packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input, ready);
         } else if (heads != 64 || n <= rewindRows)
             packKV<<<dim3(heads, n), 64, 0, s>>>(c, kv, kva, q, input, heads);
-        if (c.groups && !poolAside) {
+        if (c.groups && !poolAside && !publishIndex) {
             dim3 normalize(indexQueries ? 17 : 1, n);
             if (n == 1 || batching)
                 indexNormalize<true><<<normalize, 128, 0, s>>>(input, ix, keys, queries, c);
@@ -739,11 +771,10 @@ struct Engine::Impl {
                 indexNormalize<<<normalize, 128, 0, s>>>(input, ix, keys, queries, c);
                 poolKeys<<<n, 128, 0, s>>>(input, ix, c);
             }
-            if (indexQueries) {
-                selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
-                            groupScores, groups, att, chosen);
-            }
         }
+        if (c.groups && indexQueries)
+            selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
+                        earlyKey ? mla.split : groupScores, groups, att, chosen);
         cold.stage(mm, c, input, chosen, n, verifying ? -1 : seq().highWater);
         bool tile = opts.fastPrefill && n >= 32 && (heads == 64 || seq().used + n <= 2048);
         auto launch = [&](int rank, cudaStream_t stream) {
