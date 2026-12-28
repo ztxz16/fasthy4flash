@@ -3,15 +3,11 @@
 #include <cub/block/block_scan.cuh>
 
 namespace hy {
-// A decode batch has very few CTAs. Sort 2048 scores on the first
-// pass and retain the leading 512 across successive stable merges.
+// Sort 1024 or 2048 scores per CTA. Keep the leading 512 across
+// successive stable merges, then reserve the last slot for this group.
 template <int N>
-__global__ void selectGroups(const int *base, const float *scores, int stride, int *chosen,
-                             const Placement *rows = nullptr, const GroupList *list = nullptr) {
-    int pos = rows ? rows[blockIdx.x].position : *base + blockIdx.x;
-    if (pos < 2048)
-        return;
-    int own = pos / 4;
+__device__ inline void rankGroups(int own, const float *scores, int stride, int *chosen,
+                                  const GroupList *list) {
     int count = list ? list[blockIdx.x].count : own;
     chosen += blockIdx.x * 512;
     scores += size_t(blockIdx.x) * stride;
@@ -40,6 +36,18 @@ __global__ void selectGroups(const int *base, const float *scores, int stride, i
             else
                 chosen[k] = count < own ? list[blockIdx.x].id[ids[j]] : ids[j];
         }
+}
+template <int N>
+__global__ void selectGroups(const int *base, const float *scores, int stride, int *chosen,
+                             const Placement *rows, const GroupList *list) {
+    int pos = rows ? rows[blockIdx.x].position : *base + blockIdx.x;
+    if (pos < 2048)
+        return;
+    int own = pos / 4;
+    if (N == 8 && own <= 1024)
+        rankGroups<4>(own, scores, stride, chosen, list);
+    else
+        rankGroups<N>(own, scores, stride, chosen, list);
 }
 __device__ inline float indexNorm(const B *p) {
     float s = 0;

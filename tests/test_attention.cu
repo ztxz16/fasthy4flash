@@ -223,10 +223,11 @@ void checkIndexRing() {
 }
 void checkWindowInput() {
     constexpr int tail = Hidden + 1024 + 512, words = tail + 576;
-    Buffer<B> w(1600 * Hidden), x(Hidden), normWeights(1536);
-    Buffer<B> q(1024), raw(576), k(512), pe(64), packet(words);
-    Buffer<B> refQ(1024), refRaw(576), refK(512), refPe(64);
-    Buffer<unsigned> counts(2);
+    constexpr int rows = MaxVerifyRows;
+    Buffer<B> w(1600 * Hidden), x(rows * Hidden), normWeights(1536);
+    Buffer<B> q(rows * 1024), raw(rows * 576), k(rows * 512), pe(64), packet(rows * words);
+    Buffer<B> refQ(rows * 1024), refRaw(rows * 576), refK(rows * 512), refPe(64);
+    Buffer<unsigned> counts(2 * rows);
     Buffer<int> pos(1);
     std::mt19937 rng(420);
     auto fill = [&](B *p, int n) {
@@ -247,7 +248,7 @@ void checkWindowInput() {
     AttentionPeers peers{};
     peers.rows.dst[0] = packet.ptr;
     peers.hidden = x.ptr;
-    counts[0] = counts[1] = 0;
+    std::fill_n(counts.ptr, 2 * rows, 0);
     Matmul mm{nullptr, nullptr, nullptr, true};
     for (int start : {0, 512, 2049}) {
         pos[0] = start;
@@ -266,6 +267,48 @@ void checkWindowInput() {
                     std::equal(refRaw.ptr + 512, refRaw.ptr + 576, packet.ptr + tail + 512),
                 "Window peer input or positional key changed");
     }
+    for (int n : {8, 2, 7, 3, 6, 4, 5}) {
+        fill(x.ptr, n * Hidden);
+        mm.run(n, {a.qa, x.ptr, refQ.ptr}, {a.kva, x.ptr, refRaw.ptr});
+        normQK<<<dim3(n, 2), 256>>>(a, refQ.ptr, refRaw.ptr, refK.ptr);
+        latentNormalize<true, true><<<dim3(AttentionPeers::Blocks + AttentionPeers::Extra, n), 256>>>(
+            pos.ptr, c, a, q.ptr, raw.ptr, k.ptr, 64, peers, counts.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::all_of(counts.ptr, counts.ptr + 2 * rows, [](unsigned v) { return !v; }),
+                "Window tile count leaked across verification rows");
+        require(std::equal(refQ.ptr, refQ.ptr + n * 1024, q.ptr) && std::equal(refK.ptr, refK.ptr + n * 512, k.ptr),
+                "Verification changed a normalized input");
+        require(std::equal(x.ptr, x.ptr + n * Hidden, packet.ptr) &&
+                    std::equal(refQ.ptr, refQ.ptr + n * 1024, packet.ptr + n * Hidden) &&
+                    std::equal(refK.ptr, refK.ptr + n * 512, packet.ptr + n * (Hidden + 1024)),
+                "Verification peer inputs changed");
+        for (int r = 0; r < n; ++r) {
+            auto src = refRaw.ptr + r * 576 + 512;
+            require(std::equal(src, src + 64, packet.ptr + n * tail + r * 576 + 512),
+                    "Verification peer positional key changed");
+        }
+    }
+}
+// Force early, interleaved, and late consumer arrivals without relying
+// on which order the GPU happens to schedule the projection CTAs.
+__global__ void checkHandoff(unsigned *counter, unsigned *visits) {
+    for (int early : {16, 5, 0}) {
+        for (int i = 0; i < 48; ++i) {
+            bool producer = i >= early && i < early + 32;
+            auto jobs = handoff(*counter, producer, 32, 16);
+            if (threadIdx.x == 0)
+                for (int j = jobs.first; j < jobs.end; ++j)
+                    ++visits[j];
+        }
+        visits += 16;
+    }
+}
+__global__ void rotateTestQuery(const int *base, B *index) {
+    int t = threadIdx.x;
+    B *x = index + blockIdx.x * 128 + 64;
+    B v = rope(x, t, *base + blockIdx.x, 1e7f);
+    __syncthreads();
+    x[t] = v;
 }
 void checkWindowProjection() {
     // Compare the fused write with projection + packKV across a wrap.
@@ -277,6 +320,18 @@ void checkWindowProjection() {
     Buffer<B> x(rows * Hidden), qa(rows * 1024), key(rows * 512), kva(rows * 576);
     Buffer<B> q(rows * width), gate(rows * width), refQ(rows * width), refGate(rows * width);
     Buffer<B> latent(rows * width * 2), index(rows * 128), refIndex(rows * 128);
+    Buffer<B> rotary(rows * 32 * 256), absorbed(rows * 32 * 512);
+    Buffer<StripeFlags> flags(1);
+    GPU(cudaMemset(flags.ptr, 0, sizeof(StripeFlags)));
+    Buffer<unsigned> visits(3 * 16);
+    GPU(cudaMemset(visits.ptr, 0, 3 * 16 * sizeof(unsigned)));
+    checkHandoff<<<1, 256>>>(flags.ptr->absorb, visits.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(!flags[0].absorb[0] && std::all_of(visits.ptr, visits.ptr + 3 * 16, [](unsigned v) { return v == 1; }),
+            "Tile handoff lost or repeated a consumer");
+    StripeBarrier ready{};
+    ready.link.inbox[0] = flags.ptr;
+    ready.blocks = 2;
     Buffer<B> expanded(rows * entry), kv(cap * entry), pe(cap * 64), refKV(cap * entry), refPE(cap * 64);
     Buffer<int> base(1);
     std::mt19937 rng(616);
@@ -315,10 +370,29 @@ void checkWindowProjection() {
             require(std::equal(refQ.ptr + j * width, refQ.ptr + (j + 1) * width, latent.ptr + j * 2 * width),
                     "Latent query changed");
         require(std::equal(refGate.ptr, refGate.ptr + n * width, gate.ptr), "Latent gate changed");
+        GPU(cudaMemset(absorbed.ptr, 0xff, rows * 32 * 512 * sizeof(B)));
+        GPU(cudaMemset(rotary.ptr, 0xff, rows * 32 * 256 * sizeof(B)));
+        rotateTestQuery<<<n, 64>>>(base.ptr, refIndex.ptr);
         projectLatent(nullptr, n, {qb, qa.ptr, latent.ptr, 2 * width}, {g, x.ptr, gate.ptr},
-                      {{}, 0, 0, 2}, {ib, qa.ptr, index.ptr});
+                      ready, {ib, qa.ptr, index.ptr}, {kb, rotary.ptr, absorbed.ptr, base.ptr});
         GPU(cudaDeviceSynchronize());
         require(std::equal(refIndex.ptr, refIndex.ptr + n * 128, index.ptr), "Index query changed");
+        for (int h = 0; h < heads; ++h) {
+            require(!flags[0].absorb[h], "Absorption counter did not reset");
+            for (int r = 0; r < n; ++r) {
+                auto src = refQ.ptr + r * width + h * 256;
+                auto dst = rotary.ptr + (r * 32 + h) * 256;
+                require(dst[191] == 0xffff && std::equal(src + 192, src + 256, dst + 192),
+                        "Absorption changed rotary columns");
+                for (int col = 0; col < 512; ++col) {
+                    float v = 0;
+                    for (int j = 0; j < 192; ++j)
+                        v = std::fma(readB(wk[(h * 448 + j) * 512 + col]), readB(src[j]), v);
+                    require(absorbed[(r * 32 + h) * 512 + col] == encodeB(v), "Absorbed query changed");
+                }
+                require(absorbed[(r * 32 + heads) * 512] == 0xffff, "Absorption crossed its head stripe");
+            }
+        }
         packKV<<<dim3(heads, n), 64>>>(ref, expanded.ptr, kva.ptr, refQ.ptr, base.ptr, heads, 0, true);
         projectWindow(nullptr, n, c, base.ptr, kva.ptr, {qb, qa.ptr, q.ptr}, {g, x.ptr, gate.ptr}, kb, key.ptr);
         GPU(cudaDeviceSynchronize());

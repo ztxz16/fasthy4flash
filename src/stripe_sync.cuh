@@ -2,16 +2,53 @@
 #include <cuda/atomic>
 
 namespace hy {
+// One counter per reduction. Publish the entire CTA's stores before
+// electing the last producer, then recycle the counter on this stream.
+__device__ inline bool lastTile(unsigned &counter, unsigned tiles) {
+    __syncthreads();
+    bool last = false;
+    if (!threadIdx.x) {
+        cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(counter);
+        last = count.fetch_add(1, cuda::memory_order_acq_rel) == tiles - 1;
+        if (last)
+            count.store(0, cuda::memory_order_relaxed);
+    }
+    return __syncthreads_or(last);
+}
+// A late producer inherits any consumers that arrived before the last
+// tile. Subsequent consumers claim one job each. No CTA spins waiting
+// for another CTA to be scheduled. The low byte counts producers
+// (32 per head), the remaining bits count consumer arrivals (at most 16).
+struct TileRange {
+    int first, end;
+};
+__device__ inline TileRange handoff(unsigned &counter, bool producer, int tiles, int jobs) {
+    constexpr unsigned unit = 256;
+    __shared__ unsigned state;
+    __syncthreads();
+    if (!threadIdx.x) {
+        cuda::atomic_ref<unsigned, cuda::thread_scope_device> step(counter);
+        unsigned inc = producer ? 1 : unit;
+        state = step.fetch_add(inc, cuda::memory_order_acq_rel) + inc;
+        if (state == tiles + unit * jobs)
+            step.store(0, cuda::memory_order_relaxed);
+    }
+    __syncthreads();
+    int end = state % unit == tiles ? state / unit : 0;
+    return {producer || !end ? 0 : end - 1, end};
+}
 // One writer per cache line. A graph replay clears the inboxes before
 // the streams fork. Tickets increase strictly within that replay.
 struct alignas(128) StripeFlags {
+    static constexpr unsigned long long WaitCycles = 10000000000ull;
     unsigned value[4][32];
+    unsigned absorb[16];
     __device__ void wait(int peer, unsigned ticket) {
         cuda::atomic_ref<unsigned, cuda::thread_scope_system> flag(value[peer][0]);
         auto start = clock64();
         while (flag.load(cuda::memory_order_acquire) < ticket) {
             // Fail a stalled replay before consuming any partial row.
-            if (clock64() - start > 10000000000ull)
+            if (clock64() - start > WaitCycles)
                 __trap();
         }
     }
@@ -69,7 +106,7 @@ struct StripeLink {
             } else if (!peer) {
                 auto start = clock64();
                 while (completed.load(cuda::memory_order_acquire) != ticket)
-                    if (clock64() - start > 10000000000ull)
+                    if (clock64() - start > StripeFlags::WaitCycles)
                         __trap();
             }
         }

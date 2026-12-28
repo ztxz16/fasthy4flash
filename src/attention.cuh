@@ -30,7 +30,7 @@ struct AttentionPeers {
     SlidingState *state[3]{};
     const B *hidden = nullptr;
 };
-// For a single sliding row, the last projection tile of each matrix
+// For each sliding row, the last projection tile of each matrix
 // normalizes and publishes just that latent. No CTA waits for another
 // to be scheduled. The counters are zero on entry and reset on exit.
 template <bool Publish = false, bool Project = false>
@@ -48,19 +48,11 @@ __global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, B *k
             bool key = block >= AttentionPeers::QueryTiles;
             int row = (block - (key ? AttentionPeers::QueryTiles : 0)) * 8 + threadIdx.x / 32;
             auto mat = key ? a.kva : a.qa;
-            float v = dotRow<false, Hidden>(mat, peers.hidden, row);
+            float v = dotRow<false, Hidden>(mat, peers.hidden + token * Hidden, row);
             if (!(threadIdx.x % 32))
                 (key ? kv : q)[row] = b(v);
-            __syncthreads();
-            bool last = false;
-            if (!threadIdx.x) {
-                cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(counts[int(key)]);
-                last = count.fetch_add(1, cuda::memory_order_acq_rel) ==
-                       (key ? AttentionPeers::KeyTiles : AttentionPeers::QueryTiles) - 1;
-                if (last)
-                    count.store(0, cuda::memory_order_relaxed);
-            }
-            if (!__syncthreads_or(last))
+            int count = key ? AttentionPeers::KeyTiles : AttentionPeers::QueryTiles;
+            if (!lastTile(counts[2 * token + int(key)], count))
                 return;
             block = int(key);
         } else

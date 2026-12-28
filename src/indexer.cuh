@@ -8,18 +8,7 @@ __global__ void scoreGroups(const int *base, const B *query, const B *weights, C
     int group = blockIdx.x * 8 + threadIdx.x / 32;
     if (pos < 2048 || group >= pos / 4)
         return;
-    int lane = threadIdx.x % 32;
-    auto key = cache.groups + group * 128;
-    float v = 0;
-    for (int h = 0; h < 16; ++h) {
-        float dot = 0;
-#pragma unroll
-        for (int i = lane; i < 128; i += 32)
-            dot = fmaf(f(query[blockIdx.y * 2048 + h * 128 + i]), f(key[i]), dot);
-        v += fmaxf(warp(dot), 0.f) * f(weights[blockIdx.y * 16 + h]);
-    }
-    if (!lane)
-        scores[size_t(blockIdx.y) * stride + group] = v;
+    scoreGroup(query, weights, cache.groups, scores, stride, blockIdx.y, group);
 }
 // A warp reuses all 16 query heads across adjacent pooled keys.
 // The four FMA terms and XOR reduction retain the scalar indexer's order.

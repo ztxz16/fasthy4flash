@@ -42,7 +42,28 @@ void projectHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits)
 void projectDraftGate(cudaStream_t s, int n, MatrixView gate, MatrixView up, const B *x, B *out);
 struct Cache;
 void projectPeer(cudaStream_t s, int n, Op op, StripeBarrier ready);
-void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index = {});
+struct Absorption {
+    MatrixView kvb;
+    B *rotary, *absorbed;
+    const int *base = nullptr;
+    const ImageSpan *image = nullptr;
+    __device__ void run(const B *local, int stride, int r, int h, int col) const {
+        auto x = local + r * stride + h * 256;
+        auto w = static_cast<const B *>(kvb.w) + h * 448 * 512;
+        if (rotary && local != rotary && col < 64)
+            rotary[(r * 32 + h) * 256 + 192 + col] = x[192 + col];
+        float sum = 0;
+#pragma unroll 4
+        for (int j = 0; j < 192; j += 8) {
+            Vec z = vec(x + j);
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                sum = fmaf(f(w[(j + k) * 512 + col]), f(z.x[k]), sum);
+        }
+        absorbed[(r * 32 + h) * 512 + col] = b(sum);
+    }
+};
+void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index = {}, Absorption out = {});
 void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B *kva, Op q, Op gate,
                    MatrixView kv, const B *key, StripeBarrier ready = {});
 } // namespace hy

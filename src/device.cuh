@@ -246,18 +246,7 @@ __global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, floa
         tmp[tid * 24 + blockIdx.x] = (row[0] + row[2]) + (row[1] + row[3]);
     }
     if constexpr (Mix) {
-        // Publish all tile stores before this CTA reports completion.
-        // Only the last CTA per token continues. No block spins on a
-        // block that may not have been scheduled yet.
-        __syncthreads();
-        bool lastTile = false;
-        if (!tid) {
-            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(mix.counts[blockIdx.y]);
-            lastTile = count.fetch_add(1, cuda::memory_order_acq_rel) == 23;
-            if (lastTile)
-                count.store(0, cuda::memory_order_relaxed);
-        }
-        if (__syncthreads_or(lastTile))
+        if (lastTile(mix.counts[blockIdx.y], 24))
             mixRow(mix.norm, streams, tmp, mix.out, post, 8, mix.peers, blockIdx.y);
     }
 }

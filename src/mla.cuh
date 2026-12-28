@@ -13,20 +13,8 @@ namespace hy {
 // before the ranks join. Only the 64 rotary columns and the absorbed
 // queries are needed by the shared latent attention kernel.
 __global__ void absorbHeads(MatrixView kvb, const B *local, B *q, B *absorbed, int pitch = 0) {
-    int h = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
-    auto x = local + (blockIdx.z * pitch + h) * 256;
-    auto w = static_cast<const B *>(kvb.w) + h * 448 * 512;
-    if (q && local != q && col < 64)
-        q[(blockIdx.z * 32 + h) * 256 + 192 + col] = x[192 + col];
-    float sum = 0;
-#pragma unroll 4
-    for (int j = 0; j < 192; j += 8) {
-        Vec z = vec(x + j);
-#pragma unroll
-        for (int k = 0; k < 8; ++k)
-            sum = fmaf(f(w[(j + k) * 512 + col]), f(z.x[k]), sum);
-    }
-    absorbed[(blockIdx.z * 32 + h) * 512 + col] = b(sum);
+    Absorption{kvb, q, absorbed}.run(local, pitch * 256, blockIdx.z, blockIdx.y,
+                                    blockIdx.x * blockDim.x + threadIdx.x);
 }
 // One warp per value. Keep the legacy GEMV lane order and coalesce
 // the eight results of each block before writing the coordinator.

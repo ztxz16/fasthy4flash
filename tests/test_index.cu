@@ -2,6 +2,9 @@
 #include "kernel_support.cuh"
 
 namespace {
+__global__ void checkScoreTiles(int start, const B *q, const B *w, const B *keys, float *scores, int stride) {
+    scoreIndexTile(int(blockIdx.x) - 1, start, q, w, keys, scores, stride);
+}
 void checkGroups() {
     // Cross the selection boundary, including incomplete key tiles.
     constexpr int n = 61, columns = 527;
@@ -24,6 +27,15 @@ void checkGroups() {
     GPU(cudaDeviceSynchronize());
     require(std::equal(reference.ptr, reference.ptr + n * columns, actual.ptr),
             "Index score tile changed results");
+    for (int start : {2043, 2044, 2045, 2046, 2055}) {
+        int offset = start - base[0];
+        GPU(cudaMemset(actual.ptr, 0, 8 * columns * sizeof(float)));
+        checkScoreTiles<<<dim3(1 + HistoryTiles, 8), 128>>>(
+            start, q.ptr + offset * 2048, w.ptr + offset * 16, keys.ptr, actual.ptr, columns);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(actual.ptr, actual.ptr + 8 * columns, reference.ptr + offset * columns),
+                "Fused score ownership changed across the sparse boundary");
+    }
     constexpr int stride = 2348;
     Buffer<int> pos(1), chosen(512);
     Buffer<float> scores(stride);
@@ -35,6 +47,15 @@ void checkGroups() {
     for (int i = 0; i < 511; ++i)
         require(chosen[i] == stride - 2 - i, "Prior group rank");
     require(chosen[511] == stride - 1, "Missing own group");
+    for (int groups : {512, 1024, 1025}) {
+        pos[0] = 4 * groups;
+        std::fill_n(scores.ptr, stride, 1.f);
+        launchSelect(nullptr, 1, pos.ptr, scores.ptr, stride, chosen.ptr);
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i < 511; ++i)
+            require(chosen[i] == i, "Group score ties changed order");
+        require(chosen[511] == groups, "Missing own group at sort boundary");
+    }
 }
 void checkIndexFilter() {
     constexpr int n = 97, stride = 3171;

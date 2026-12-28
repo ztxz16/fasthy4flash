@@ -3,11 +3,6 @@
 #include <type_traits>
 
 namespace hy {
-__device__ inline void waitInputs(const StripeBarrier &ready, MatrixView w) {
-    if (blockIdx.x < ready.blocks)
-        prefetchTile(w.w, 0);
-    ready.join();
-}
 // A TP4 output has only 768 rows. Give the CTA a complete row and
 // parallelize its independent 128-column FP8 blocks. The first warp
 // combines the partials in the exact dotRow order, including each FMA.
@@ -155,9 +150,9 @@ void projectDraftGate(cudaStream_t s, int n, MatrixView gate, MatrixView up, con
 template <int N>
 __global__ void routedRows(int n, Op op, const __grid_constant__ StripeBarrier ready) {
     const int first = blockIdx.x * 8;
+    if (blockIdx.x < ready.blocks)
+        prefetchTile(op.mat.w, 0);
     if constexpr (N == 1) {
-        if (blockIdx.x < ready.blocks)
-            prefetchTile(op.mat.w, 0);
         ready.link.direct<true>(ready.rank, ready.ticket);
         int row = first + threadIdx.x / 32;
         float value = dotRow<false, Width>(op.mat, op.x, row);
@@ -165,7 +160,7 @@ __global__ void routedRows(int n, Op op, const __grid_constant__ StripeBarrier r
             op.y[row] = b(value);
         return;
     }
-    waitInputs(ready, op.mat);
+    ready.join();
     op.mat.k = Width;
     float values[N] = {};
     dotRows<N, false>(op.mat, first + threadIdx.x / 32, op.x, n, values);
@@ -192,28 +187,55 @@ __device__ inline bool beginAttention(const StripeBarrier &ready, MatrixView gat
 // Global attention consumes Q on the owner before absorption. The
 // coordinator keeps the full Q stride, while workers use a local stripe.
 template <int N, bool Indexed>
-__global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeBarrier ready, Op index) {
+__global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeBarrier ready, Op index,
+                           Absorption out) {
     if (!beginAttention(ready, gate.mat))
         return;
     int row = (blockIdx.x - ready.blocks) * 8 + threadIdx.x / 32;
     bool query = row < q.mat.n;
-    Op o = query ? q : gate;
-    if (!query)
-        row -= q.mat.n;
-    o.mat.k = query ? 1024 : Hidden;
-    float values[N]{};
-    if (Indexed && !query && row >= gate.mat.n) {
-        row -= gate.mat.n;
-        o = index;
-        dotRows<N, false>(o.mat, row, o.x, n, values);
-    } else
-        dotRows<N, true>(o.mat, row, o.x, n, values);
-    if (!(threadIdx.x % 32)) {
+    int tail = row - q.mat.n - gate.mat.n - index.mat.n;
+    if (tail < 0) {
+        Op o = query ? q : gate;
+        if (!query)
+            row -= q.mat.n;
+        o.mat.k = query ? 1024 : Hidden;
+        float values[N]{};
+        if (Indexed && !query && row >= gate.mat.n) {
+            row -= gate.mat.n;
+            o = index;
+            dotRows<N, false>(o.mat, row, o.x, n, values);
+            int t = row % 128 - 64;
+            if (out.base && t >= 0) {
+                __shared__ B tile[N][64];
+                if (!(threadIdx.x % 32))
+                    for (int j = 0; j < N; ++j)
+                        tile[j][t] = b(values[j]);
+                __syncthreads();
+                if (!(threadIdx.x % 32))
+                    for (int j = 0; j < n; ++j) {
+                        int pos = *out.base + j;
+                        int phase = out.image ? out.image->position(pos, t) : pos;
+                        o.y[j * o.outputStride() + row] = rope(tile[j], t, phase, 1e7f);
+                    }
+                return;
+            }
+        } else
+            dotRows<N, true>(o.mat, row, o.x, n, values);
+        if (!(threadIdx.x % 32)) {
 #pragma unroll
-        for (int j = 0; j < N; ++j)
-            if (j < n)
-                o.y[j * o.outputStride() + row] = b(values[j]);
+            for (int j = 0; j < N; ++j)
+                if (j < n)
+                    o.y[j * o.outputStride() + row] = b(values[j]);
+        }
     }
+    if (!out.absorbed || (!query && tail < 0))
+        return;
+    // Each head needs all 32 eight-channel tiles. Two CTAs per token
+    // absorb disjoint halves of its 512 columns, without a grid barrier.
+    int head = query ? row / 256 : tail / 8 % (q.mat.n / 256);
+    auto jobs = handoff(ready.link.inbox[ready.rank]->absorb[head], query, 32, n * 2);
+    for (int i = jobs.first; i < jobs.end; ++i)
+        out.run(q.y, q.outputStride(), i / 2, head, (i & 1) * 256 + threadIdx.x);
 }
 // Consecutive verification rows share each weight read. Write the BF16
 // window directly to its ring, including speculative positions that may
@@ -275,13 +297,15 @@ __global__ void windowRows(int n, Cache cache, const int *base, const B *kva, Op
                                                  : b(values[j]);
     }
 }
-void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index) {
+void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready, Op index, Absorption out) {
     int blocks = (q.mat.n + gate.mat.n + index.mat.n) / 8 + ready.blocks;
+    if (out.absorbed)
+        blocks += (q.mat.n / 256) * n * 2;
     forRows(n, [&](auto rows) {
         if (index.mat.n)
-            latentRows<decltype(rows)::value, true><<<blocks, 256, 0, s>>>(n, q, gate, ready, index);
+            latentRows<decltype(rows)::value, true><<<blocks, 256, 0, s>>>(n, q, gate, ready, index, out);
         else
-            latentRows<decltype(rows)::value, false><<<blocks, 256, 0, s>>>(n, q, gate, ready, index);
+            latentRows<decltype(rows)::value, false><<<blocks, 256, 0, s>>>(n, q, gate, ready, index, out);
     });
 }
 void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B *kva, Op q, Op gate,

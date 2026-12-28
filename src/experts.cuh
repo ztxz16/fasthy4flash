@@ -473,15 +473,14 @@ __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers
     link.release(ticket);
     task += blockIdx.z;
     auto p = shard.part;
-    constexpr int cols = Wide ? 16 : 8;
-    int row = blockIdx.x * cols + threadIdx.x / 32 * (Wide ? 2 : 1);
     int id = task->id[blockIdx.y];
     if (id >= p.end)
         return;
     int route = blockIdx.z * (Routes + 1) + blockIdx.y;
     if constexpr (Wide) {
-        gateTile<cols>(shard, task->x, id, route, blockIdx.x * cols, mid, peers);
+        gateTile<16>(shard, task->x, id, route, blockIdx.x * 16, mid, peers);
     } else {
+        int row = blockIdx.x * 8 + threadIdx.x / 32;
         float g = expertDot<Format::Int4>(shard.weights, task->x, id, 0, row, p.width);
         float u = expertDot<Format::Int4>(shard.weights, task->x, id, 1, row, p.width);
         publishActivation(mid, peers, route * Width + p.col + row, g, u, true);
