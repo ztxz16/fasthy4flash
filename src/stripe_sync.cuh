@@ -29,50 +29,59 @@ struct StripeLink {
         if (ticket && !blockIdx.x && !blockIdx.y && !blockIdx.z && peer < 4 && inbox[peer])
             arrive(0, peer, ticket);
     }
-    // The first resident worker CTA acknowledges the previous projection.
-    // The self row is local, the only remote operation is a release store.
-    // The coordinator then publishes the input for all CTAs.
-    __device__ void acquire(int rank, unsigned ticket) const {
+    // Small projections fit in a single wave. Acknowledge each peer
+    // once but let all CTAs see the peer's release directly.
+    template <bool All> __device__ void direct(int rank, unsigned ticket) const {
         if (!ticket)
             return;
-        if (!threadIdx.x) {
+        int peer = threadIdx.x;
+        if (peer < (All ? 4 : 1) && peer != rank && inbox[peer]) {
             auto local = inbox[rank];
-            cuda::atomic_ref<unsigned, cuda::thread_scope_device> sent(local->value[rank][0]);
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> sent(local->value[rank][2 + peer]);
             if (sent.load(cuda::memory_order_relaxed) != ticket &&
                 sent.exchange(ticket, cuda::memory_order_relaxed) != ticket)
-                arrive(rank, 0, ticket);
-            local->wait(0, ticket);
+                arrive(rank, peer, ticket);
+            local->wait(peer, ticket);
+        }
+        __syncthreads();
+    }
+    // The first resident CTA exchanges peer tickets, then publishes
+    // completion locally. Later CTAs need only a device-scope acquire.
+    // Workers can also acknowledge and wait for the coordinator alone.
+    template <bool All = false> __device__ void acquire(int rank, unsigned ticket) const {
+        if (!ticket)
+            return;
+        if (threadIdx.x < 32) {
+            auto local = inbox[rank];
+            using Word = cuda::atomic_ref<unsigned, cuda::thread_scope_device>;
+            Word claimed(local->value[rank][0]), completed(local->value[rank][1]);
+            int peer = threadIdx.x;
+            bool first = !peer && claimed.load(cuda::memory_order_relaxed) != ticket &&
+                         claimed.exchange(ticket, cuda::memory_order_relaxed) != ticket;
+            if (__any_sync(0xffffffff, first)) {
+                if (peer < (All ? 4 : 1) && peer != rank && inbox[peer]) {
+                    arrive(rank, peer, ticket);
+                    local->wait(peer, ticket);
+                }
+                __syncwarp();
+                if (!peer)
+                    completed.store(ticket, cuda::memory_order_release);
+            } else if (!peer) {
+                auto start = clock64();
+                while (completed.load(cuda::memory_order_acquire) != ticket)
+                    if (clock64() - start > 10000000000ull)
+                        __trap();
+            }
         }
         __syncthreads();
     }
 };
-// Signal completion of the previous kernel from the first resident
-// consumer CTA. A CTA cannot rely on block zero having been scheduled.
 struct StripeBarrier {
     StripeLink link{};
     int rank = 0;
     unsigned ticket = 0;
     int blocks = 0;
-    __device__ void arrive() const {
-        if (!ticket)
-            return;
-        int peer = threadIdx.x;
-        if (peer < 4 && peer != rank && link.inbox[peer]) {
-            auto local = link.inbox[rank];
-            cuda::atomic_ref<unsigned, cuda::thread_scope_device> sent(local->value[rank][peer + 1]);
-            if (sent.load(cuda::memory_order_relaxed) != ticket &&
-                sent.exchange(ticket, cuda::memory_order_relaxed) != ticket)
-                link.arrive(rank, peer, ticket);
-        }
-    }
-    __device__ void wait() const {
-        if (!ticket)
-            return;
-        int peer = threadIdx.x;
-        if (peer < 4 && peer != rank && link.inbox[peer])
-            link.inbox[rank]->wait(peer, ticket);
-        __syncthreads();
-    }
+    __device__ void join() const { link.acquire<true>(rank, ticket); }
 };
 struct ProjectionReady {
     StripeFlags *inbox = nullptr;

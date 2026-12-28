@@ -381,7 +381,10 @@ __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int sta
         prefetchTile(up.w, gate.n / 8);
         return;
     }
-    link.acquire(rank, ticket);
+    if (gridDim.y == 1)
+        link.direct<false>(rank, ticket);
+    else
+        link.acquire(rank, ticket);
     x += blockIdx.y * Hidden;
     start += blockIdx.y * (Routes + 1) * Width;
     int row = blockIdx.x * 8 + threadIdx.x / 32;
@@ -470,17 +473,36 @@ __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers
 // A warp owns one route. Reuse each activation vector across adjacent
 // output columns without changing either dot or router reduction order.
 template <bool Mixed = false, int Cols = 1>
-__global__ void tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
-                           B *routed, B *shared, int sharedOffset, PeerRows peers = {}) {
+__global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__launch_bounds__(Routes * 32, 3)
+#endif
+tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
+           B *routed, B *shared, int sharedOffset, PeerRows peers = {},
+           const __grid_constant__ StripeBarrier ready = {}) {
     static_assert(Cols == 1 || (!Mixed && (Cols == 2 || Cols == 4)));
+    // Single-row W2 dedicates the first CTAs to prefetch. They read
+    // weights only, leaving the first compute CTA free to exchange tickets.
+    // For multiple rows the larger grid can issue the hints in place.
+    int block = blockIdx.x;
+    if constexpr (Cols > 1) {
+        if (blockIdx.x < ready.blocks) {
+            prefetchTile(down.w, 0);
+            if constexpr (Cols == 2)
+                return;
+        }
+        if constexpr (Cols == 2)
+            block -= ready.blocks;
+        ready.join();
+    }
     task += blockIdx.y;
     mid += blockIdx.y * (Routes + 1) * Width;
     shared += blockIdx.y * Hidden + sharedOffset;
     auto p = shard.part;
-    int row = int(blockIdx.x) - down.n / Routes;
+    int row = block - down.n / Routes;
     int warpId = threadIdx.x / 32;
     if (row < 0) {
-        int first = blockIdx.x * Routes;
+        int first = block * Routes;
         float v = dotRow<false, Width>(down, mid + Routes * Width, first + warpId);
         __shared__ B tile[Routes];
         if (!(threadIdx.x % 32))

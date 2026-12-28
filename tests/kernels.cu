@@ -466,13 +466,18 @@ void checkTensorExperts(int parts, Expert weights, int count) {
     require(std::equal(sum.ptr, sum.ptr + rows * Width, routed.ptr), "TP four-column W2 mismatch");
     require(std::equal(expected.ptr, expected.ptr + rows * Hidden, shared.ptr), "TP wide shared mismatch");
     GPU(cudaMemset(routed.ptr, 0xff, Width * sizeof(B)));
+    GPU(cudaMemset(shared.ptr, 0xff, Hidden * sizeof(B)));
+    StripeBarrier ready{};
+    if (parts == 4)
+        ready.blocks = outputs * Width * sizeof(B) / (Routes * 32 * WeightLine);
     for (int r = 0; r < parts; ++r) {
         Partition p{0, count, r * columns, columns};
-        tensorDown<false, 2><<<columns / 2 + outputs / Routes, Routes * 32>>>(
-            {p, weights}, out, task, mid.ptr, routed.ptr, shared.ptr, r * outputs);
+        tensorDown<false, 2><<<ready.blocks + columns / 2 + outputs / Routes, Routes * 32>>>(
+            {p, weights}, out, task, mid.ptr, routed.ptr, shared.ptr, r * outputs, {}, ready);
     }
     GPU(cudaDeviceSynchronize());
     require(std::equal(sum.ptr, sum.ptr + Width, routed.ptr), "TP two-column W2 mismatch");
+    require(std::equal(expected.ptr, expected.ptr + Hidden, shared.ptr), "TP single-row shared mismatch");
     Buffer<B> mixed(Routes * Width);
     GPU(cudaMemset(mixed.ptr, 0xff, Routes * Width * sizeof(B)));
     for (int r = 0; r < parts; ++r) {

@@ -36,8 +36,13 @@ struct ValueGate {
     PeerRows rows;
 };
 __global__ void projectValues(MatrixView kvb, const B *latent, B *output, ValueGate gate, int pitch = 0,
-                              const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
-    link.release(ticket);
+                              const __grid_constant__ StripeLink link = {}, unsigned ticket = 0, int rank = 0) {
+    if (rank && gridDim.y == 1)
+        link.direct<false>(rank, ticket);
+    else if (rank)
+        link.acquire(rank, ticket);
+    else
+        link.release(ticket);
     latent += blockIdx.y * pitch * 512;
     output += blockIdx.y * 32 * 256;
     int t = threadIdx.x, lane = t % 32, row = blockIdx.x * 8 + t / 32;
@@ -65,10 +70,11 @@ __global__ void projectValues(MatrixView kvb, const B *latent, B *output, ValueG
 }
 // Global KV consists of one normalized 512-vector plus a shared rotary key.
 // The original [32,448,512] KV projection stays in checkpoint order.
-__global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *base) {
+__global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *base, ProjectionReady ready = {}) {
     int row = blockIdx.y, t = threadIdx.x, pos = c.bind(base, row, 32);
     int phase = c.rotary(pos, t);
     B *x = q + (row * 32 + blockIdx.x) * 256 + 192;
+    ready.wait();
     B v = rope(x, t, phase, 1e7f);
     if (!blockIdx.x) {
         B *dst = c.write(pos, 32);

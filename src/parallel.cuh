@@ -314,10 +314,8 @@ struct Stripes {
     // single handshake both finishes the preceding phase and starts the
     // next. Set chain only when another handshake or ProjectionReady
     // precedes the first consumer. Other paths join with CUDA events.
-    // Release follows a coordinator join. The coordinator's first kernel
-    // signals the workers, which only acknowledge back to the coordinator.
-    // Fused folds both halves of the handshake into compute kernels.
-    enum class Phase { All, Release, Fused };
+    // With Fused, the operation handles its own handshake on each rank.
+    enum class Phase { All, Fused };
     template <class Fn>
     void parallel(Matmul root, int n, Broadcast a, Fn fn, bool chain = false, Phase phase = Phase::All,
                   NextProjection next = {}) {
@@ -329,8 +327,6 @@ struct Stripes {
             if (ticket) {
                 if (phase == Phase::All)
                     sync(r->device, r->stream, next);
-                else if (phase == Phase::Release)
-                    rendezvous<true, true, true><<<1, 32, 0, r->stream>>>(link, r->device, ticket);
             } else
                 GPU(cudaStreamWaitEvent(r->stream, signal));
             auto local = r->mm;
@@ -389,14 +385,14 @@ struct Stripes {
         bool fuseWait = ticket && field != &TensorShard::downProj;
         // All ranks already hold the input. Fold the all-peer barrier
         // into the projection only for the corresponding GEMV layouts.
-        bool fp8 = field == &TensorShard::out && n >= 3 && l.tensors.front().out.scale &&
-                   ranks.size() == 3 && !mm.legacy;
+        bool fp8 = field == &TensorShard::out && n >= 2 && l.tensors.front().out.scale &&
+                   (ranks.size() == 3 || n == 2) && !mm.legacy;
         bool routed = field == &TensorShard::routed && !l.tensors.front().routed.scale;
         unsigned inputTicket = published && (fp8 || routed) && n <= MaxVerifyRows ? ticket : 0;
         parallel(mm, n, input, [&](Matmul &local, int rank, const B *src) {
             Op o = stripe(l.tensors[rank].*field, rank, src, y);
             if (inputTicket) {
-                int blocks = prefetchBlocks(o.mat, 256);
+                int blocks = fp8 ? 0 : prefetchBlocks(o.mat, 256);
                 projectPeer(local.stream, n, o, {link, rank, inputTicket, blocks});
             } else
                 local.run(n, o);
@@ -498,10 +494,15 @@ struct Stripes {
             // latentNormalize has already stored the coordinator's position.
             int blocks = H * (512 + 448) / 8 + (rank != 0);
             const B *pos = rank ? kva : nullptr;
-            if (w.qb.scale)
+            if (w.qb.scale) {
+                // The previous projection still needs each worker's ACK.
+                // Keep its gate prefetch off the single-row compute path.
+                if (rank && plan.inputTicket)
+                    rendezvous<true, true, true><<<1 + prefetchBlocks(w.gate, 256), 256, 0, s>>>(
+                        link, rank, plan.inputTicket, w.gate.w);
                 expandQKV<true, true><<<blocks, 256, 0, s>>>(base, c, w, H, qa, k, x, q, gate, nullptr,
-                                                        nullptr, 0, pos);
-            else
+                                                           nullptr, 0, pos, link, rank ? 0 : plan.inputTicket);
+            } else
                 expandQKV<false, true><<<blocks, 256, 0, s>>>(base, c, w, H, qa, k, x, q, gate, nullptr,
                                                          nullptr, 0, pos);
         } else if (plan.projectRing) {
@@ -587,25 +588,29 @@ struct Stripes {
         Broadcast activated{mid, (Routes + 1) * Width};
         if (mesh)
             activated.source = Broadcast::Mid;
+        unsigned gateTicket = wide && ranks.size() == 3 ? ticket : 0;
         parallel(mm, n, activated, [&](Matmul &local, int rank, const B *src) {
             auto down = l.tensors[rank].downProj;
             auto &shard = l.ranks[rank];
             int blocks = (shard.part.end ? shard.part.width : 0) + down.n / Routes;
+            StripeBarrier ready{};
+            if (gateTicket)
+                ready = {link, rank, gateTicket, prefetchBlocks(down, Routes * 32, n)};
             if (wide && n >= 2) {
                 int tiles = shard.part.width / 4 + down.n / Routes;
                 tensorDown<false, 4><<<dim3(tiles, n), Routes * 32, 0, local.stream>>>(
-                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
+                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs(), ready);
             } else if (wide) {
                 int tiles = shard.part.width / 2 + down.n / Routes;
-                tensorDown<false, 2><<<dim3(tiles, n), Routes * 32, 0, local.stream>>>(
-                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
+                tensorDown<false, 2><<<dim3(tiles + ready.blocks, n), Routes * 32, 0, local.stream>>>(
+                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs(), ready);
             } else if (l.resident == Experts)
                 tensorDown<<<dim3(blocks, n), Routes * 32, 0, local.stream>>>(
                     shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
             else
                 tensorDown<true><<<blocks, Routes * 32, 0, local.stream>>>(
                     shard, down, packet(rank), src, routed, shared, rank * down.n);
-        }, l.resident == Experts, Phase::All, {&l, &TensorShard::downProj});
+        }, l.resident == Experts, gateTicket ? Phase::Fused : Phase::All, {&l, &TensorShard::downProj});
     }
     template <bool Gate, Format F>
     void work(cudaStream_t stream, const Shard &shard, Grouped group, Task *tasks, B *mid, B *out, int n,

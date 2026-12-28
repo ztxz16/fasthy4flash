@@ -1,6 +1,7 @@
 #pragma once
 #include "attention_launch.cuh"
 #include "kv.cuh"
+#include "stripe_sync.cuh"
 
 namespace hy {
 // high-water marks are monotonic between request resets. A rejected
@@ -93,7 +94,10 @@ __global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, cons
 }
 template <bool FP8, bool Window = false>
 __global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const B *qa, const B *k, const B *x,
-                          B *q, B *gate, B *queries, B *expanded, int offset = 0, const B *posKey = nullptr) {
+                          B *q, B *gate, B *queries, B *expanded, int offset = 0, const B *posKey = nullptr,
+                          const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
+    if constexpr (Window && FP8)
+        link.release(ticket);
     if (posKey && blockIdx.x + 1 == gridDim.x) {
         int t = threadIdx.x;
         if (t < 64)

@@ -4,10 +4,9 @@
 
 namespace hy {
 __device__ inline void waitInputs(const StripeBarrier &ready, MatrixView w) {
-    ready.arrive();
     if (blockIdx.x < ready.blocks)
         prefetchTile(w.w, 0);
-    ready.wait();
+    ready.join();
 }
 // A TP4 output has only 768 rows. Give the CTA a complete row and
 // parallelize its independent 128-column FP8 blocks. The first warp
@@ -80,13 +79,13 @@ template <bool FP8> __global__ void project(Op a, Op b1, Op c, Op d, Op e) {
 }
 // Reuse a weight row across a small verification block. Reductions stay
 // independent and follow the same warp order as single-token GEMV.
-template <int N, bool FP8>
+template <int N, bool FP8, int Unroll = 2>
 __device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (&sum)[N]) {
     int lane = threadIdx.x % 32;
     if constexpr (FP8) {
         auto p = static_cast<const Byte *>(w.w) + size_t(row) * w.k;
         auto scale = w.scale + (row / 128) * (w.k / 128);
-#pragma unroll 2
+#pragma unroll Unroll
         for (int i = lane * 4; i < w.k; i += 128) {
             unsigned bits = __ldcs(reinterpret_cast<const unsigned *>(p + i));
             float v[4];
@@ -155,15 +154,18 @@ void projectDraftGate(cudaStream_t s, int n, MatrixView gate, MatrixView up, con
 }
 template <int N>
 __global__ void routedRows(int n, Op op, const __grid_constant__ StripeBarrier ready) {
-    waitInputs(ready, op.mat);
     const int first = blockIdx.x * 8;
     if constexpr (N == 1) {
+        if (blockIdx.x < ready.blocks)
+            prefetchTile(op.mat.w, 0);
+        ready.link.direct<true>(ready.rank, ready.ticket);
         int row = first + threadIdx.x / 32;
         float value = dotRow<false, Width>(op.mat, op.x, row);
         if (threadIdx.x % 32 == 0)
             op.y[row] = b(value);
         return;
     }
+    waitInputs(ready, op.mat);
     op.mat.k = Width;
     float values[N] = {};
     dotRows<N, false>(op.mat, first + threadIdx.x / 32, op.x, n, values);
@@ -175,20 +177,47 @@ __global__ void routedRows(int n, Op op, const __grid_constant__ StripeBarrier r
     if (threadIdx.x < n)
         *reinterpret_cast<Vec *>(op.y + threadIdx.x * Hidden + first) = tile[threadIdx.x];
 }
+// Prefetch CTAs must never acknowledge a projection or wait for an input.
+__device__ inline bool beginAttention(const StripeBarrier &ready, MatrixView gate) {
+    if (blockIdx.x < ready.blocks) {
+        prefetchTile(gate.w, 0);
+        return false;
+    }
+    if (ready.rank)
+        ready.link.acquire(ready.rank, ready.ticket);
+    else
+        ready.link.release(ready.ticket);
+    return true;
+}
+// Global attention consumes Q on the owner before absorption. The
+// coordinator keeps the full Q stride, while workers use a local stripe.
+template <int N>
+__global__ void latentRows(int n, Op q, Op gate, const __grid_constant__ StripeBarrier ready) {
+    if (!beginAttention(ready, gate.mat))
+        return;
+    int row = (blockIdx.x - ready.blocks) * 8 + threadIdx.x / 32;
+    bool query = row < q.mat.n;
+    Op o = query ? q : gate;
+    if (!query)
+        row -= q.mat.n;
+    o.mat.k = query ? 1024 : Hidden;
+    float values[N]{};
+    dotRows<N, true>(o.mat, row, o.x, n, values);
+    if (!(threadIdx.x % 32)) {
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            if (j < n)
+                o.y[j * o.outputStride() + row] = b(values[j]);
+    }
+}
 // Consecutive verification rows share each weight read. Write the BF16
 // window directly to its ring, including speculative positions that may
 // be overwritten next round. Each CTA owns eight adjacent output rows.
 template <int N>
 __global__ void windowRows(int n, Cache cache, const int *base, const B *kva, Op q, Op gate,
                            MatrixView kv, const B *key, const __grid_constant__ StripeBarrier ready) {
-    if (blockIdx.x < ready.blocks) {
-        prefetchTile(gate.mat.w, 0);
+    if (!beginAttention(ready, gate.mat))
         return;
-    }
-    if (ready.rank)
-        ready.link.acquire(ready.rank, ready.ticket);
-    else
-        ready.link.release(ready.ticket);
     int row = (blockIdx.x - ready.blocks) * 8 + threadIdx.x / 32;
     int heads = q.mat.n / 256;
     int start = *base;
@@ -241,6 +270,12 @@ __global__ void windowRows(int n, Cache cache, const int *base, const B *kva, Op
                                                  : b(values[j]);
     }
 }
+void projectLatent(cudaStream_t s, int n, Op q, Op gate, StripeBarrier ready) {
+    int blocks = (q.mat.n + gate.mat.n) / 8 + ready.blocks;
+    forRows(n, [&](auto rows) {
+        latentRows<decltype(rows)::value><<<blocks, 256, 0, s>>>(n, q, gate, ready);
+    });
+}
 void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B *kva, Op q, Op gate,
                    MatrixView kv, const B *key, StripeBarrier ready) {
     int blocks = (q.mat.n * 2 + kv.n) / 8 + 1 + ready.blocks;
@@ -288,13 +323,32 @@ template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op 
         for (int t = 0; t < n; ++t)
             o.y[t * o.outputStride() + row] = b(y[t]);
 }
+// One or two tokens per warp. The paired path unrolls eight FP8 groups
+// with a register budget for eight resident CTAs. Y selects the tokens
+// so neighboring CTAs read consecutive rows of the same weight panel.
+template <int Rows>
+__global__ void __launch_bounds__(128, Rows == 1 ? 1 : 8)
+outputRows(Op op, int n, const __grid_constant__ StripeBarrier ready) {
+    ready.join();
+    int base = blockIdx.x * 4;
+    int token = blockIdx.y * Rows, row = base + threadIdx.x / 32;
+    // An odd tail reuses the previous input, but only stores its own row.
+    int first = Rows == 1 ? token : min(token, n - Rows);
+    float values[Rows]{};
+    dotRows<Rows, true, Rows == 1 ? 4 : 8>(op.mat, row, op.x + first * op.mat.k, Rows, values);
+    __shared__ B tile[Rows][4];
+    if (!(threadIdx.x % 32))
+        for (int i = 0; i < Rows; ++i)
+            tile[i][threadIdx.x / 32] = b(values[i]);
+    __syncthreads();
+    int j = threadIdx.x / 4;
+    if (j < Rows && first + j >= token)
+        op.y[(first + j) * Hidden + base + threadIdx.x % 4] = tile[j][threadIdx.x % 4];
+}
 // With only 768 output rows, one warp per row underfills the GPU.
 // Split tokens instead of K, preserving every dot product's FMA order.
-template <int Rows, int K = 0>
-__global__ void verifyStripe(Op op, int n, int parts, const __grid_constant__ StripeBarrier ready = {}) {
-    waitInputs(ready, op.mat);
-    if constexpr (K)
-        op.mat.k = K;
+template <int Rows>
+__global__ void verifyStripe(Op op, int n, int parts) {
     int base = (blockIdx.x / parts) * 8, start = (blockIdx.x % parts) * Rows;
     int row = base + threadIdx.x / 32;
     // A short tail may reread the preceding token, but never writes it.
@@ -315,11 +369,10 @@ void projectPeer(cudaStream_t s, int n, Op op, StripeBarrier ready) {
         return forRows(n, [&](auto rows) {
             routedRows<decltype(rows)::value><<<op.mat.n / 8, 256, 0, s>>>(n, op, ready);
         });
-    int parts = (n + 1) / 2;
-    if (op.mat.k == 16384)
-        verifyStripe<2, 16384><<<op.mat.n * parts / 8, 256, 0, s>>>(op, n, parts, ready);
+    if (n <= 4)
+        outputRows<1><<<dim3(op.mat.n / 4, n), 128, 0, s>>>(op, n, ready);
     else
-        verifyStripe<2, 8192><<<op.mat.n * parts / 8, 256, 0, s>>>(op, n, parts, ready);
+        outputRows<2><<<dim3(op.mat.n / 4, (n + 1) / 2), 128, 0, s>>>(op, n, ready);
 }
 template <int N, bool FP8> __global__ void verifyHead(MatrixView w, const B *x, int n, float *logits) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -370,7 +423,7 @@ void Matmul::run(int n, Op a, Op b, Op c, Op d, Op e) {
         if (a.mat.k == 16384)
             tensorOutput<16384, 512><<<grid, 512, 0, stream>>>(a.mat, a.x, a.y);
         else
-            tensorOutput<8192, 128><<<grid, 128, 0, stream>>>(a.mat, a.x, a.y);
+            tensorOutput<8192, 512><<<grid, 512, 0, stream>>>(a.mat, a.x, a.y);
         return;
     }
     if (attention && count == Hidden / 4 && n >= 3 && !(reinterpret_cast<uintptr_t>(a.y) % alignof(Vec))) {

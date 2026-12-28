@@ -651,8 +651,12 @@ struct Engine::Impl {
         sliding.publish = n == 1 || batching || (publish && stripes.ticket && n <= rewindRows && !mm.legacy);
         sliding.projectRing = distributed && sliding.publish && !batching && n > 1 && c.units == 448 && a.qb.scale;
         // Waiting in every CTA is more expensive on the wider TP2 shard.
-        if (sliding.projectRing && opts.tp == 4)
+        if (opts.tp == 4 && distributed && a.qb.scale && (sliding.projectRing || (n == 1 && !c.rows)))
             sliding.inputTicket = stripes.ticket;
+        // The worker value projection acknowledges Q absorption before
+        // waiting for the coordinator's MLA results.
+        bool fuseValues = gated && stripes.ticket;
+        unsigned latentTicket = fuseValues && a.qb.scale && !mm.legacy ? stripes.ticket : 0;
         auto expand = [&](Matmul &local, int rank, const B *src) {
             auto w = a;
             if (!l.tensors.empty()) {
@@ -674,8 +678,13 @@ struct Engine::Impl {
             if (earlyKey) {
                 B *part = rank ? stripes.ranks[rank - 1]->mid + n * (Hidden + 1024) : q;
                 int start = rank * w.qb.n;
-                local.run(n, {w.qb, latent, part, rank ? stripe : full},
-                          {w.gate, src, localGate(rank), gated ? stripe : full});
+                Op queryOp{w.qb, latent, part, rank ? stripe : full};
+                Op gateOp{w.gate, src, localGate(rank), gated ? stripe : full};
+                if (latentTicket)
+                    projectLatent(local.stream, n, queryOp, gateOp,
+                                  {stripes.link, rank, latentTicket, rank ? stripes.prefetchBlocks(w.gate, 256) : 0});
+                else
+                    local.run(n, queryOp, gateOp);
                 absorbHeads<<<dim3(16, localHeads, n), 32, 0, local.stream>>>(
                     w.kvb, part, q + start, q + n * full + start * 2, rank ? localHeads : 32);
             } else if (direct) {
@@ -703,8 +712,8 @@ struct Engine::Impl {
                 inputs.source = Broadcast::Mid;
             if (distributed)
                 inputs.window = {input, a.sink, kva, 64 / opts.tp, c.rows};
-            auto phase = sliding.inputTicket ? Stripes::Phase::Fused : Stripes::Phase::All;
-            stripes.parallel(mm, n, inputs, expand, distributed, phase, {&l, &TensorShard::gate});
+            auto phase = sliding.inputTicket || latentTicket ? Stripes::Phase::Fused : Stripes::Phase::All;
+            stripes.parallel(mm, n, inputs, expand, distributed || fuseValues, phase, {&l, &TensorShard::gate});
         }
         if (distributed) {
             bool exchange = stripes.mesh && opts.fastPrefill && n >= 32;
@@ -715,9 +724,12 @@ struct Engine::Impl {
         if (direct) {
             if (expanded)
                 compressKV<<<heads, 64, 0, s>>>(input, c, expanded, heads);
-        } else if (absorbed)
-            packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input);
-        else if (heads != 64 || n <= rewindRows)
+        } else if (absorbed) {
+            ProjectionReady ready{};
+            if (fuseValues)
+                ready = {stripes.link.inbox[0], stripes.ticket, unsigned(stripes.ranks.size())};
+            packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input, ready);
+        } else if (heads != 64 || n <= rewindRows)
             packKV<<<dim3(heads, n), 64, 0, s>>>(c, kv, kva, q, input, heads);
         if (c.groups && !poolAside) {
             dim3 normalize(indexQueries ? 17 : 1, n);
@@ -793,7 +805,8 @@ struct Engine::Impl {
                 heads.pitch = opts.tp * width;
                 if (!key && owners.dst[0])
                     heads.source = Broadcast::Out;
-                unsigned merged = gated ? stripes.ticket : 0;
+                unsigned valueTicket = fuseValues ? stripes.ticket : 0;
+                auto phase = fuseValues ? Stripes::Phase::Fused : Stripes::Phase::All;
                 stripes.parallel(mm, n, heads, [&](Matmul &local, int rank, const B *part) {
                     // A cuBLAS GEMV can choose a different reduction when
                     // the head batch changes. Keep decode and verification
@@ -814,11 +827,11 @@ struct Engine::Impl {
                         }
                         projectValues<<<dim3(stripe / 8, n), 256, 0, local.stream>>>(
                             l.tensors[rank].kvb, part, dst + rank * stripe, scale, pitch,
-                            stripes.link, rank ? 0 : merged);
+                            stripes.link, valueTicket, rank);
                         return;
                     }
                     mla.project(local, l.tensors[rank].kvb, key, n, rank, part, dst);
-                }, gated, merged ? Stripes::Phase::Release : Stripes::Phase::All);
+                }, gated, phase);
             };
             mla.run(mm, a, c, input, chosen, n, q, gate, proj, proj + n * 32 * 512, scores, att,
                     seq().used, project, owners, gated);

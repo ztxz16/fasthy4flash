@@ -213,6 +213,7 @@ void checkWindowProjection() {
     Buffer<B> scale(width * (1024 + Hidden) / (128 * 128)), wk(entry * 512);
     Buffer<B> x(rows * Hidden), qa(rows * 1024), key(rows * 512), kva(rows * 576);
     Buffer<B> q(rows * width), gate(rows * width), refQ(rows * width), refGate(rows * width);
+    Buffer<B> latent(rows * width * 2);
     Buffer<B> expanded(rows * entry), kv(cap * entry), pe(cap * 64), refKV(cap * entry), refPE(cap * 64);
     Buffer<int> base(1);
     std::mt19937 rng(616);
@@ -242,6 +243,13 @@ void checkWindowProjection() {
         fill(key.ptr, n * 512);
         fill(kva.ptr, n * 576);
         mm.run(n, {qb, qa.ptr, refQ.ptr}, {g, x.ptr, refGate.ptr}, {kb, key.ptr, expanded.ptr});
+        projectLatent(nullptr, n, {qb, qa.ptr, latent.ptr, 2 * width}, {g, x.ptr, gate.ptr},
+                      {{}, 0, 0, 2});
+        GPU(cudaDeviceSynchronize());
+        for (int j = 0; j < n; ++j)
+            require(std::equal(refQ.ptr + j * width, refQ.ptr + (j + 1) * width, latent.ptr + j * 2 * width),
+                    "Latent query changed");
+        require(std::equal(refGate.ptr, refGate.ptr + n * width, gate.ptr), "Latent gate changed");
         packKV<<<dim3(heads, n), 64>>>(ref, expanded.ptr, kva.ptr, refQ.ptr, base.ptr, heads, 0, true);
         projectWindow(nullptr, n, c, base.ptr, kva.ptr, {qb, qa.ptr, q.ptr}, {g, x.ptr, gate.ptr}, kb, key.ptr);
         GPU(cudaDeviceSynchronize());

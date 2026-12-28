@@ -281,8 +281,9 @@ void checkTensorOutput() {
             x[i] = encodeB((int(rng() % 1024) - 512) / 1024.f);
         for (int n = 1; n <= 8; ++n) {
             mm.run(n, {{w.ptr, scales.ptr, Hidden, k}, x.ptr, ref.ptr});
-            for (auto [parts, legacy] : {std::pair{2, false}, std::pair{4, false}, std::pair{4, true}}) {
-                mm.legacy = legacy;
+            for (auto config : {std::pair{2, false}, std::pair{4, false}, std::pair{4, true}}) {
+                int parts = config.first;
+                mm.legacy = config.second;
                 int rows = Hidden / parts;
                 auto check = [&](bool fused) {
                     GPU(cudaMemset(out.ptr, 0xff, 8 * Hidden * sizeof(B)));
@@ -297,9 +298,11 @@ void checkTensorOutput() {
                     }
                     GPU(cudaDeviceSynchronize());
                     require(std::equal(ref.ptr, ref.ptr + n * Hidden, out.ptr), "TP FP8 projection changed");
+                    require(std::all_of(out.ptr + n * Hidden, out.ptr + 8 * Hidden,
+                                        [](B v) { return v == 0xffff; }), "TP FP8 wrote padded rows");
                 };
                 check(false);
-                if (parts == 4 && !legacy && n >= 3)
+                if (!mm.legacy && (n == 2 || (parts == 4 && n >= 3)))
                     check(true);
             }
         }
