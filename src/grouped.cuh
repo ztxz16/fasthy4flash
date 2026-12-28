@@ -112,10 +112,12 @@ __global__ void groupedExpert(Expert expert, const Task *tasks, const int *slots
 // checkpoint layout and the same eight MMA products per scale group.
 template <bool Gate, bool Split>
 __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *slots, const Tile *tiles,
-                                  const int *total, const B *input, B *out, Partition part) {
+                                  const int *total, const B *input, B *out, Partition part,
+                                  PeerRows peers = {}) {
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
+    const int *owners = slots + tile.first;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     legacy::expertTuring<Gate, Split>(expert, tasks, slots, tile, input, out, part);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -212,12 +214,23 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
         save(r + 1, 8, a.w, u.w);
     }
 #endif
+    // One CTA owns a complete 64-channel W1 slice. Coalesce the MMA
+    // fragment stores into 128-byte sends while later tiles still run.
+    if constexpr (Gate && Split) {
+        if (peers.dst[0]) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < tile.valid * 8; i += blockDim.x) {
+                int j = owners[i / 8] * (Width / 8) + part.col / 8 + blockIdx.x * 8 + i % 8;
+                peers.store(j, reinterpret_cast<const Vec *>(out)[j]);
+            }
+        }
+    }
 }
 // W1 builds the token list once. W2 reuses it on the same stream,
 // including TP after the intermediate rows have been gathered.
 template <bool Gate, bool Packed, int Packs, bool Split>
 void Grouped::project(cudaStream_t stream, int n, Partition part, Expert e, const Task *p, B *mid,
-                      B *out) const {
+                      B *out, const PeerRows *peers) const {
     constexpr int rows = Packs * 8;
     int limit = part.end - part.begin + (n * Routes + rows - 1) / rows;
     if constexpr (Gate)
@@ -228,7 +241,8 @@ void Grouped::project(cudaStream_t stream, int n, Partition part, Expert e, cons
         // TP stripes are multiples of 64. On an odd W2 tail both halves
         // read the same 64 channels and only the first half writes back.
         dim3 grid(Gate ? part.width / 64 : (part.width + 127) / 128, limit);
-        groupedExpertTile<Gate, Split><<<grid, 128, 0, stream>>>(e, p, slots, tiles, total, input, dst, part);
+        groupedExpertTile<Gate, Split><<<grid, 128, 0, stream>>>(
+            e, p, slots, tiles, total, input, dst, part, peers ? *peers : PeerRows{});
     } else {
         dim3 grid(part.width / 64, limit);
         groupedExpert<Gate, Packed, Split, Packs>

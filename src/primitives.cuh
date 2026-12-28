@@ -74,6 +74,26 @@ __device__ inline B norm(B x, float r, B weight) {
 struct alignas(16) Vec {
     B x[8];
 };
+// Only populated if every pair of devices can access each other.
+struct PeerRows {
+    B *dst[3]{};
+    __device__ void publish(int index, B value) const {
+        if (dst[0]) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+                if (dst[i])
+                    dst[i][index] = value;
+        }
+    }
+    __device__ void store(int index, Vec v) const {
+        if (dst[0]) {
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+                if (dst[i])
+                    reinterpret_cast<Vec *>(dst[i])[index] = v;
+        }
+    }
+};
 __device__ inline Vec vec(const B *x) {
     return *reinterpret_cast<const Vec *>(x);
 }
@@ -140,6 +160,8 @@ __device__ inline float dot8(Vec a, Vec z, float sum) {
 template <bool FP8, int K = 0> __device__ inline float dotRow(MatrixView w, const B *x, int row) {
     float v = 0;
     if constexpr (!FP8) {
+        if constexpr (K)
+            w.k = K;
         // Unpacked rows stream once. Avoid displacing the activation
         // vector and the following projection's inputs from the cache.
         if (!w.tails) {
@@ -151,13 +173,14 @@ template <bool FP8, int K = 0> __device__ inline float dotRow(MatrixView w, cons
             }
             return warp(v);
         }
+#pragma unroll (K == Hidden ? 6 : 3)
         for (int col = (threadIdx.x % 32) * 8; col < w.k; col += 256)
             v = dot8(restore(w, row * w.k + col), vec(x + col), v);
     } else {
         int width = K ? K : w.k;
         auto q = static_cast<const Byte *>(w.w) + size_t(row) * width;
         auto scale = w.scale + (row / 128) * (width / 128);
-#pragma unroll 2
+#pragma unroll (K == 1024 || K == Hidden ? 8 : 2)
         for (int col = (threadIdx.x % 32) * 4; col < width; col += 128) {
             auto src = reinterpret_cast<const unsigned *>(q + col);
             unsigned block = K ? __ldcs(src) : *src;

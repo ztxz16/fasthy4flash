@@ -3,6 +3,55 @@
 #include "kernel_support.cuh"
 
 namespace {
+// Exercise the distributed merge with disjoint local buffers. Check the
+// value projection against the legacy 32-lane FMA tree and separate gate.
+void checkValueStripes(int parts, int n, const float *partials, const Placement *row, const B *latent,
+                       const float *lse) {
+    int heads = 32 / parts, stripe = heads * 256, total = n * stripe * parts, panel = n * heads * 512;
+    Buffer<B> weights(heads * 448 * 512), gates(total), packed(total);
+    Buffer<B> remote((parts - 1) * (panel + 2 * n * heads)), local(n * 32 * 512);
+    Buffer<B> output(total), copies(total * 3), ref(total);
+    Buffer<float> sink(32), scale(n * heads);
+    std::mt19937 rng(1228);
+    auto value = [&] { return (int(rng() % 257) - 128) / 256.f; };
+    for (int i = 0; i < heads * 448 * 512; ++i)
+        weights[i] = encodeB(value());
+    for (int i = 0; i < 32; ++i)
+        sink[i] = value() + lse[i];
+    for (int i = 0; i < total; ++i) {
+        gates[i] = encodeB(value());
+        int rank = (i / stripe) % parts, token = i / (32 * 256);
+        packed[(rank * n + token) * stripe + i % stripe] = gates[i];
+        float sum[32]{};
+        int offset = ((i / 256 % heads) * 448 + 192 + i % 256) * 512;
+        for (int j = 0; j < 512; ++j)
+            sum[j % 32] = std::fma(readB(weights[offset + j]), readB(latent[i / 256 * 512 + j]), sum[j % 32]);
+        for (int step = 16; step; step /= 2)
+            for (int j = 0; j < step; ++j)
+                sum[j] += sum[j + step];
+        ref[i] = encodeB(sum[0]);
+    }
+    PeerRows owners;
+    for (int j = 0; j < parts - 1; ++j)
+        owners.dst[j] = remote.ptr + j * (panel + 2 * n * heads);
+    mlaGate<<<n * 32, 256>>>(ref.ptr, gates.ptr, lse, sink.ptr);
+    mlaMerge<<<dim3(32, n), 256>>>(nullptr, row, MlaDecodeSplits, partials, local.ptr, scale.ptr, owners, sink.ptr);
+    for (int i = 0; i < parts; ++i) {
+        auto part = i ? owners.dst[i - 1] : local.ptr;
+        auto gain = i ? reinterpret_cast<float *>(part + panel) : scale.ptr;
+        PeerRows targets;
+        for (int j = 0; j < parts - 1; ++j)
+            targets.dst[j] = copies.ptr + j * total + i * stripe;
+        projectValues<<<dim3(stripe / 8, n), 256>>>({weights.ptr, nullptr, heads * 448, 512}, part,
+                                                    output.ptr + i * stripe, {packed.ptr + i * n * stripe, gain, targets},
+                                                    i ? heads : 32);
+    }
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(ref.ptr, ref.ptr + total, output.ptr), "TP MLA value or gate changed");
+    for (int j = 0; j < parts - 1; ++j)
+        require(std::equal(ref.ptr, ref.ptr + total, copies.ptr + j * total), "TP MLA stripe mismatch");
+}
+
 // Compare the fused MMA and split-KV paths against independent full-softmax
 // attention on a discontiguous batch straddling the sparse-selection boundary.
 void checkMla(bool fp8) {
@@ -103,10 +152,17 @@ void checkMla(bool fp8) {
         if (split > 1)
             mlaMerge<<<dim3(32, n), 256>>>(nullptr, c.rows, split, scratch.ptr, out.ptr, lse.ptr);
         GPU(cudaDeviceSynchronize());
-        if (plan.packed && split == MlaDecodeSplits) {
+        if (!fp8 && split == MlaDecodeSplits)
+            for (int parts : {2, 4})
+                checkValueStripes(parts, n, scratch.ptr, c.rows, out.ptr, lse.ptr);
+        for (int mode = 0; plan.packed && split == MlaDecodeSplits && mode < (fp8 ? 1 : 2); ++mode) {
             Buffer<float> partials(split * heads * 514);
             auto verify = fp8 ? mlaVerify<true> : mlaVerify<false>;
-            verify<<<dim3(split, n), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, partials.ptr);
+            if (!mode)
+                verify<<<dim3(split, n), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr, partials.ptr);
+            else
+                mlaVerify<false, 1><<<dim3(split, n, 4), 256>>>(c, nullptr, selected.ptr, a.ptr, q.ptr,
+                                                               partials.ptr);
             GPU(cudaDeviceSynchronize());
             for (int r = 0; r < n; ++r) {
                 int keys = positions[r] < 2048 ? positions[r] + 1 : 2045 + positions[r] % 4;

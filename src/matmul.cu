@@ -1,6 +1,38 @@
 #include "matmul.h"
 
 namespace hy {
+// A TP4 output has only 768 rows. Give the CTA a complete row and
+// parallelize its independent 128-column FP8 blocks. The first warp
+// combines the partials in the exact dotRow order, including each FMA.
+template <int K, int Threads> __global__ void tensorOutput(MatrixView w, const B *x, B *dst) {
+    constexpr int groups = K / 128;
+    static_assert(Threads >= groups && K % (Threads * 4) == 0);
+    __shared__ float partial[groups][32], scale[groups];
+    int row = blockIdx.x, tid = threadIdx.x, lane = tid % 32;
+    if (tid < groups)
+        scale[tid] = f(w.scale[row / 128 * groups + tid]);
+    auto data = static_cast<const unsigned *>(w.w) + row * (K / 4);
+#pragma unroll
+    for (int i = tid; i < K / 4; i += Threads) {
+        uint2 z = reinterpret_cast<const uint2 *>(x)[i];
+        float v[4], sum = 0;
+        unpack4(__ldcs(data + i), v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum = fmaf(v[j], f(B((j < 2 ? z.x : z.y) >> (16 * (j & 1)))), sum);
+        partial[i / 32][lane] = sum;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float sum = 0;
+#pragma unroll 16
+        for (int i = 0; i < groups; ++i)
+            sum = fmaf(partial[i][lane], scale[i], sum);
+        sum = warp(sum);
+        if (!tid)
+            dst[row] = b(sum);
+    }
+}
 // These two attention outputs account for a large fraction of single-row
 // traffic. Specialize the inner dimension without changing the dot order.
 template <int K> __global__ void attentionOutput(MatrixView w, const B *x, B *dst) {
@@ -34,7 +66,7 @@ template <bool FP8> __global__ void project(Op a, Op b1, Op c, Op d, Op e) {
     // FP8 query and gate projections. Each warp owns a single output row.
     float val = FP8 && z.mat.scale ? dotRow<true>(z.mat, z.x, row) : dotRow<false>(z.mat, z.x, row);
     if (!(threadIdx.x % 32))
-        z.y[blockIdx.y * z.mat.n + row] = b(val);
+        z.y[blockIdx.y * z.outputStride() + row] = b(val);
 }
 // Reuse a weight row across a small verification block. Reductions stay
 // independent and follow the same warp order as single-token GEMV.
@@ -73,7 +105,7 @@ __device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (
     for (int t = 0; t < N; ++t)
         sum[t] = warp(sum[t]);
 }
-template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op c, Op d, Op e) {
+template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op c, Op d, Op e, bool gather) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     Op o = a;
     if (row >= o.mat.n) {
@@ -99,31 +131,68 @@ template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op 
         dotRows<N, true>(o.mat, row, o.x, n, y);
     else
         dotRows<N, false>(o.mat, row, o.x, n, y);
-    if (threadIdx.x % 32 == 0)
+    // Each warp owns one row. Group the eight adjacent results into a
+    // single vector on strided TP outputs to avoid two-byte PCIe writes.
+    if (gather) {
+        __shared__ Vec tile[N];
+        if (!(threadIdx.x % 32))
+            for (int t = 0; t < n; ++t)
+                tile[t].x[threadIdx.x / 32] = b(y[t]);
+        __syncthreads();
+        if (threadIdx.x < n)
+            *reinterpret_cast<Vec *>(o.y + threadIdx.x * o.outputStride() + row) = tile[threadIdx.x];
+    } else if (threadIdx.x % 32 == 0)
         for (int t = 0; t < n; ++t)
-            o.y[t * o.mat.n + row] = b(y[t]);
+            o.y[t * o.outputStride() + row] = b(y[t]);
+}
+// With only 768 output rows, one warp per row underfills the GPU.
+// Split tokens instead of K, preserving every dot product's FMA order.
+template <int Rows> __global__ void verifyStripe(Op op, int n, int parts) {
+    int base = (blockIdx.x / parts) * 8, start = (blockIdx.x % parts) * Rows;
+    int row = base + threadIdx.x / 32;
+    // A short tail may reread the preceding token, but never writes it.
+    int first = min(start, n - Rows);
+    float values[Rows]{};
+    dotRows<Rows, true>(op.mat, row, op.x + first * op.mat.k, Rows, values);
+    __shared__ Vec tile[Rows];
+    if (!(threadIdx.x % 32))
+        for (int j = 0; j < Rows; ++j)
+            tile[j].x[threadIdx.x / 32] = b(values[j]);
+    __syncthreads();
+    int j = threadIdx.x;
+    if (j < Rows && first + j >= start)
+        *reinterpret_cast<Vec *>(op.y + (first + j) * Hidden + base) = tile[j];
 }
 template <int N, bool FP8> __global__ void verifyHead(MatrixView w, const B *x, int n, float *logits) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     float y[N] = {};
     dotRows<N, FP8>(w, row, x, n, y);
+    __shared__ float tile[N][8];
     if (threadIdx.x % 32 == 0)
         for (int t = 0; t < n; ++t)
-            logits[t * Vocab + row] = y[t];
+            tile[t][threadIdx.x / 32] = y[t];
+    __syncthreads();
+    int i = threadIdx.x;
+    if (i < n * 8)
+        logits[(i / 8) * Vocab + blockIdx.x * 8 + i % 8] = tile[i / 8][i % 8];
 }
 template <int N> inline void projectBatch(cudaStream_t s, int n, int count, Op a, Op b, Op c, Op d, Op e) {
+    auto aligned = [](Op o) {
+        return !((o.mat.n | o.stride) & 7) && !(reinterpret_cast<uintptr_t>(o.y) % alignof(Vec));
+    };
+    bool gather = a.stride && aligned(a) && aligned(b) && aligned(c) && aligned(d) && aligned(e);
     if (a.mat.scale)
-        verifyProject<N, true><<<(count + 7) / 8, 256, 0, s>>>(n, a, b, c, d, e);
+        verifyProject<N, true><<<(count + 7) / 8, 256, 0, s>>>(n, a, b, c, d, e, gather);
     else
-        verifyProject<N, false><<<(count + 7) / 8, 256, 0, s>>>(n, a, b, c, d, e);
+        verifyProject<N, false><<<(count + 7) / 8, 256, 0, s>>>(n, a, b, c, d, e, gather);
 }
 // Use the exact width for typical DFly candidate counts. A four-token
 // draft needs five target rows including its anchor.
 template <int N> inline void batchHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits) {
     if (w.scale)
-        verifyHead<N, true><<<Vocab / 8, 256, 0, s>>>(w, x, n, logits);
+        verifyHead<N, true><<<w.n / 8, 256, 0, s>>>(w, x, n, logits);
     else
-        verifyHead<N, false><<<Vocab / 8, 256, 0, s>>>(w, x, n, logits);
+        verifyHead<N, false><<<w.n / 8, 256, 0, s>>>(w, x, n, logits);
 }
 void projectHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits) {
     switch (n) {
@@ -149,6 +218,17 @@ void Matmul::run(int n, Op a, Op b, Op c, Op d, Op e) {
         return;
     }
     int count = a.mat.n + b.mat.n + c.mat.n + d.mat.n + e.mat.n;
+    bool attention = a.mat.scale && count == a.mat.n && a.stride == Hidden && a.mat.n < Hidden &&
+                     (a.mat.k == 8192 || a.mat.k == 16384);
+    if (attention && count == Hidden / 4 && n >= 3 && !(reinterpret_cast<uintptr_t>(a.y) % alignof(Vec))) {
+        if (legacy && n > 4)
+            verifyStripe<4><<<count * 2 / 8, 256, 0, stream>>>(a, n, 2);
+        else {
+            int parts = (n + 1) / 2;
+            verifyStripe<2><<<count * parts / 8, 256, 0, stream>>>(a, n, parts);
+        }
+        return;
+    }
     if (n > 1) {
         if (n == 2)
             projectBatch<2>(stream, n, count, a, b, c, d, e);
@@ -160,6 +240,13 @@ void Matmul::run(int n, Op a, Op b, Op c, Op d, Op e) {
             projectBatch<5>(stream, n, count, a, b, c, d, e);
         else
             projectBatch<8>(stream, n, count, a, b, c, d, e);
+        return;
+    }
+    if (attention) {
+        if (a.mat.k == 16384)
+            tensorOutput<16384, 512><<<count, 512, 0, stream>>>(a.mat, a.x, a.y);
+        else
+            tensorOutput<8192, 128><<<count, 128, 0, stream>>>(a.mat, a.x, a.y);
         return;
     }
     if (a.mat.scale && count == Hidden && a.mat.n == Hidden && (a.mat.k == 8192 || a.mat.k == 16384)) {

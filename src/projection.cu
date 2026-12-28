@@ -5,6 +5,20 @@
 #endif
 
 namespace hy {
+// A narrower TP stripe can trigger a different split-K reduction, even
+// for the final partial tile. Use one FP32 sum for both BF16 and FP16.
+void Matmul::gemmEx(cublasOperation_t op, int m, int n, int k, float scale, const void *a, int lda,
+                    const void *x, int ldx, cudaDataType_t input, void *y, int ldy, cudaDataType_t output) const {
+    constexpr float zero = 0;
+    if (partitions > 1)
+        GPU(cublasSetWorkspace(handle, nullptr, 0));
+    auto status = cublasGemmEx(handle, op, CUBLAS_OP_N, m, n, k, &scale, a, input, lda, x, input, ldx,
+                               &zero, y, output, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (partitions > 1)
+        GPU(cublasSetWorkspace(handle, workspace, BlasBytes));
+    check(status, "cublasGemmEx");
+}
+
 template <class Out>
 void Matmul::multiply(cublasOperation_t op, int m, int n, int k, const void *a, int lda, const B *x, int ldx,
                       Out *y, int ldy, int batch, long long sa, long long sx, long long sy, float scale) const {
@@ -24,8 +38,7 @@ void Matmul::multiply(cublasOperation_t op, int m, int n, int k, const void *a, 
     constexpr float zero = 0;
     constexpr auto dtype = std::is_same_v<Out, float> ? CUDA_R_32F : CUDA_R_16BF;
     if (batch == 1)
-        GPU(cublasGemmEx(handle, op, CUBLAS_OP_N, m, n, k, &scale, a, CUDA_R_16BF, lda, x, CUDA_R_16BF, ldx,
-                         &zero, y, dtype, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        gemmEx(op, m, n, k, scale, a, lda, x, ldx, CUDA_R_16BF, y, ldy, dtype);
     else
         GPU(cublasGemmStridedBatchedEx(handle, op, CUBLAS_OP_N, m, n, k, &scale, a, CUDA_R_16BF, lda, sa, x,
                                        CUDA_R_16BF, ldx, sx, &zero, y, dtype, ldy, sy, batch,
@@ -86,6 +99,6 @@ void Matmul::gemm(Op o, int n) {
         multiply(CUBLAS_OP_T, half, n, 512, w.w, 512, o.x, 512, o.y, w.n, 2, half * 512, 0, half);
         return;
     }
-    multiply(CUBLAS_OP_T, w.n, n, w.k, w.w, w.k, o.x, w.k, o.y, w.n);
+    multiply(CUBLAS_OP_T, w.n, n, w.k, w.w, w.k, o.x, w.k, o.y, o.outputStride());
 }
 } // namespace hy

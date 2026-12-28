@@ -576,7 +576,8 @@ struct Store::Allocations {
     }
 };
 Store::~Store() = default;
-Store::Store(const string &dir, const Options &o, int first, int end, bool streamExperts)
+Store::Store(const string &dir, const Options &o, int first, int end,
+             const std::function<bool(bool)> &prepareRanks)
     : mem(std::make_unique<Allocations>(dir)) {
     auto cfg = load(Path(dir) / "config.json");
     auto &c = field(cfg, "text_config");
@@ -666,27 +667,57 @@ Store::Store(const string &dir, const Options &o, int first, int end, bool strea
             shape.push_back(w);
         return static_cast<const float *>(device(files.get(k, "F32", shape)));
     };
+    const int parts = model.format == Format::Int4 && tensorParallel(o) ? o.tp : 1;
+    // Account for rank scratch and sliding rings before computing the
+    // automatic expert budget. The callback also checks duplex transfers.
+    const bool streamExperts = prepareRanks && prepareRanks(parts > 1);
+    auto upload = [&](int rank, const Tensor &t) -> const void * {
+        if (rank <= 0)
+            return device(t);
+        auto &dst = mem->remote.emplace_back(rank, nullptr).second;
+        GPU(cudaSetDevice(rank));
+        auto rc = cudaMalloc(&dst, t.bytes);
+        if (rc == cudaSuccess)
+            rc = cudaMemcpy(dst, t.data, t.bytes, cudaMemcpyHostToDevice);
+        GPU(cudaSetDevice(0));
+        GPU(rc);
+        stats.deviceBytes += t.bytes;
+        return dst;
+    };
     // Only projections with a compact-aware GEMV and a bounded GEMM
     // scratch path may opt in. Embeddings and absorbed MLA use direct
     // weight pointers. Draft sizes stay independent of the cache split.
-    auto linear = [&](const string &key, int n, int k, bool allowFP8 = false, bool compact = false) {
+    auto linear = [&](const string &key, int n, int k, bool allowFP8 = false, bool compact = false,
+                      int rank = -1) {
         const string w = key + ".weight";
         const bool f8 = files.tensors.count(w + "_scale");
         require(!f8 || allowFP8, "Unsupported FP8 projection " + key);
-        const auto &t = files.get(w, f8 ? "F8_E4M3" : "BF16", {n, k});
+        const int rows = n;
+        if (rank >= 0) {
+            require(n % (parts * 8) == 0, "Misaligned TP projection " + key);
+            n /= parts;
+        }
+        auto slice = [&](Tensor t) {
+            if (rank >= 0) {
+                t.bytes /= parts;
+                t.data += rank * t.bytes;
+            }
+            return t;
+        };
+        auto t = slice(files.get(w, f8 ? "F8_E4M3" : "BF16", {rows, k}));
         if (quant && compact && !f8 && k % 256 == 0) {
             DenseEncoder pack(t.bytes);
             transfers.encode(pack, t);
             if (pack.size() < t.bytes) {
                 Tensor blob{pack.data(), "U8", {}, pack.size()};
-                return pack.view(device(blob), n, k);
+                return pack.view(upload(rank, blob), n, k);
             }
         }
-        MatrixView out{device(t), nullptr, n, k};
+        MatrixView out{upload(rank, t), nullptr, n, k};
         if (f8) {
             require(n % 128 == 0 && k % 128 == 0, "Non-block FP8 " + key);
-            const auto &scales = files.get(w + "_scale", "BF16", {n / 128, k / 128});
-            out.scale = static_cast<const B *>(device(scales));
+            auto scales = slice(files.get(w + "_scale", "BF16", {rows / 128, k / 128}));
+            out.scale = static_cast<const B *>(upload(rank, scales));
             for (size_t i = 0; i < scales.bytes; i += sizeof(B)) {
                 B bits;
                 std::memcpy(&bits, scales.data + i, sizeof(bits));
@@ -699,12 +730,27 @@ Store::Store(const string &dir, const Options &o, int first, int end, bool strea
         return HC{fp(p + "fn", last ? 4 : 8, 4 * Hidden), fp(p + "base", last ? 4 : 8),
                   fp(p + "scale", last ? 1 : 2), bf(gamma, Hidden), last ? nullptr : bf(after, Hidden)};
     };
-    if (first == 0)
-        model.embed = linear("model.embed_tokens", Vocab, Hidden);
-    if (end == Layers)
-        model.head = linear("lm_head", Vocab, Hidden, false, true);
-    if (end == Layers)
+    if (first == 0) {
+        // Free 708 MiB on the coordinator. Only one 6 KiB row per input
+        // token is read over P2P, including by the shared draft embedding.
+        int owner = 0;
+        for (int r = parts - 1; r > 0; --r)
+            if (tryPeerAccess(0, r)) {
+                owner = r;
+                break;
+            }
+        auto &embedding = files.get("model.embed_tokens.weight", "BF16", {Vocab, Hidden});
+        model.embed = {upload(owner, embedding), nullptr, Vocab, Hidden};
+    }
+    if (end == Layers) {
+        if (parts > 1) {
+            for (int r = 0; r < parts; ++r)
+                model.vocab.push_back(linear("lm_head", Vocab, Hidden, false, true, r));
+            model.head = model.vocab.front();
+        } else
+            model.head = linear("lm_head", Vocab, Hidden, false, true);
         model.final = hc("model.hc_head.hc_head_", "model.norm.weight", "", true);
+    }
     for (int i = first; i < end; ++i) {
         auto &l = model.layers[i];
         const string p = "model.layers." + to_string(i) + ".", a = p + "self_attn.", m = p + "mlp.";
@@ -716,10 +762,20 @@ Store::Store(const string &dir, const Options &o, int first, int end, bool strea
                    m + (i ? "combine_output_norm.weight" : "post_fc2_norm.weight"));
         l.a.qa = linear(a + "q_a_proj", 1024, Hidden, false, true);
         l.a.kva = linear(a + "kv_a_proj_with_mqa", 576, Hidden, false, true);
-        l.a.qb = linear(a + "q_b_proj", heads * 256, 1024, true);
-        l.a.kvb = linear(a + "kv_b_proj", heads * 448, 512, false, heads == 64);
-        l.a.gate = linear(a + "linear_gate", heads * 256, Hidden, true);
-        l.a.out = linear(a + "o_proj", Hidden, heads * 256, true);
+        if (parts > 1)
+            l.tensors.resize(parts);
+        auto project = [&](MatrixView TensorShard::*field, const string &key, int n, int k,
+                           bool fp8 = false, bool pack = true) {
+            if (l.tensors.empty())
+                return linear(key, n, k, fp8, pack);
+            for (int r = 0; r < parts; ++r)
+                l.tensors[r].*field = linear(key, n, k, fp8, pack, r);
+            return l.tensors.front().*field;
+        };
+        l.a.qb = project(&TensorShard::qb, a + "q_b_proj", heads * 256, 1024, true, false);
+        l.a.kvb = project(&TensorShard::kvb, a + "kv_b_proj", heads * 448, 512, false, heads == 64);
+        l.a.gate = project(&TensorShard::gate, a + "linear_gate", heads * 256, Hidden, true, false);
+        l.a.out = project(&TensorShard::out, a + "o_proj", Hidden, heads * 256, true, false);
         require(bool(l.a.qb.scale) == bool(l.a.gate.scale), "Mismatched Q/gate formats");
         l.a.qnorm = bf(a + "q_a_layernorm.weight", 1024);
         l.a.knorm = bf(a + "kv_a_layernorm.weight", 512);
@@ -749,16 +805,32 @@ Store::Store(const string &dir, const Options &o, int first, int end, bool strea
             };
             l.gate = copy("gate_proj", ptr);
             l.up = copy("up_proj", ptr + bytes);
+        } else if (parts > 1 && i) {
+            // Rank zero produces the router packet. Assign its shared
+            // stripe to rank one. Keep the stripes contiguous so cuBLAS
+            // can still process each original panel separately.
+            auto distribute = [&](MatrixView TensorShard::*field, const string &name) {
+                auto t = files.get(dense + name + ".weight", "BF16", {Width, Hidden});
+                size_t stripe = t.bytes / parts;
+                for (int r = 1; r < parts; ++r) {
+                    int count = r == 1 ? 2 : 1;
+                    t.bytes = stripe * count;
+                    l.tensors[r].*field = {upload(r, t), nullptr, count * (Width / parts), Hidden};
+                    t.data += t.bytes;
+                }
+            };
+            distribute(&TensorShard::gateProj, "gate_proj");
+            distribute(&TensorShard::upProj, "up_proj");
         } else {
-            l.gate = linear(dense + "gate_proj", width, Hidden, false, true);
-            l.up = linear(dense + "up_proj", width, Hidden, false, true);
+            l.gate = project(&TensorShard::gateProj, dense + "gate_proj", width, Hidden);
+            l.up = project(&TensorShard::upProj, dense + "up_proj", width, Hidden);
         }
-        l.down = linear(dense + "down_proj", Hidden, width, false, true);
+        l.down = project(&TensorShard::downProj, dense + "down_proj", Hidden, width);
         if (i) {
             l.router = linear(m + "gate", Experts, Hidden, false, true);
             l.bias = fp(m + "gate.e_score_correction_bias", Experts);
             l.in = linear(m + "routed_expert_down_proj", Width, Hidden, false, true);
-            l.out = linear(m + "routed_expert_up_proj", Hidden, Width, false, true);
+            l.out = project(&TensorShard::routed, m + "routed_expert_up_proj", Hidden, Width);
         }
         if (memoryLayer(i)) {
             auto &e = l.mem;

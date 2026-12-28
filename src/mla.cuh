@@ -2,12 +2,67 @@
 #include "attention_launch.cuh"
 #include "kv.cuh"
 #include "matmul.h"
+#include "stripe_sync.cuh"
 #ifdef HY4_FLASHINFER
 #include <flashinfer/attention/scheduler.cuh>
 #include <flashinfer/attention/mla.cuh>
 #endif
 
 namespace hy {
+// Decode and verification K absorption. Consume a local Q stripe
+// before the ranks join. Only the 64 rotary columns and the absorbed
+// queries are needed by the shared latent attention kernel.
+__global__ void absorbHeads(MatrixView kvb, const B *local, B *q, B *absorbed, int pitch = 0) {
+    int h = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    auto x = local + (blockIdx.z * pitch + h) * 256;
+    auto w = static_cast<const B *>(kvb.w) + h * 448 * 512;
+    if (q && local != q && col < 64)
+        q[(blockIdx.z * 32 + h) * 256 + 192 + col] = x[192 + col];
+    float sum = 0;
+#pragma unroll 4
+    for (int j = 0; j < 192; j += 8) {
+        Vec z = vec(x + j);
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            sum = fmaf(f(w[(j + k) * 512 + col]), f(z.x[k]), sum);
+    }
+    absorbed[(blockIdx.z * 32 + h) * 512 + col] = b(sum);
+}
+// One warp per value. Keep the legacy GEMV lane order and coalesce
+// the eight results of each block before writing the coordinator.
+struct ValueGate {
+    const B *values;
+    const float *factor;
+    PeerRows rows;
+};
+__global__ void projectValues(MatrixView kvb, const B *latent, B *output, ValueGate gate, int pitch = 0,
+                              const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
+    link.release(ticket);
+    latent += blockIdx.y * pitch * 512;
+    output += blockIdx.y * 32 * 256;
+    int t = threadIdx.x, lane = t % 32, row = blockIdx.x * 8 + t / 32;
+    int h = row / 256;
+    int localRow = blockIdx.y * gridDim.x * 8;
+    float scale = gate.values ? gate.factor[localRow / 256 + h] : 0.f;
+    auto w = static_cast<const B *>(kvb.w) + (h * 448 + 192 + row % 256) * 512;
+    float sum = 0;
+#pragma unroll
+    for (int i = 0; i < 512; i += 32)
+        sum = fmaf(f(w[i + lane]), f(latent[h * 512 + i + lane]), sum);
+    sum = warp(sum);
+    __shared__ Vec tile;
+    if (!lane) {
+        B value = b(sum);
+        if (gate.values)
+            value = b(roundB(f(value) * scale) * roundB(sig(f(gate.values[localRow + row]))));
+        tile.x[t / 32] = value;
+    }
+    __syncthreads();
+    if (!t) {
+        reinterpret_cast<Vec *>(output)[blockIdx.x] = tile;
+        gate.rows.store(blockIdx.y * (32 * 256 / 8) + blockIdx.x, tile);
+    }
+}
 // Global KV consists of one normalized 512-vector plus a shared rotary key.
 // The original [32,448,512] KV projection stays in checkpoint order.
 __global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *base) {
@@ -131,19 +186,28 @@ struct MlaWorkspace {
         require(false, "Rebuild with HY4_FLASHINFER_DIR pointing to FastLLM third_party");
 #endif
     }
-    void run(Matmul &mm, Attn a, Cache c, const int *base, const int *chosen, int n, B *q, const B *gate,
-             B *absorbed, B *latent, float *lse, B *output, int history) {
+    static void project(Matmul &mm, MatrixView kvb, bool key, int n, int rank, const B *src, B *dst) {
         // cuBLAS may change the reduction tree when the column count
         // changes. Verify with exactly the two single-row GEMVs used by
         // ordinary decoding, including for the last partial draft.
         int columns = n <= MaxVerifyRows && !mm.legacy ? 1 : n;
-        auto w = static_cast<const B *>(a.kvb.w);
+        int heads = kvb.n / 448;
+        int in = key ? 256 : 512, out = key ? 512 : 256;
+        int pitch = (rank ? heads : 32) * in;
+        auto w = static_cast<const B *>(kvb.w) + (key ? 0 : 192 * 512);
         for (int row = 0; row < n; row += columns)
-            mm.multiply(CUBLAS_OP_N, 512, columns, 192, w, 512, q + row * 32 * 256, 32 * 256,
-                        absorbed + row * 32 * 512, 32 * 512, 32, 448 * 512, 256, 512);
+            mm.multiply(key ? CUBLAS_OP_N : CUBLAS_OP_T, out, columns, key ? 192 : 512, w, 512,
+                        src + row * pitch, pitch, dst + (row * 32 + rank * heads) * out, 32 * out,
+                        heads, 448 * 512, in, out);
+    }
+    template <class Project>
+    void run(Matmul &mm, Attn a, Cache c, const int *base, const int *chosen, int n, B *q, const B *gate,
+             B *absorbed, B *latent, float *lse, B *output, int history, Project projection,
+             PeerRows owners = {}, bool gated = false) {
+        projection(true, q, absorbed);
         if (split) {
             launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split, native,
-                      mm.transient, history);
+                      mm.transient, history, owners, gated ? a.sink : nullptr);
         }
 #ifdef HY4_FLASHINFER
         else {
@@ -176,10 +240,9 @@ struct MlaWorkspace {
             }
         }
 #endif
-        for (int row = 0; row < n; row += columns)
-            mm.multiply(CUBLAS_OP_T, 256, columns, 512, w + 192 * 512, 512, latent + row * 32 * 512, 32 * 512,
-                        output + row * 32 * 256, 32 * 256, 32, 448 * 512, 512, 256);
-        mlaGate<<<n * 32, 256, 0, mm.stream>>>(output, gate, lse, a.sink);
+        projection(false, latent, output);
+        if (!gated)
+            mlaGate<<<n * 32, 256, 0, mm.stream>>>(output, gate, lse, a.sink);
     }
 };
 } // namespace hy

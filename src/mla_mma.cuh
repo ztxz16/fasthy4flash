@@ -237,21 +237,21 @@ __global__ void __launch_bounds__(256) mlaMma(Cache c, const int *base, const in
         write(row + 8, col, acc[i].z, acc[i].w);
     }
 }
-// Each split covers exactly 32 keys. Reuse one KV tile across all heads;
-// do not emulate BF16 MMA with warp shuffles on pre-Ampere devices.
-template <bool FP8 = false>
+// Each split covers 32 keys. For a single query distribute the heads
+// over four blocks to keep more SMs busy even with a short history.
+template <bool FP8 = false, int Heads = 4>
 __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *absorbed, const B *q,
                           float *partials) {
-    constexpr int Heads = 4, Threads = 32 * 32 / Heads;
+    constexpr int Threads = 256, Panel = Heads * (Threads / 32);
     static_assert(MlaDecodeSplits == 64);
     __shared__ __align__(16) B tile[32][584];
-    __shared__ float prob[32][32];
+    __shared__ float prob[Panel][32];
     int r = blockIdx.y, pos = c.bind(base, r, 32);
     int begin = blockIdx.x * 32, valid = min(32, visibleKeys(pos) - begin);
     if (valid <= 0)
         return;
-    int t = threadIdx.x, lane = t % 32, h = t / 32 * Heads;
-    int offset = (r * gridDim.x + blockIdx.x) * 32;
+    int t = threadIdx.x, lane = t % 32, h = t / 32 * Heads, first = blockIdx.z * Panel;
+    int offset = (r * gridDim.x + blockIdx.x) * 32 + first;
     for (int i = t; i < 32 * 72; i += Threads) {
         int row = i / 72, v = i % 72;
         int k = begin + min(row, valid - 1);
@@ -265,12 +265,12 @@ __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *
     }
     __syncthreads();
     float dot[Heads]{};
-#pragma unroll 4
+#pragma unroll (Heads == 1 ? 36 : 4)
     for (int i = 0; i < 72; ++i) {
         Vec k = vec(tile[lane] + i * 8);
 #pragma unroll
         for (int j = 0; j < Heads; ++j) {
-            int idx = r * 32 + h + j;
+            int idx = r * 32 + first + h + j;
             Vec a = vec(i < 64 ? absorbed + idx * 512 + i * 8 : q + idx * 256 + 192 + (i - 64) * 8);
 #pragma unroll
             for (int u = 0; u < 8; ++u)
@@ -289,7 +289,7 @@ __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *
     }
     __syncthreads();
     float acc[Heads][16]{};
-#pragma unroll 2
+#pragma unroll (Heads == 1 ? 8 : 2)
     for (int i = 0; i < 32; ++i) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
@@ -311,8 +311,9 @@ __global__ void mlaVerify(Cache c, const int *base, const int *chosen, const B *
                 make_float2(acc[j][2 * v], acc[j][2 * v + 1]);
 }
 __global__ void mlaMerge(const int *base, const Placement *rows, int splits, const float *partials, B *out,
-                         float *lse) {
+                         float *lse, PeerRows owners = {}, const float *sink = nullptr) {
     int r = blockIdx.y, head = blockIdx.x, tid = threadIdx.x;
+    int localHeads = owners.dst[1] ? 8 : 16;
     int count = visibleKeys(rows ? rows[r].position : *base + r);
     int n = (count - 1) / (2048 / splits) + 1;
     const float *p = partials + (r * splits * 32 + head) * 514;
@@ -331,7 +332,14 @@ __global__ void mlaMerge(const int *base, const Placement *rows, int splits, con
         }
         sum = warp(sum);
         if (!tid) {
-            lse[r * 32 + head] = mx + __logf(sum);
+            float logSum = mx + __logf(sum);
+            if (sink) {
+                // Place the FP32 factors just after the owner's latent rows.
+                auto dst = head < localHeads ? lse :
+                    reinterpret_cast<float *>(owners.dst[head / localHeads - 1] + gridDim.y * localHeads * 512);
+                dst[r * localHeads + head % localHeads] = sig(logSum - sink[head]);
+            } else
+                lse[r * 32 + head] = logSum;
             inv = 1.f / sum;
         }
     }
@@ -342,7 +350,13 @@ __global__ void mlaMerge(const int *base, const Placement *rows, int splits, con
         x += factor[j] * v.x;
         y += factor[j] * v.y;
     }
-    *reinterpret_cast<unsigned *>(out + (r * 32 + head) * 512 + tid * 2) = bits(b(x * inv), b(y * inv));
+    int pitch = 32;
+    if (owners.dst[0] && head >= localHeads) {
+        out = owners.dst[head / localHeads - 1];
+        head %= localHeads;
+        pitch = localHeads;
+    }
+    *reinterpret_cast<unsigned *>(out + (r * pitch + head) * 512 + tid * 2) = bits(b(x * inv), b(y * inv));
 }
 inline NativeMla prepareMla(int device, bool fp8 = false) {
     int major, limit;

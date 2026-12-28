@@ -114,12 +114,19 @@ __global__ void storeHalf(const float *sums, const Extra *weights, const Extra *
 template <class Out>
 bool Matmul::accelerated(cublasOperation_t op, int m, int n, int k, const B *a, int lda, const B *x, int ldx,
                          Out *y, int ldy, int batch, long long sa, long long sx, long long sy, float scale) const {
-    if ((m == Hidden && k == 13824) || m < 256 || k < 128 || (m | k | lda | ldx | sa | sx) % 8 ||
+    // The first dense layer has many exceptional values. Preserve its
+    // tile-local correction path for the TP4 output stripes as well.
+    if (k == 13824 || m < 256 || k < 128 || (m | k | lda | ldx | sa | sx) % 8 ||
         (uintptr_t(a) | uintptr_t(x)) % 16 || (op != CUBLAS_OP_T && op != CUBLAS_OP_N))
         return false;
     size_t capacity = (scratch - transient) * sizeof(B);
-    size_t fixed = size_t(batch) * m * (sizeof(half) * k + Meta);
-    size_t unit = size_t(batch) * (sizeof(half) * k + sizeof(float) * m + Meta);
+    // Keep the prefill boundaries of the unsplit projection. A larger
+    // token tile can select a different cuBLAS reduction, even with FP32
+    // outputs. MLA partitions its head batch, other projections split M.
+    size_t fullBatch = batch == 1 ? 1 : size_t(batch) * partitions;
+    size_t fullRows = batch == 1 ? size_t(m) * partitions : m;
+    size_t fixed = fullBatch * fullRows * (sizeof(half) * k + Meta);
+    size_t unit = fullBatch * (sizeof(half) * k + sizeof(float) * fullRows + Meta);
     if (fixed + 256 * unit > capacity)
         return false;
     int step = std::min<size_t>((n + 7) / 8 * 8, (capacity - fixed) / unit / 128 * 128);
@@ -144,8 +151,7 @@ bool Matmul::accelerated(cublasOperation_t op, int m, int n, int k, const B *a, 
         packHalf<false><<<dim3(rows, 1, batch), 256, 0, stream>>>(
             src, ldx, sx, rows, k, z, ex);
         if (batch == 1)
-            GPU(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, rows, k, &alpha, w, CUDA_R_16F, k, z,
-                             CUDA_R_16F, k, &beta, o, CUDA_R_32F, m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            gemmEx(CUBLAS_OP_T, m, rows, k, alpha, w, k, z, k, CUDA_R_16F, o, m, CUDA_R_32F);
         else
             GPU(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, rows, k, &alpha, w, CUDA_R_16F,
                                            k, m * k, z, CUDA_R_16F, k, rows * k,

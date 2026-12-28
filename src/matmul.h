@@ -6,6 +6,8 @@ struct Op {
     MatrixView mat;
     const B *x;
     B *y;
+    int stride = 0; // TP writes a slice of each destination token.
+    __host__ __device__ int outputStride() const { return stride ? stride : mat.n; }
 };
 struct Matmul {
     static constexpr size_t ScratchElements = size_t(Hidden) * 16384;
@@ -17,7 +19,12 @@ struct Matmul {
     bool splitKV = false;
     bool legacy = false;
     B *transient = nullptr;
+    int partitions = 1;
+    static constexpr size_t BlasBytes = 32ul << 20;
+    Byte *workspace = nullptr;
     void configure(int device, bool fastPrefill, bool scalesFit);
+    void gemmEx(cublasOperation_t op, int m, int n, int k, float scale, const void *a, int lda,
+                const void *x, int ldx, cudaDataType_t input, void *y, int ldy, cudaDataType_t output) const;
     // Column-major C = scale * op(A) * X. A and X always store BF16.
     template <class Out>
     void multiply(cublasOperation_t op, int m, int n, int k, const void *a, int lda, const B *x, int ldx,

@@ -2,6 +2,7 @@
 #include "fasthy4flash.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -85,6 +86,15 @@ struct Attn {
     const float *sink;
     Index index{};
 };
+// Complete output rows, including whole FP8 scale tiles. Rank zero uses
+// the same views as its peers, with no unsplit copy of these weights.
+struct TensorShard {
+    MatrixView qb, kvb, gate, out;
+    MatrixView gateProj, upProj, downProj, routed;
+};
+inline bool tensorParallel(const Options &o) {
+    return (o.tp == 2 || o.tp == 4) && o.ep == 1;
+}
 struct Layer {
     HC attn, mlp;
     Attn a;
@@ -92,6 +102,15 @@ struct Layer {
     const float *bias = nullptr;
     Expert experts{}, cold{};
     std::vector<Shard> ranks;
+    std::vector<TensorShard> tensors;
+    // The shared expert assigns the coordinator's rows to rank one.
+    // Prefill and decode both write panels in the original row order.
+    int gateOffset(int rank) const {
+        int offset = 0;
+        for (int r = 0; r < rank; ++r)
+            offset += tensors[r].gateProj.n;
+        return offset;
+    }
     int resident = 0;
     const int *map = nullptr;
     int *counts = nullptr;
@@ -127,6 +146,7 @@ struct Model {
     Draft draft{};
     Format format;
     MatrixView embed, head;
+    std::vector<MatrixView> vocab;
     HC final;
     Layer layers[Layers];
 };
@@ -156,7 +176,8 @@ struct Store {
     Stats stats;
     bool projectionScalesFit = true;
     bool direct = false; // All host INT4 planes are DMA-ready and UVA mapped.
-    Store(const std::string &, const Options &, int first, int end, bool streamExperts = false);
+    Store(const std::string &, const Options &, int first, int end,
+          const std::function<bool(bool)> &prepareRanks = {});
     ~Store();
     int exchangeWindow() const;
     Promotions *decodePlan = nullptr; // Mapped per-layer storage owned by the engine.

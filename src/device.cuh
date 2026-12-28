@@ -1,5 +1,6 @@
 #pragma once
 #include "matmul.h"
+#include "stripe_sync.cuh"
 
 namespace hy {
 __global__ void embed(MatrixView tokens, const int *input, B *streams, const ImageSpan *span = nullptr,
@@ -75,7 +76,8 @@ __global__ void hyperDotTile(HC hc, const B *h, float *tmp, int n) {
         tmp[token * 216 + (t % 9) * 24 + group] = (p[0] + p[2]) + (p[1] + p[3]);
     }
 }
-__global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float *post, int rows) {
+__global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float *post, int rows,
+                             PeerRows peers = {}) {
     __shared__ float gates[4];
     int t = threadIdx.x, lane = t % 32, j = t / 32;
     // Fetch the four residual streams and gamma while the gates reduce.
@@ -114,11 +116,15 @@ __global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int col = t + i * 768;
-        out[blockIdx.x * Hidden + col] = b(roundB(vals[i] * r) * gamma[i]);
+        B v = b(roundB(vals[i] * r) * gamma[i]);
+        out[blockIdx.x * Hidden + col] = v;
+        peers.publish(blockIdx.x * Hidden + col, v);
     }
 }
-__global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, const float *post) {
+__global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, const float *post,
+                             ProjectionReady ready = {}) {
     int t = threadIdx.x;
+    ready.wait();
     float sum = 0, val[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -142,7 +148,7 @@ __global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, con
 // One CTA owns a 512-element stream tile. Re-reading the 6 KiB FFN output
 // from L1 avoids a grid barrier and a second trip through the residual.
 __global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, const float *post,
-                            const float *next, float *tmp) {
+                            const float *next, float *tmp, ProjectionReady ready = {}) {
     int tid = threadIdx.x;
     streams += blockIdx.y * 4 * Hidden;
     y += blockIdx.y * Hidden;
@@ -164,6 +170,7 @@ __global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, cons
         }
     }
     __shared__ float last[4][128];
+    ready.wait();
     // Preload 512 independent residual channels while the other lanes
     // contribute to the RMS. Reuse their rounded outputs for all nine dots.
     float val = 0, laneWeight = 0, skip = 0, gain = 0;

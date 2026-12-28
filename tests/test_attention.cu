@@ -288,6 +288,39 @@ void checkSlidingRing() {
     commitSliding<<<dim3(14, ring), 256>>>(compact, base.ptr + 2, keys.ptr, newPe.ptr, n);
     GPU(cudaDeviceSynchronize());
     require(std::equal(ref.ptr, ref.ptr + n * width, actual.ptr), "Direct sliding output changed");
+    auto checkRing = [&](auto count) {
+        constexpr int parts = decltype(count)::value;
+        // Reassemble the local rings into the full output on one GPU. This
+        // also exercises the last partial tile and a wrap after the first chunk.
+        constexpr int local = 64 / parts, cols = local * 256, per = local * 448;
+        Buffer<B> partQ(n * cols), partGate(n * cols), partKV(n * per), history(ring * per);
+        Buffer<B> historyPe(ring * 64);
+        Cache shard{history.ptr, historyPe.ptr, nullptr, nullptr, ring, ring, nullptr};
+        std::fill_n(actual.ptr, n * width, B{});
+        bool pair = prepareSliding<local>(device);
+        for (int rank = 0; rank < parts; ++rank) {
+            auto split = [&](B *dst, const B *src, int rows, int stride) {
+                for (int i = 0; i < rows; ++i)
+                    std::copy_n(src + (parts * i + rank) * stride, stride, dst + i * stride);
+            };
+            split(partQ.ptr, rotated.ptr, n, cols);
+            split(partGate.ptr, gate.ptr, n, cols);
+            split(partKV.ptr, keys.ptr, n, per);
+            split(history.ptr, kv.ptr, first, per);
+            std::copy_n(pe.ptr, first * 64, historyPe.ptr);
+            slidingTiles<local>(nullptr, shard, base.ptr + 2, n, partQ.ptr, partKV.ptr, newPe.ptr, partGate.ptr,
+                                sinks.ptr + rank * local, actual.ptr + rank * cols, pair);
+            commitSliding<<<dim3(per / (8 * 128), ring), 128>>>(shard, base.ptr + 2, partKV.ptr, newPe.ptr, n);
+            GPU(cudaDeviceSynchronize());
+            for (int row = cap - ring; row < cap; ++row) {
+                auto src = kv.ptr + row * entry + rank * per;
+                require(std::equal(src, src + per, history.ptr + row % ring * per), "TP sliding ring changed");
+            }
+        }
+        require(std::equal(ref.ptr, ref.ptr + n * width, actual.ptr), "TP sliding prefill changed");
+    };
+    checkRing(std::integral_constant<int, 2>{});
+    checkRing(std::integral_constant<int, 4>{});
     for (int row = cap - ring; row < cap; ++row) {
         require(std::equal(kv.ptr + row * entry, kv.ptr + (row + 1) * entry, small.ptr + row % ring * entry),
                 "Direct sliding KV changed");
@@ -343,6 +376,69 @@ template <int Heads, int Length> void checkAttention(int first) {
         attendWindow<<<dim3((n + 1) / 2, Heads), 512>>>(base.ptr + 2, c, n, q.ptr, gate.ptr, sink.ptr, z.ptr);
         GPU(cudaDeviceSynchronize());
         require(std::equal(a.ptr, a.ptr + total, z.ptr), "Paired verification changed sliding attention");
+        auto checkWindow = [&](auto count) {
+            constexpr int parts = decltype(count)::value;
+            constexpr int h = Heads / parts, cols = h * 256;
+            Buffer<B> partQ(n * cols), partGate(n * cols), partKV(cap * h * 448);
+            auto shard = c;
+            shard.kv = partKV.ptr;
+            for (int rank = 0; rank < parts; ++rank) {
+                for (int i = 0; i < cap; ++i)
+                    std::copy_n(kv.ptr + (parts * i + rank) * h * 448, h * 448, partKV.ptr + i * h * 448);
+                for (int i = 0; i < n; ++i) {
+                    std::copy_n(q.ptr + (parts * i + rank) * cols, cols, partQ.ptr + i * cols);
+                    std::copy_n(gate.ptr + (parts * i + rank) * cols, cols, partGate.ptr + i * cols);
+                }
+                for (bool paired : {false, true}) {
+                    std::fill_n(z.ptr, total, B{});
+                    if (paired)
+                        attendWindow<<<dim3((n + 1) / 2, h), 512>>>(base.ptr + 2, shard, n, partQ.ptr,
+                                                                     partGate.ptr, sink.ptr + rank * h,
+                                                                     z.ptr + rank * cols);
+                    else
+                        attend<h, false, false, 32, false, true><<<dim3(h, n), 1024>>>(
+                            base.ptr + 2, shard, partQ.ptr, partGate.ptr, sink.ptr + rank * h, nullptr,
+                            z.ptr + rank * cols);
+                    GPU(cudaDeviceSynchronize());
+                    for (int t = 0; t < n; ++t) {
+                        auto off = (t * parts + rank) * cols;
+                        require(std::equal(a.ptr + off, a.ptr + off + cols, z.ptr + off), "TP attention changed");
+                    }
+                }
+            }
+            // Two non-adjacent positions on different rings, in reverse
+            // slot order. Compare both the coordinator and peer copies
+            // against two independent single-row launches.
+            Buffer<Placement> slots(2);
+            slots[0] = {1, first, first, first + 1};
+            slots[1] = {0, 17, 17, 18};
+            Buffer<B> rings(2 * cap * h * 448), keys(2 * cap * 64), peer(2 * Heads * 256);
+            init(rings, 2 * cap * h * 448);
+            init(keys, 2 * cap * 64);
+            shard.kv = rings.ptr;
+            shard.pe = keys.ptr;
+            Buffer<int> pos(2);
+            pos[0] = first;
+            pos[1] = 17;
+            Buffer<B> ref(2 * Heads * 256);
+            for (int t = 0; t < 2; ++t)
+                attend<h, false, false, 32, false, true><<<h, 1024>>>(
+                    pos.ptr + t, shard.slot(1 - t, h), partQ.ptr + t * cols, partGate.ptr + t * cols,
+                    sink.ptr, nullptr, ref.ptr + t * Heads * 256);
+            shard.rows = slots.ptr;
+            PeerRows peers{};
+            peers.dst[0] = peer.ptr;
+            attend<h, false, false, 8, false, true><<<dim3(h, 2), 256>>>(
+                base.ptr + 2, shard, partQ.ptr, partGate.ptr, sink.ptr, nullptr, z.ptr, peers);
+            GPU(cudaDeviceSynchronize());
+            for (int t = 0; t < 2; ++t) {
+                int i = t * Heads * 256;
+                for (auto dst : {z.ptr, peer.ptr})
+                    require(std::equal(ref.ptr + i, ref.ptr + i + cols, dst + i), "TP batch slot mismatch");
+            }
+        };
+        checkWindow(std::integral_constant<int, 2>{});
+        checkWindow(std::integral_constant<int, 4>{});
     }
     tiledAttention<Heads, Length>
         <<<dim3(Heads, (n + 15) / 16), 256>>>(base.ptr + 2, c, q.ptr, gate.ptr, sink.ptr, n, z.ptr, work.ptr);

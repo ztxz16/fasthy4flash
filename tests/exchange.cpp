@@ -82,7 +82,7 @@ void verify(const Store &store, const Expert &ref) {
             continue;
         }
         int width = 0;
-        for (int r = 0; r < 2; ++r) {
+        for (size_t r = 0; r < l.ranks.size(); ++r) {
             auto &shard = l.ranks[r];
             auto p = shard.part;
             if (slot < p.begin || slot >= p.end)
@@ -100,7 +100,8 @@ void verify(const Store &store, const Expert &ref) {
 
 int main(int argc, char **argv) {
     try {
-        require(argc == 2, "Pass a Hy4.1 Flash checkpoint and make two GPUs visible");
+        bool four = argc == 3 && !std::strcmp(argv[2], "--tp4");
+        require(argc == 2 || four, "Usage: exchange_test CHECKPOINT [--tp4]");
         Options o;
         o.cache = 0;
         Store source(argv[1], o, 2, 3);
@@ -110,11 +111,15 @@ int main(int argc, char **argv) {
         // stripes on GPU 0 and seventeen on GPU 1.
         double unit = double(source.stats.hostBytes / Experts) / (1ull << 30);
         o.cache = 24 * unit;
-        for (auto [tp, ep] : {std::pair{1, 1}, std::pair{2, 1}, std::pair{2, 2}}) {
+        for (auto [tp, ep] : {std::pair{1, 1}, std::pair{2, 1}, std::pair{2, 2}, std::pair{4, 1}}) {
+            if (tp == 4 && !four)
+                continue;
             o.tp = tp;
             o.ep = ep;
             if (tp == 2)
                 o.deviceCache = {7 * unit, 17 * unit};
+            if (tp == 4)
+                o.deviceCache = {0, 5 * unit, 8 * unit, 11 * unit};
             Store store(argv[1], o, 2, 3);
             auto &l = store.model.layers[2];
             require(l.resident == 24 && l.map && l.counts, "Invalid mixed placement");

@@ -5,15 +5,54 @@
 #include <cfloat>
 
 namespace hy {
-__device__ inline int warpMin(int x) {
-#if __CUDA_ARCH__ >= 800
-    return __reduce_min_sync(0xffffffff, x);
-#else
+struct Route {
+    float score;
+    int id;
+    __device__ Route pick(Route other, bool best) const {
+        bool first = score > other.score || (score == other.score && id < other.id);
+        return first == best ? *this : other;
+    }
+    __device__ Route exchange(int offset, bool descending) const {
+        Route other{__shfl_xor_sync(0xffffffff, score, offset), __shfl_xor_sync(0xffffffff, id, offset)};
+        return pick(other, ((threadIdx.x & offset) == 0) == descending);
+    }
+};
+// Merge two oppositely ordered runs. A discarded expert cannot re-enter
+// the global top 16. All comparisons retain the full FP32 bias and ID.
+__device__ inline Route mergeRoutes(Route item) {
 #pragma unroll
-    for (int delta = 16; delta; delta /= 2)
-        x = min(x, __shfl_xor_sync(0xffffffff, x, delta));
-    return x;
-#endif
+    for (int d = 16; d; d /= 2)
+        item = item.exchange(d, true);
+    return item;
+}
+__device__ inline void rankRoutes(Route left, Route right, int *picked) {
+    static_assert(Experts == 512 && Routes == 16);
+    int lane = threadIdx.x % 32, group = threadIdx.x / 32;
+    __shared__ Route winners[8][16];
+#pragma unroll
+    for (int size = 2; size <= 32; size *= 2) {
+#pragma unroll
+        for (int d = size / 2; d; d /= 2) {
+            left = left.exchange(d, !(lane & size));
+            right = right.exchange(d, lane & size);
+        }
+    }
+    Route top = mergeRoutes(left.pick(right, true));
+    if (lane < 16)
+        winners[group][lane] = top;
+#pragma unroll
+    for (int stride = 1; stride < 8; stride *= 2) {
+        __syncthreads();
+        if (group % (2 * stride) == 0) {
+            Route item = lane < 16 ? winners[group][lane] : winners[group + stride][31 - lane];
+            top = mergeRoutes(item);
+            if (lane < 16)
+                winners[group][lane] = top;
+        }
+    }
+    if (threadIdx.x < Routes)
+        picked[lane] = top.id;
+    __syncthreads();
 }
 
 // Shared gate and up are independent projections of the same normalized input.
@@ -22,9 +61,9 @@ __device__ inline void sharedGateUp(MatrixView gate, MatrixView up, const B *inp
     if (threadIdx.x % 32 == 0)
         out[row] = silu(roundB(g), roundB(u), false);
 }
-__global__ void sharedFFN(MatrixView gate, MatrixView up, const B *input, B *out) {
+__global__ void sharedFFN(MatrixView gate, MatrixView up, const B *input, B *out, int stride = 0) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    sharedGateUp(gate, up, input + blockIdx.y * Hidden, out + blockIdx.y * gate.n, row);
+    sharedGateUp(gate, up, input + blockIdx.y * Hidden, out + blockIdx.y * (stride ? stride : gate.n), row);
 }
 __global__ void activatePair(const B *pair, B *out) {
     int col = blockIdx.x * 256 + threadIdx.x;
@@ -52,9 +91,9 @@ __global__ void commitRoutes(RouteCounters counters, const int *routes, const in
 }
 __device__ inline void selectRoutes(const float *scores, const float *bias, Task &task, const int *map,
                                     int *counts, bool logits, int *deferred = nullptr) {
-    __shared__ int ids[8], picked[Routes];
-    __shared__ float maxima[8], probability[Experts];
-    int i = threadIdx.x, lane = i % 32, group = i / 32;
+    __shared__ int picked[Routes];
+    __shared__ float probability[Experts];
+    int i = threadIdx.x;
     float a = scores[i], b1 = scores[i + 256];
     probability[i] = logits ? sig(a) : a;
     probability[i + 256] = logits ? sig(b1) : b1;
@@ -63,28 +102,7 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
     // Preserve a valid, distinct top-k even for non-finite logits.
     a = fmaxf(a, -FLT_MAX);
     b1 = fmaxf(b1, -FLT_MAX);
-    for (int r = 0; r < Routes; ++r) {
-        float m = warp<true>(fmaxf(a, b1));
-        int id = a == m ? i : b1 == m ? i + 256 : Experts;
-        int best = warpMin(id);
-        if (!lane) {
-            ids[group] = best;
-            maxima[group] = m;
-        }
-        __syncthreads();
-        if (!group) {
-            float s = lane < 8 ? maxima[lane] : -CUDART_INF_F;
-            float high = warp<true>(s);
-            int selected = warpMin(s == high && lane < 8 ? ids[lane] : Experts);
-            if (!lane)
-                picked[r] = selected;
-        }
-        __syncthreads();
-        if (i == picked[r])
-            a = -CUDART_INF_F;
-        if (i + 256 == picked[r])
-            b1 = -CUDART_INF_F;
-    }
+    rankRoutes({a, i}, {b1, i + 256}, picked);
     if (i < Routes) {
         float sum = 0;
 #pragma unroll
@@ -106,13 +124,18 @@ __global__ void topRoutes(const float *scores, const float *bias, Task *tasks, c
 }
 // The router retains its FP32 logits. Latent projection and router share
 // the input, launch and dispatch packet, including for CPU-owned layers.
+struct PeerTasks {
+    Task *packets[3]{};
+};
 __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *scores, Task *task,
                          MatrixView gate, MatrixView up, B *hidden, int *counter, const float *bias,
-                         const int *map, int *counts, int *deferred = nullptr) {
+                         const int *map, int *counts, int *deferred = nullptr, PeerTasks peers = {},
+                         const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
+    link.release(ticket);
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     x += blockIdx.y * Hidden;
     if (row < Experts) {
-        float v = dotRow<false>(router, x, row);
+        float v = dotRow<false, Hidden>(router, x, row);
         if (!(threadIdx.x % 32))
             scores[blockIdx.y * Experts + row] = sig(v);
         // The final router CTA selects the biased top-k while the shared
@@ -126,16 +149,37 @@ __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *sc
                 done.store(0, cuda::memory_order_relaxed);
         }
         __syncthreads();
-        if (last)
+        if (last) {
             selectRoutes(scores + blockIdx.y * Experts, bias, task[blockIdx.y], map, counts, false,
                          deferred ? deferred + blockIdx.y * Routes : nullptr);
+            if (peers.packets[0] && threadIdx.x < Routes) {
+#pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    if (!peers.packets[i])
+                        continue;
+                    auto &packet = peers.packets[i][blockIdx.y];
+                    packet.id[threadIdx.x] = task[blockIdx.y].id[threadIdx.x];
+                    packet.weight[threadIdx.x] = task[blockIdx.y].weight[threadIdx.x];
+                }
+            }
+        }
     } else if (row >= Experts + Width) {
         sharedGateUp(gate, up, x, hidden + blockIdx.y * Width, row - Experts - Width);
     } else {
         row -= Experts;
-        float v = dotRow<false>(in, x, row);
+        float v = dotRow<false, Hidden>(in, x, row);
         if (!(threadIdx.x % 32))
             task[blockIdx.y].x[row] = b(v);
+        if (peers.packets[0]) {
+            __shared__ Vec tile;
+            if (!(threadIdx.x % 32))
+                tile.x[threadIdx.x / 32] = b(v);
+            __syncthreads();
+            if (!threadIdx.x)
+                for (int i = 0; i < 3; ++i)
+                    if (peers.packets[i])
+                        *reinterpret_cast<Vec *>(peers.packets[i][blockIdx.y].x + row) = tile;
+        }
     }
 }
 __device__ inline float nvDotGPU(NvWeights weight, const B *x) {
@@ -304,8 +348,8 @@ __global__ void expertDown(Expert expert, int keep, const Task *tasks, const B *
         out[pos + row + (Split ? part.col : 0)] = b(v);
 }
 __global__ void combine(const B *gpu, const B *cpu, const Task *tasks, int keep, B *out,
-                        const int *map = nullptr) {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
+                        const int *map = nullptr, int start = 0) {
+    int col = start + blockIdx.x * blockDim.x + threadIdx.x;
     const Task &t = tasks[blockIdx.y];
     float v = 0;
 #pragma unroll
@@ -314,6 +358,109 @@ __global__ void combine(const B *gpu, const B *cpu, const Task *tasks, int keep,
         v = fmaf(t.weight[j], f(matrix[(blockIdx.y * Routes + j) * Width + col]), v);
     }
     out[blockIdx.y * Width + col] = b(v);
+}
+// One additional route holds the shared expert. Its gate uses the
+// unclipped SwiGLU and its output is added only after the routed projection.
+__device__ inline void publishActivation(B *mid, PeerRows peers, int index, float gate, float up, bool clip) {
+    __shared__ Vec tile;
+    if (threadIdx.x % 32 == 0)
+        tile.x[threadIdx.x / 32] = silu(roundB(gate), roundB(up), clip);
+    __syncthreads();
+    if (!threadIdx.x) {
+        reinterpret_cast<Vec *>(mid)[index / 8] = tile;
+        peers.store(index / 8, tile);
+    }
+}
+__global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int start, B *mid,
+                             PeerRows peers = {}, const __grid_constant__ StripeLink link = {}, int rank = 0, unsigned ticket = 0,
+                             bool routed = false) {
+    link.acquire(rank, ticket);
+    x += blockIdx.y * Hidden;
+    start += blockIdx.y * (Routes + 1) * Width;
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    auto a = static_cast<const B *>(gate.w) + row * Hidden;
+    auto z = static_cast<const B *>(up.w) + row * Hidden;
+    float g = 0, u = 0;
+#pragma unroll
+    for (int i = 0; i < Hidden; i += 256) {
+        int col = i + (threadIdx.x % 32) * 8;
+        Vec v = vec(x + col);
+        g = dot8(vec(a + col), v, g);
+        u = dot8(vec(z + col), v, u);
+    }
+    publishActivation(mid, peers, Routes * Width + start + row, warp(g), warp(u), false);
+    // W1 needs the route packet, not the other shared stripes. One lane
+    // holds the stream until the coordinator has published the packet.
+    if (ticket && routed && !threadIdx.x && blockIdx.x + 1 == gridDim.x && blockIdx.y + 1 == gridDim.y)
+        link.inbox[rank]->wait(0, ticket + 1);
+}
+__global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers = {},
+                           const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
+    link.release(ticket);
+    task += blockIdx.z;
+    auto p = shard.part;
+    int row = blockIdx.x * 8 + threadIdx.x / 32, id = task->id[blockIdx.y];
+    if (id >= p.end)
+        return;
+    float g = expertDot<Format::Int4>(shard.weights, task->x, id, 0, row, p.width);
+    float u = expertDot<Format::Int4>(shard.weights, task->x, id, 1, row, p.width);
+    int route = blockIdx.z * (Routes + 1) + blockIdx.y;
+    publishActivation(mid, peers, route * Width + p.col + row, g, u, true);
+}
+// One warp per selected expert. Round each W2 result before summing
+// in router order, just as expertDown + combine do for an unsplit layer.
+template <bool Mixed = false>
+__global__ void tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
+                           B *routed, B *shared, int sharedOffset, PeerRows peers = {}) {
+    task += blockIdx.y;
+    mid += blockIdx.y * (Routes + 1) * Width;
+    shared += blockIdx.y * Hidden + sharedOffset;
+    auto p = shard.part;
+    int row = int(blockIdx.x) - down.n / Routes;
+    int warpId = threadIdx.x / 32;
+    if (row < 0) {
+        int first = blockIdx.x * Routes;
+        float v = dotRow<false, Width>(down, mid + Routes * Width, first + warpId);
+        __shared__ B tile[Routes];
+        if (!(threadIdx.x % 32))
+            tile[warpId] = b(v);
+        __syncthreads();
+        if (threadIdx.x < Routes)
+            shared[first + threadIdx.x] = tile[threadIdx.x];
+        return;
+    }
+    if constexpr (Mixed) {
+        // Do not reduce the GPU subset first. Preserve route order after
+        // the CPU reply, including for asymmetric or empty expert shards.
+        int route = row % Routes, id = task->id[route];
+        if (id >= p.end)
+            return;
+        int col = row / Routes * Routes;
+        float v = expertDot<Format::Int4>(shard.weights, mid + route * Width, id, 2,
+                                          col + warpId, p.width);
+        __shared__ B tile[Routes];
+        if (!(threadIdx.x % 32))
+            tile[warpId] = b(v);
+        __syncthreads();
+        if (threadIdx.x < Routes)
+            routed[route * Width + p.col + col + threadIdx.x] = tile[threadIdx.x];
+        return;
+    }
+    float v = expertDot<Format::Int4>(shard.weights, mid + warpId * Width, task->id[warpId], 2, row,
+                                      p.width);
+    __shared__ float values[Routes];
+    if (!(threadIdx.x % 32))
+        values[warpId] = roundB(v);
+    __syncthreads();
+    if (!threadIdx.x) {
+        float sum = 0;
+#pragma unroll
+        for (int j = 0; j < Routes; ++j)
+            sum = fmaf(task->weight[j], values[j], sum);
+        int col = blockIdx.y * Width + p.col + row;
+        routed[col] = b(sum);
+        peers.publish(col, b(sum));
+    }
 }
 // Resident W2 has finished. Read replacements from the immutable GPU
 // staging area. Write each victim to its physical host slot in direct

@@ -244,6 +244,36 @@ void checkProjections() {
         }
     }
 }
+void checkTensorOutput() {
+    std::mt19937 rng(4321);
+    Matmul mm{nullptr, nullptr, nullptr, true};
+    for (int k : {8192, 16384}) {
+        Buffer<Byte> w(Hidden * k);
+        Buffer<B> scales(Hidden * k / (128 * 128)), x(k * 8), ref(Hidden * 8), out(Hidden * 8);
+        for (int i = 0; i < Hidden * k; ++i) {
+            unsigned code = rng() % 254;
+            w[i] = Byte(code % 127 + (code >= 127 ? 128 : 0));
+        }
+        for (int i = 0; i < Hidden * k / (128 * 128); ++i)
+            scales[i] = encodeB((1 + rng() % 500) / 16384.f);
+        for (int i = 0; i < 8 * k; ++i)
+            x[i] = encodeB((int(rng() % 1024) - 512) / 1024.f);
+        for (int n = 1; n <= 8; ++n) {
+            mm.run(n, {{w.ptr, scales.ptr, Hidden, k}, x.ptr, ref.ptr});
+            for (auto [parts, legacy] : {std::pair{2, false}, std::pair{4, false}, std::pair{4, true}}) {
+                mm.legacy = legacy;
+                int rows = Hidden / parts;
+                GPU(cudaMemset(out.ptr, 0xff, 8 * Hidden * sizeof(B)));
+                for (int rank = 0; rank < parts; ++rank) {
+                    MatrixView part{w.ptr + rank * rows * k, scales.ptr + rank * rows * k / (128 * 128), rows, k};
+                    mm.run(n, {part, x.ptr, out.ptr + rank * rows, Hidden});
+                }
+                GPU(cudaDeviceSynchronize());
+                require(std::equal(ref.ptr, ref.ptr + n * Hidden, out.ptr), "TP FP8 projection changed");
+            }
+        }
+    }
+}
 } // namespace
 
 void testProjection() {
@@ -256,6 +286,7 @@ void testProjection() {
     checkBlockProjection();
     checkSlidingKV();
     checkProjections();
+    checkTensorOutput();
 #ifdef HY4_LEGACY_GEMM
     checkLegacyGemm<35, 38>();
     checkLegacyGemm<48, 48>();

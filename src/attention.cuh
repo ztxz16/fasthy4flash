@@ -1,5 +1,5 @@
 #pragma once
-#include "cache.cuh"
+#include "attention_launch.cuh"
 #include "kv.cuh"
 
 namespace hy {
@@ -16,9 +16,55 @@ __global__ void spill(Cache c, const int *base) {
     auto to = reinterpret_cast<Vec *>(c.cold + size_t(incoming - c.hot) * c.rowUnits(32));
     to[i] = from[i];
 }
+struct SlidingState {
+    int control[3];
+    float sink[32];
+    Placement slots[MaxVerifyRows];
+};
+struct AttentionPeers {
+    PeerRows rows;
+    SlidingState *state[3]{};
+    const B *hidden = nullptr;
+};
 // Decode writes the expanded KV directly to the ring. The query and key
 // rotations operate on adjacent pairs, so no transposed staging is needed.
-__global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, const B *kv, B *k, int heads) {
+template <bool Publish = false>
+__global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, const B *kv, B *k, int heads,
+                                AttentionPeers peers = {}) {
+    int token = blockIdx.y, rows = gridDim.y;
+    q += token * 1024;
+    kv += token * 576;
+    k += token * 512;
+    if constexpr (Publish) {
+        // Send hidden rows concurrently with the two RMS reductions. The
+        // global latent path only needs hidden and normalized Q on peers.
+        if (blockIdx.x >= 2) {
+            int i = (blockIdx.x - 2) * blockDim.x + threadIdx.x;
+            if (i < Hidden / 8) {
+                int index = token * (Hidden / 8) + i;
+                peers.rows.store(index, vec(peers.hidden + 8 * index));
+            }
+            int localHeads = peers.state[1] ? 16 : 32;
+            if (heads == 64 && i < localHeads) {
+                if (i < 8)
+                    peers.rows.store((rows * (Hidden + 1024 + 512) + token * 576 + 512) / 8 + i,
+                                     vec(kv + 512 + i * 8));
+                if (token)
+                    return;
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    if (!peers.state[r])
+                        continue;
+                    if (i < 3)
+                        peers.state[r]->control[i] = base[i - 2];
+                    if (cache.rows && i < rows)
+                        peers.state[r]->slots[i] = cache.rows[i];
+                    peers.state[r]->sink[i] = a.sink[localHeads * (r + 1) + i];
+                }
+            }
+            return;
+        }
+    }
     int n = blockIdx.x ? 512 : 1024;
     const B *x = blockIdx.x ? kv : q;
     B *y = blockIdx.x ? k : q;
@@ -26,18 +72,37 @@ __global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, cons
     float r = rms(x, n);
     for (int i = threadIdx.x; i < n; i += blockDim.x)
         y[i] = norm(x[i], r, w[i]);
+    if constexpr (Publish) {
+        if (!blockIdx.x || heads == 64) {
+            __syncthreads();
+            int start = rows * (Hidden + (blockIdx.x ? 1024 : 0)) + token * n;
+            if (threadIdx.x < n / 8)
+                peers.rows.store(start / 8 + threadIdx.x, vec(y + threadIdx.x * 8));
+        }
+        if (heads == 32 || rows > 1 || cache.rows)
+            return; // packLatent or packKV owns the rotary key.
+    }
     if (blockIdx.x && threadIdx.x < 64)
         cache.pe[(*base % cache.capacity) * 64 + threadIdx.x] =
             rope(kv + 512, threadIdx.x, cache.rotary(*base, threadIdx.x), heads == 32 ? 1e7f : 1e4f);
 }
-template <bool FP8>
+template <bool FP8, bool Window = false>
 __global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const B *qa, const B *k, const B *x,
-                          B *q, B *gate, B *queries, B *expanded) {
+                          B *q, B *gate, B *queries, B *expanded, int offset = 0, const B *posKey = nullptr) {
+    if (posKey && blockIdx.x + 1 == gridDim.x) {
+        int t = threadIdx.x;
+        if (t < 64)
+            cache.pe[(*base % cache.capacity) * 64 + t] =
+                rope(posKey + 512, t, cache.rotary(*base, t), 1e4f);
+        return;
+    }
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    int width = heads * 256;
+    int width = a.qb.n;
+    q += offset * 256;
+    gate += offset * 256;
     bool write = threadIdx.x % 32 == 0;
     if (row < width) {
-        float v = dotRow<FP8>(a.qb, qa, row);
+        float v = dotRow<FP8, 1024>(a.qb, qa, row);
         int rot = row % 256 - 192;
         if (rot >= 0) {
             __shared__ B tile[8];
@@ -46,7 +111,7 @@ __global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const
             __syncthreads();
             if (write) {
                 float phase =
-                    cache.rotary(*base, rot) * __powf(heads == 32 ? 1e7f : 1e4f, -float(rot / 2) / 32.f);
+                    cache.rotary(*base, rot) * __powf(!Window && heads == 32 ? 1e7f : 1e4f, -float(rot / 2) / 32.f);
                 float cs, sn;
                 __sincosf(phase, &sn, &cs);
                 q[row] = b(roundB(v) * cs + f(tile[(threadIdx.x / 32) ^ 1]) * ((rot & 1) ? sn : -sn));
@@ -54,16 +119,16 @@ __global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const
         } else if (write)
             q[row] = b(v);
     } else if (row < width * 2) {
-        float v = dotRow<FP8>(a.gate, x, row - width);
+        float v = dotRow<FP8, Hidden>(a.gate, x, row - width);
         if (write)
             gate[row - width] = b(v);
-    } else if (row < width * 2 + heads * 448) {
+    } else if (row < width * 2 + a.kvb.n) {
         int j = row - width * 2;
-        float v = dotRow<false>(a.kvb, k, j);
+        float v = dotRow<false, 512>(a.kvb, k, j);
         if (write)
-            (expanded ? expanded : cache.write(*base, heads))[j] = b(v);
+            (expanded ? expanded : cache.write(*base, heads))[offset * 448 + j] = b(v);
     } else {
-        int j = row - width * 2 - heads * 448;
+        int j = row - width * 2 - a.kvb.n;
         float v = dotRow<false>(a.index.query, qa, j);
         if (write)
             queries[j] = b(v);
@@ -85,10 +150,10 @@ __global__ void compressKV(const int *base, Cache cache, const B *expanded, int 
                    vec(expanded + blockIdx.x * 448 + t * 8));
 }
 __global__ void packKV(Cache cache, const B *expanded, const B *kv, B *q, const int *base, int heads,
-                       int offset = 0) {
+                       int offset = 0, bool window = false) {
     int pos = cache.bind(base, blockIdx.y + offset, heads), slot = pos % cache.capacity;
     int row = blockIdx.y * heads + blockIdx.x;
-    float theta = heads == 32 ? 1e7f : 1e4f;
+    float theta = heads == 32 && !window ? 1e7f : 1e4f;
     int t = threadIdx.x;
     if (t < 56) {
         auto v = vec(expanded + row * 448 + t * 8);
@@ -167,16 +232,18 @@ __global__ void poolKeys(const int *base, Index ix, Cache cache) {
     int pos = cache.bind(base, blockIdx.x, 32);
     publishPool(pos, ix, cache);
 }
-template <int Heads, bool Draft = false, bool Quant = false, int Warps = 8, bool ResidentPrefill = false>
+template <int Heads, bool Draft = false, bool Quant = false, int Warps = 8, bool ResidentPrefill = false,
+          bool Window = Heads == 16>
 __global__ void __launch_bounds__(Warps * 32) attend(const int *base, Cache cache, const B *q, const B *gate,
-                                                     const float *sinks, const int *chosen, B *output) {
+                                                     const float *sinks, const int *chosen, B *output,
+                                                     PeerRows peers = {}) {
     // Run consecutive queries for the same head together, keeping
     // their common K/V rows in L2 even after sparse selection begins.
     static_assert(!ResidentPrefill || (Heads == 32 && !Draft && !Quant && Warps == 8));
     int token = ResidentPrefill ? blockIdx.x : blockIdx.y;
     if (cache.owners > 1 && cache.rows && cache.rows[token].slot % cache.owners != cache.rank)
         return;
-    constexpr bool Sparse = Heads == 32;
+    constexpr bool Sparse = Heads == 32 && !Window;
     constexpr int Limit = Draft ? 2056 : Sparse ? 2048 : 512;
     int tid = threadIdx.x, lane = tid % 32, w = tid / 32, head = ResidentPrefill ? blockIdx.y : blockIdx.x;
     int pos = ResidentPrefill ? *base + token : cache.bind(base, token, Heads);
@@ -287,7 +354,12 @@ __global__ void __launch_bounds__(Warps * 32) attend(const int *base, Cache cach
 #pragma unroll
     for (int j = 0; j < 8; ++j)
         v += acc[j][tid];
-    output[row + tid] = b(roundB(v) * roundB(sig(f(gate[row + tid]))));
+    constexpr int outputHeads = Window ? 64 : Heads;
+    B resultValue = b(roundB(v) * roundB(sig(f(gate[row + tid]))));
+    int index = (token * outputHeads + head) * 256 + tid;
+    output[index] = resultValue;
+    if constexpr (Window)
+        peers.publish(index, resultValue);
 }
 // Reuse the sliding K/V across adjacent verification queries. Shift the PV
 // stripes by the window displacement so every query retains its own order.
@@ -295,7 +367,8 @@ __global__ void attendWindow(const int *base, Cache c, int n, const B *q, const 
     constexpr int N = 2, Warps = 16;
     int tid = threadIdx.x, lane = tid % 32, w = tid / 32;
     int token = blockIdx.x * N, head = blockIdx.y, pos = *base + token;
-    int row = (token * 64 + head) * 256;
+    int heads = gridDim.y;
+    int row = (token * heads + head) * 256;
     int start = max(0, pos - 511), ring = start % c.capacity;
     int end = min(pos + 1, 512) + min(N, n - token) - 1;
     auto slot = [&](int i) {
@@ -309,7 +382,7 @@ __global__ void attendWindow(const int *base, Cache c, int n, const B *q, const 
 #pragma unroll
     for (int t = 0; t < N; ++t) {
         int offset = min(t, n - token - 1);
-        query[t] = vec(q + row + 64 * 256 * offset + lane * 8);
+        query[t] = vec(q + row + heads * 256 * offset + lane * 8);
         mx[t] = sink[head];
         count[t] = min(pos + 1 + offset, 512);
         delta[t] = pos + 1 + offset - count[t] - start;
@@ -317,7 +390,7 @@ __global__ void attendWindow(const int *base, Cache c, int n, const B *q, const 
 #pragma unroll 4
     for (int i = w; i < end; i += Warps) {
         int idx = slot(i);
-        auto key = lane < 24 ? vec(c.kv + (size_t(idx) * 64 + head) * 448 + lane * 8)
+        auto key = lane < 24 ? vec(c.kv + (size_t(idx) * heads + head) * 448 + lane * 8)
                              : vec(c.pe + idx * 64 + (lane - 24) * 8);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
@@ -347,7 +420,7 @@ __global__ void attendWindow(const int *base, Cache c, int n, const B *q, const 
     float result[N][Pack]{};
 #pragma unroll 4
     for (int i = stripe; i < end; i += 8) {
-        auto src = c.kv + (size_t(slot(i)) * 64 + head) * 448 + 192 + col;
+        auto src = c.kv + (size_t(slot(i)) * heads + head) * 448 + 192 + col;
         auto val = *reinterpret_cast<const uint2 *>(src);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
@@ -375,8 +448,8 @@ __global__ void attendWindow(const int *base, Cache c, int n, const B *q, const 
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 v += acc[t][j][tid];
-            int idx = row + t * 64 * 256 + tid;
-            out[idx] = b(roundB(v) * roundB(sig(f(gate[idx]))));
+            int idx = row + t * heads * 256 + tid;
+            out[((token + t) * 64 + head) * 256 + tid] = b(roundB(v) * roundB(sig(f(gate[idx]))));
         }
     }
 }

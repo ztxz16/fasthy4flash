@@ -2,6 +2,7 @@
 #include "grouped.cuh"
 #include "engram.cuh"
 #include "kernel_support.cuh"
+#include "matmul.h"
 
 namespace {
 void checkCommittedRoutes() {
@@ -365,6 +366,64 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
     }
 }
 
+void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
+    int columns = Width / parts, outputs = Hidden / parts;
+    constexpr int rows = 2, stride = (Routes + 1) * Width;
+    Buffer<B> w(3 * columns * Hidden), x(rows * Hidden), ref(rows * stride), mid(rows * stride);
+    Buffer<B> down(rows * Routes * Width), sum(rows * Width), routed(rows * Width), striped(rows * Width);
+    Buffer<B> shared(rows * Hidden), expected(rows * Hidden);
+    std::mt19937 rng(517);
+    auto sample = [&] { return encodeB((int(rng() % 257) - 128) / 1024.f); };
+    std::generate_n(w.ptr, 3 * columns * Hidden, sample);
+    std::generate_n(x.ptr, rows * Hidden, sample);
+    MatrixView gate{w.ptr, nullptr, columns, Hidden}, up{w.ptr + columns * Hidden, nullptr, columns, Hidden};
+    MatrixView out{w.ptr + 2 * columns * Hidden, nullptr, outputs, Width};
+    // Independent, materialized W1 and W2 for each row of the reference.
+    Matmul mm{};
+    dim3 grid(columns / 8, Routes);
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count, r * columns, columns};
+        for (int t = 0; t < rows; ++t) {
+            auto row = ref.ptr + t * stride;
+            expertGate<Format::Int4, true><<<grid, 256>>>(weights, count, task + t, row, {}, nullptr, nullptr, p);
+            sharedFFN<<<columns / 8, 256>>>(gate, up, x.ptr + t * Hidden, row + Routes * Width + p.col);
+        }
+        tensorShared<<<dim3(columns / 8, rows), 256>>>(gate, up, x.ptr, p.col, mid.ptr);
+        tensorGate<<<dim3(columns / 8, Routes, rows), 256>>>({p, weights}, task, mid.ptr);
+    }
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count, r * columns, columns};
+        for (int t = 0; t < rows; ++t) {
+            auto row = ref.ptr + t * stride;
+            expertDown<Format::Int4, true><<<grid, 256>>>(
+                weights, count, task + t, row, down.ptr + t * Routes * Width, p);
+            mm.run(1, {out, row + Routes * Width, expected.ptr + t * Hidden + r * outputs});
+        }
+        combine<<<dim3(columns / 128, rows), 128>>>(down.ptr, nullptr, task, count, striped.ptr, nullptr, p.col);
+        tensorDown<<<dim3(columns + outputs / Routes, rows), Routes * 32>>>(
+            {p, weights}, out, task, mid.ptr, routed.ptr, shared.ptr, r * outputs);
+    }
+    combine<<<dim3(Width / 256, rows), 256>>>(down.ptr, nullptr, task, count, sum.ptr);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(ref.ptr, ref.ptr + rows * stride, mid.ptr), "TP fused gate mismatch");
+    require(std::equal(sum.ptr, sum.ptr + rows * Width, routed.ptr), "TP routed sum mismatch");
+    require(std::equal(sum.ptr, sum.ptr + rows * Width, striped.ptr), "TP local W2 reduction mismatch");
+    require(std::equal(expected.ptr, expected.ptr + rows * Hidden, shared.ptr), "TP shared projection mismatch");
+    Buffer<B> mixed(Routes * Width);
+    GPU(cudaMemset(mixed.ptr, 0xff, Routes * Width * sizeof(B)));
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count - 1, r * columns, columns};
+        tensorDown<true><<<columns + outputs / Routes, Routes * 32>>>(
+            {p, weights}, out, task, mid.ptr, mixed.ptr, shared.ptr, r * outputs);
+    }
+    GPU(cudaDeviceSynchronize());
+    for (int slot = 0; slot < Routes; ++slot)
+        for (int col = 0; col < Width; ++col) {
+            int idx = slot * Width + col;
+            require(mixed[idx] == (task->id[slot] < count - 1 ? down[idx] : B(0xffff)),
+                    "Mixed W2 wrote an incorrect route slot");
+        }
+}
 void checkExperts() {
     constexpr int count = 3, rows = 2;
     Buffer<Byte> data(count * 3 * Matrix / 2);
@@ -376,12 +435,16 @@ void checkExperts() {
     for (int j = 0; j < count * 3 * Width * Groups; ++j)
         scales[j] = encodeB((1 + g() % 7) / 512.f);
     for (int r = 0; r < rows; ++r) {
-        for (int j = 0; j < Routes; ++j)
+        for (int j = 0; j < Routes; ++j) {
             tasks[r].id[j] = (j + r) % count;
+            tasks[r].weight[j] = (1 + (j * 7 + r) % Routes) / 37.f;
+        }
         for (int i = 0; i < Width; ++i)
             tasks[r].x[i] = encodeB((int(g() % 65) - 32) / 32.f);
     }
     Expert e{data.ptr, data.ptr + count * Matrix, scales.ptr, scales.ptr + 2 * count * Width * Groups};
+    for (int parts : {2, 4})
+        checkTensorExperts(parts, e, tasks.ptr, count);
     auto grid = dim3(Width / 8, Routes, rows);
     expertGate<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr);
     expertDown<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr, y.ptr);
@@ -793,6 +856,30 @@ void checkRouter() {
     GPU(cudaDeviceSynchronize());
     for (int i = 0; i < Routes; ++i)
         require(tasks[0].id[i] == i, "Invalid route for non-finite input");
+    // Mix tied scores across warp boundaries, including candidates from
+    // both halves of the projection. Bias affects ordering only.
+    std::mt19937 rng(840);
+    for (int trial = 0; trial < 8; ++trial) {
+        std::array<int, Experts> order;
+        for (int i = 0; i < Experts; ++i) {
+            scores[i] = (1 + rng() % 32) / 32.f;
+            bias[i] = (int(rng() % 13) - 6) / 32.f;
+            order[i] = i;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int i, int j) {
+            return scores[i] + bias[i] > scores[j] + bias[j];
+        });
+        float sum = 0;
+        for (int i = 0; i < Routes; ++i)
+            sum += scores[order[i]];
+        topRoutes<<<1, 256>>>(scores.ptr, bias.ptr, tasks.ptr);
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i < Routes; ++i) {
+            require(tasks[0].id[i] == order[i], "Unstable router tie break");
+            require(std::abs(tasks[0].weight[i] - scores[order[i]] * (3.998f / sum)) < 1e-6f,
+                    "Incorrect router weight");
+        }
+    }
 }
 } // namespace
 

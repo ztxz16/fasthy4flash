@@ -9,7 +9,7 @@ namespace hy {
 __global__ void rotateSliding(Cache cache, const int *base, B *q, const B *kva, B *pe) {
     int row = blockIdx.y, head = blockIdx.x * 4 + threadIdx.x / 64, t = threadIdx.x % 64;
     int phase = cache.rotary(*base + row, t);
-    B *x = q + (row * 64 + head) * 256 + 192;
+    B *x = q + (row * gridDim.x * 4 + head) * 256 + 192;
     B rotated = rope(x, t, phase, 1e4f);
     if (!head)
         pe[row * 64 + t] = rope(kva + row * 576 + 512, t, phase, 1e4f);
@@ -19,7 +19,7 @@ __global__ void rotateSliding(Cache cache, const int *base, B *q, const B *kva, 
 
 __global__ void commitSliding(Cache cache, const int *base, const B *kv, const B *pe, int n) {
     int row = n - 1 - blockIdx.y, slot = (*base + row) % cache.capacity;
-    constexpr int vectors = 64 * 448 / 8;
+    int vectors = gridDim.x * blockDim.x;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     reinterpret_cast<Vec *>(cache.kv)[slot * vectors + i] =
         reinterpret_cast<const Vec *>(kv)[row * vectors + i];
@@ -37,13 +37,14 @@ constexpr int PairBytes = 32 * PairStride * sizeof(float);
 // The union of the sliding windows fits in on-chip memory. Longer global
 // windows use the indexer scratch, which is free until the next layer.
 // Normalize once with the attention sink before rounding P to BF16 for PV.
-template <int Heads, int Limit, bool Direct = false, bool Paired = false, bool Packed = false>
+template <int Heads, int Limit, bool Direct = false, bool Paired = false, bool Packed = false,
+          bool Window = Direct || Heads != 32>
 __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B *gate, const float *sinks,
                                int n, B *output, float *work, int offset = 0, const B *chunk = nullptr,
                                const B *rotated = nullptr, int rowOffset = 0,
                                const int *wide = nullptr, int headOffset = 0) {
-    static_assert(!Packed || (Direct && !Paired && Heads == 64));
-    constexpr bool local = Heads == 64;
+    constexpr bool local = Window;
+    static_assert(!Packed || (Direct && !Paired && local));
     static_assert(!Paired || (local && Direct && Limit == 528));
     constexpr int sets = Paired ? 2 : 1;
     // Stagger the eight score rows read by each MMA warp across banks.
@@ -232,7 +233,8 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
         int offset = ((first + r) * Heads + head) * 256 + w * 32 + c;
         if constexpr (Packed)
             v *= 1.f / (ProbabilityShift * AttentionShift);
-        output[offset] = b(roundB(v) * roundB(sig(f(gate[offset]))));
+        constexpr int extra = local ? 64 - Heads : 0;
+        output[offset + (first + r) * extra * 256] = b(roundB(v) * roundB(sig(f(gate[offset]))));
     };
 #pragma unroll
     for (int h = 0; h < sets; ++h) {
@@ -249,6 +251,7 @@ __global__ void tiledAttention(const int *base, Cache cache, const B *q, const B
 
 // Pack half the heads at a time, grouped by head to keep adjacent
 // windows in L2. Check the Q and rotary operands in the same pass.
+template <int Heads>
 static __global__ void packSliding(const B *q, const B *kv, const B *pe, int n, int first, B *dst, int *wide) {
     int h = blockIdx.x;
     bool bad = false;
@@ -256,7 +259,7 @@ static __global__ void packSliding(const B *q, const B *kv, const B *pe, int n, 
         int row = blockIdx.y * 8 + i / 56, v = i % 56;
         if (row >= n)
             continue;
-        int src = row * 64 + first + h;
+        int src = row * Heads + first + h;
         Vec a = shiftedAttention(vec(kv + (src * 56 + v) * 8), bad);
         reinterpret_cast<Vec *>(dst)[(h * n + row) * 56 + v] = a;
         if (v < 32)
@@ -270,27 +273,28 @@ static __global__ void packSliding(const B *q, const B *kv, const B *pe, int n, 
 
 // A short prefix can still need the previous ring. Leave the final
 // partial window (including the masked lookahead) on the guarded path.
+template <int Heads = 64>
 inline void slidingTiles(cudaStream_t stream, Cache c, const int *base, int n, const B *q, const B *kv,
                          const B *keys, const B *gate, const float *sink, B *att, bool pair, B *work = nullptr) {
     int pairs = pair && n > 544 ? (n - 513) / 32 : 0;
     auto single = [&](int start, int count) {
-        tiledAttention<64, 528, true><<<dim3(64, (count + 15) / 16), 256, 0, stream>>>(
+        tiledAttention<Heads, 528, true><<<dim3(Heads, (count + 15) / 16), 256, 0, stream>>>(
             base, c, q, gate, sink, n, att, nullptr, 0, kv, keys, start);
     };
     if (work && n >= 1024) {
         // The first 512 queries may refer to the previous ring. Never
         // overwrite that ring until both halves of the chunk are done.
         single(0, 512);
-        constexpr int heads = 32;
+        constexpr int heads = Heads < 32 ? Heads : 32;
         static_assert(heads * 448 + 2 * heads <= Routes * Width);
         auto wide = reinterpret_cast<int *>(work + size_t(n) * heads * 448);
         int tiles = (n - 512 + 15) / 16;
-        for (int h = 0; h < 64; h += heads) {
+        for (int h = 0; h < Heads; h += heads) {
             GPU(cudaMemsetAsync(wide, 0, heads * sizeof(int), stream));
-            packSliding<<<dim3(heads, (n + 7) / 8), 256, 0, stream>>>(q, kv, keys, n, h, work, wide);
-            tiledAttention<64, 528, true, false, true><<<dim3(tiles, heads), 256, 0, stream>>>(
+            packSliding<Heads><<<dim3(heads, (n + 7) / 8), 256, 0, stream>>>(q, kv, keys, n, h, work, wide);
+            tiledAttention<Heads, 528, true, false, true><<<dim3(tiles, heads), 256, 0, stream>>>(
                 base, c, q, gate, sink, n, att, nullptr, 0, work, keys, 512, wide, h);
-            tiledAttention<64, 528, true><<<dim3(heads, tiles), 256, 0, stream>>>(
+            tiledAttention<Heads, 528, true><<<dim3(heads, tiles), 256, 0, stream>>>(
                 base, c, q, gate, sink, n, att, nullptr, 0, kv, keys, 512, wide, h);
         }
         return;
@@ -298,18 +302,18 @@ inline void slidingTiles(cudaStream_t stream, Cache c, const int *base, int n, c
     if (!pairs)
         return single(0, n);
     single(0, 512);
-    tiledAttention<64, 528, true, true><<<dim3(64, pairs), 256, PairBytes, stream>>>(
+    tiledAttention<Heads, 528, true, true><<<dim3(Heads, pairs), 256, PairBytes, stream>>>(
         base, c, q, gate, sink, n, att, nullptr, 0, kv, keys, 512);
     int tail = 512 + pairs * 32;
     single(tail, n - tail);
 }
 
-inline bool prepareSliding(int device) {
+template <int Heads = 64> inline bool prepareSliding(int device) {
     int limit = 0;
     GPU(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
     if (limit < PairBytes)
         return false;
-    GPU(cudaFuncSetAttribute(tiledAttention<64, 528, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    GPU(cudaFuncSetAttribute(tiledAttention<Heads, 528, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              PairBytes));
     return true;
 }

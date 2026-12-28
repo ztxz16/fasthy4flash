@@ -134,12 +134,12 @@ void Grouped::run(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *m
         launch<false>(s, n, keep, e, p, mid, out);
 }
 void Grouped::shard(cudaStream_t stream, int n, const Shard &shard, const Task *tasks, B *mid, B *out,
-                    bool gate, bool packed) const {
+                    bool gate, bool packed, const PeerRows *peers) const {
     auto p = shard.part;
     auto dispatch = [&](auto phase) {
         constexpr bool Gate = decltype(phase)::value;
         if (packed)
-            project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out);
+            project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out, peers);
         else
             project<Gate, false, 1, true>(stream, n, p, shard.weights, tasks, mid, out);
     };
