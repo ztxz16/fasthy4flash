@@ -6,6 +6,7 @@
 #include "workspace.cuh"
 #include "matmul.h"
 #include <algorithm>
+#include <climits>
 namespace hy {
 struct SlidingInput {
     const int *base = nullptr;
@@ -193,6 +194,7 @@ struct Stripes {
     cudaEvent_t signal{};
     bool duplex = false, pair = false, mesh = false;
     bool mappedResults = false;
+    int expertBlocks = 0;
     static constexpr size_t MaxPrefetch = 8 << 20;
     size_t prefetchBudget = MaxPrefetch;
     // Only captured TP handshakes have slack to hide independent reads.
@@ -260,7 +262,22 @@ struct Stripes {
             pair = initSliding(0, 64 / size);
             mesh = size == 2 ? duplex : enableMesh(size);
             mappedResults = true;
+            // Bound a cooperative launch by the least capacious rank.
+            // A single unsupported GPU keeps the ordinary two launches.
+            if (mesh && size == 4)
+                expertBlocks = INT_MAX;
             for (int id = 0; id < size; ++id) {
+                if (expertBlocks) {
+                    int coop = 0, sm = 0, blocks = 0;
+                    GPU(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, id));
+                    if (coop) {
+                        GPU(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, id));
+                        GPU(cudaSetDevice(id));
+                        GPU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, expertGrid, 512, 0));
+                        GPU(cudaSetDevice(0));
+                    }
+                    expertBlocks = std::min(expertBlocks, blocks * sm);
+                }
                 int mapped = 0;
                 GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, id));
                 mappedResults &= mapped != 0;
@@ -573,6 +590,19 @@ struct Stripes {
         // Only fully resident stripes can reduce all 16 routes locally.
         // Placement may still leave an individual rank without a stripe.
         const bool wide = ticket && l.resident == Experts && !mm.legacy;
+        if (wide && expertBlocks) {
+            parallel(mm, n, hidden, [&](Matmul &local, int rank, const B *) {
+                auto &shard = l.ranks[rank];
+                auto down = l.tensors[rank].downProj;
+                StripeBarrier ready{link, rank, routedReady + 1, prefetchBlocks(down, 512)};
+                MoeGrid grid{shard, down, packet(rank), mid, rank ? ranks[rank - 1]->mid : mid, routed,
+                             shared, destinations, outputs(), ready, n};
+                void *args[] = {&grid};
+                GPU(cudaLaunchCooperativeKernel(expertGrid, expertBlocks, 512, args, 0, local.stream));
+            }, true, Phase::Fused);
+            ++ticket; // The grid also consumed the W2 phase.
+            return;
+        }
         if (l.resident)
             parallel(mm, n, hidden, [&](Matmul &local, int rank, const B *) {
                 auto &shard = l.ranks[rank];

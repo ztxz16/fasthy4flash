@@ -2,6 +2,7 @@
 #include "device.cuh"
 #include "quant_blocks.h"
 #include <cuda/atomic>
+#include <cooperative_groups.h>
 #include <cfloat>
 
 namespace hy {
@@ -132,53 +133,62 @@ __global__ void routerIn(MatrixView router, MatrixView in, const B *x, float *sc
                          const int *map, int *counts, int *deferred = nullptr, PeerTasks peers = {},
                          const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
     link.release(ticket);
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    x += blockIdx.y * Hidden;
+    // Issue all TP router tiles first so that the last warp reductions
+    // and route publication overlap the larger latent projection.
+    int token = blockIdx.y, tile = blockIdx.x;
+    if (ticket && peers.packets[2] && gridDim.y > 1) {
+        int i = blockIdx.y * gridDim.x + blockIdx.x;
+        int boundary = Experts / 8 * gridDim.y;
+        tile = i < boundary ? i % (Experts / 8) : Experts / 8 + (i - boundary) % (Width / 8);
+        token = i < boundary ? i / (Experts / 8) : (i - boundary) / (Width / 8);
+    }
+    int row = (tile * blockDim.x + threadIdx.x) / 32;
+    x += token * Hidden;
     if (row < Experts) {
         float v = dotRow<false, Hidden>(router, x, row);
         if (!(threadIdx.x % 32))
-            scores[blockIdx.y * Experts + row] = sig(v);
+            scores[token * Experts + row] = sig(v);
         // The final router CTA selects the biased top-k while the shared
         // expert is running. No grid barrier or polling is required.
         __shared__ int last;
         __syncthreads();
         if (!threadIdx.x) {
-            cuda::atomic_ref<int, cuda::thread_scope_device> done(counter[blockIdx.y]);
+            cuda::atomic_ref<int, cuda::thread_scope_device> done(counter[token]);
             last = done.fetch_add(1, cuda::memory_order_acq_rel) == Experts / 8 - 1;
             if (last)
                 done.store(0, cuda::memory_order_relaxed);
         }
         __syncthreads();
         if (last) {
-            selectRoutes(scores + blockIdx.y * Experts, bias, task[blockIdx.y], map, counts, false,
-                         deferred ? deferred + blockIdx.y * Routes : nullptr);
+            selectRoutes(scores + token * Experts, bias, task[token], map, counts, false,
+                         deferred ? deferred + token * Routes : nullptr);
             if (peers.packets[0] && threadIdx.x < Routes) {
 #pragma unroll
                 for (int i = 0; i < 3; ++i) {
                     if (!peers.packets[i])
                         continue;
-                    auto &packet = peers.packets[i][blockIdx.y];
-                    packet.id[threadIdx.x] = task[blockIdx.y].id[threadIdx.x];
-                    packet.weight[threadIdx.x] = task[blockIdx.y].weight[threadIdx.x];
+                    auto &packet = peers.packets[i][token];
+                    packet.id[threadIdx.x] = task[token].id[threadIdx.x];
+                    packet.weight[threadIdx.x] = task[token].weight[threadIdx.x];
                 }
             }
         }
     } else if (row >= Experts + Width) {
-        sharedGateUp(gate, up, x, hidden + blockIdx.y * Width, row - Experts - Width);
+        sharedGateUp(gate, up, x, hidden + token * Width, row - Experts - Width);
     } else {
         row -= Experts;
         float v = dotRow<false, Hidden>(in, x, row);
         if (!(threadIdx.x % 32))
-            task[blockIdx.y].x[row] = b(v);
+            task[token].x[row] = b(v);
         if (peers.packets[0]) {
-            __shared__ Vec tile;
+            __shared__ Vec packetTile;
             if (!(threadIdx.x % 32))
-                tile.x[threadIdx.x / 32] = b(v);
+                packetTile.x[threadIdx.x / 32] = b(v);
             __syncthreads();
             if (!threadIdx.x)
                 for (int i = 0; i < 3; ++i)
                     if (peers.packets[i])
-                        *reinterpret_cast<Vec *>(peers.packets[i][blockIdx.y].x + row) = tile;
+                        *reinterpret_cast<Vec *>(peers.packets[i][token].x + row) = packetTile;
         }
     }
 }
@@ -421,6 +431,42 @@ __device__ __forceinline__ float int4Dot8(unsigned bits, Vec x) {
         v = fmaf(i < 4 ? code[i].x : code[i - 4].y, f(x.x[i]), v);
     return v;
 }
+template <int cols>
+__device__ __forceinline__ void gateTile(Shard shard, const B *xptr, int id, int route, int offset,
+                                         B *mid, PeerRows peers) {
+    auto p = shard.part;
+    int row = offset + threadIdx.x / 32 * 2;
+    int index = id * 2 * p.width + row;
+    auto w = static_cast<const unsigned *>(shard.weights.gu) + size_t(index) * (Width / 8);
+    auto s = shard.weights.guScale + index * Groups;
+    float g[2]{}, u[2]{};
+#pragma unroll
+    for (int i = 0; i < Width; i += 256) {
+        int k = i + threadIdx.x % 32 * 8;
+        Vec x = vec(xptr + k);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            int up = p.width + c;
+            g[c] = fmaf(int4Dot8(w[c * (Width / 8) + k / 8], x), f(s[c * Groups + k / 128]), g[c]);
+            u[c] = fmaf(int4Dot8(w[up * (Width / 8) + k / 8], x), f(s[up * Groups + k / 128]), u[c]);
+        }
+    }
+    // The first warp publishes contiguous BF16 values per peer.
+    __shared__ B tile[cols];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        float a = warp(g[c]), z = warp(u[c]);
+        if (!(threadIdx.x % 32))
+            tile[threadIdx.x / 32 * 2 + c] = silu(roundB(a), roundB(z), true);
+    }
+    __syncthreads();
+    if (threadIdx.x < cols) {
+        int col = route * Width + p.col + offset + threadIdx.x;
+        B val = tile[threadIdx.x];
+        mid[col] = val;
+        peers.publish(col, val);
+    }
+}
 template <bool Wide = false>
 __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers = {},
                            const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
@@ -434,36 +480,7 @@ __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers
         return;
     int route = blockIdx.z * (Routes + 1) + blockIdx.y;
     if constexpr (Wide) {
-        int index = id * 2 * p.width + row;
-        auto w = static_cast<const unsigned *>(shard.weights.gu) + size_t(index) * (Width / 8);
-        auto s = shard.weights.guScale + index * Groups;
-        float g[2]{}, u[2]{};
-#pragma unroll
-        for (int i = 0; i < Width; i += 256) {
-            int k = i + threadIdx.x % 32 * 8;
-            Vec x = vec(task->x + k);
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                int up = p.width + c;
-                g[c] = fmaf(int4Dot8(w[c * (Width / 8) + k / 8], x), f(s[c * Groups + k / 128]), g[c]);
-                u[c] = fmaf(int4Dot8(w[up * (Width / 8) + k / 8], x), f(s[up * Groups + k / 128]), u[c]);
-            }
-        }
-        // The first warp publishes 16 contiguous BF16 values per peer.
-        __shared__ B tile[cols];
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            float a = warp(g[c]), z = warp(u[c]);
-            if (!(threadIdx.x % 32))
-                tile[threadIdx.x / 32 * 2 + c] = silu(roundB(a), roundB(z), true);
-        }
-        __syncthreads();
-        if (threadIdx.x < cols) {
-            int col = route * Width + p.col + blockIdx.x * cols + threadIdx.x;
-            B val = tile[threadIdx.x];
-            mid[col] = val;
-            peers.publish(col, val);
-        }
+        gateTile<cols>(shard, task->x, id, route, blockIdx.x * cols, mid, peers);
     } else {
         float g = expertDot<Format::Int4>(shard.weights, task->x, id, 0, row, p.width);
         float u = expertDot<Format::Int4>(shard.weights, task->x, id, 1, row, p.width);
@@ -472,32 +489,12 @@ __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers
 }
 // A warp owns one route. Reuse each activation vector across adjacent
 // output columns without changing either dot or router reduction order.
-template <bool Mixed = false, int Cols = 1>
-__global__ void
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__launch_bounds__(Routes * 32, 3)
-#endif
-tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
-           B *routed, B *shared, int sharedOffset, PeerRows peers = {},
-           const __grid_constant__ StripeBarrier ready = {}) {
-    static_assert(Cols == 1 || (!Mixed && (Cols == 2 || Cols == 4)));
-    // Single-row W2 dedicates the first CTAs to prefetch. They read
-    // weights only, leaving the first compute CTA free to exchange tickets.
-    // For multiple rows the larger grid can issue the hints in place.
-    int block = blockIdx.x;
-    if constexpr (Cols > 1) {
-        if (blockIdx.x < ready.blocks) {
-            prefetchTile(down.w, 0);
-            if constexpr (Cols == 2)
-                return;
-        }
-        if constexpr (Cols == 2)
-            block -= ready.blocks;
-        ready.join();
-    }
-    task += blockIdx.y;
-    mid += blockIdx.y * (Routes + 1) * Width;
-    shared += blockIdx.y * Hidden + sharedOffset;
+template <bool Mixed, int Cols>
+__device__ __forceinline__ void downTile(Shard shard, MatrixView down, const Task *task, const B *mid,
+                                         B *routed, B *shared, int sharedOffset, PeerRows peers, int token, int block) {
+    task += token;
+    mid += token * (Routes + 1) * Width;
+    shared += token * Hidden + sharedOffset;
     auto p = shard.part;
     int row = block - down.n / Routes;
     int warpId = threadIdx.x / 32;
@@ -564,10 +561,78 @@ tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
 #pragma unroll
             for (int j = 0; j < Routes; ++j)
                 sum = fmaf(task->weight[j], values[threadIdx.x][j], sum);
-            int col = blockIdx.y * Width + p.col + first + threadIdx.x;
+            int col = token * Width + p.col + first + threadIdx.x;
             routed[col] = b(sum);
             peers.publish(col, b(sum));
         }
+    }
+}
+template <bool Mixed = false, int Cols = 1>
+__global__ void
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__launch_bounds__(Routes * 32, 3)
+#endif
+tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
+           B *routed, B *shared, int sharedOffset, PeerRows peers = {},
+           const __grid_constant__ StripeBarrier ready = {}) {
+    static_assert(Cols == 1 || (!Mixed && (Cols == 2 || Cols == 4)));
+    // Single-row W2 dedicates the first CTAs to prefetch. They read
+    // weights only, leaving the first compute CTA free to exchange tickets.
+    // For multiple rows the larger grid can issue the hints in place.
+    int block = blockIdx.x;
+    if constexpr (Cols > 1) {
+        if (blockIdx.x < ready.blocks) {
+            prefetchTile(down.w, 0);
+            if constexpr (Cols == 2)
+                return;
+        }
+        if constexpr (Cols == 2)
+            block -= ready.blocks;
+        ready.join();
+    }
+    downTile<Mixed, Cols>(shard, down, task, mid, routed, shared, sharedOffset, peers, blockIdx.y, block);
+}
+struct MoeGrid {
+    Shard shard;
+    MatrixView down;
+    const Task *packet;
+    B *rootMid;
+    const B *localMid;
+    B *routed;
+    B *shared;
+    PeerRows mids, outputs;
+    StripeBarrier ready;
+    int n;
+};
+// Each resident block produces 32 adjacent gate/up activations per
+// iteration. All of the rank's peer stores precede the grid barrier.
+// Only then may the rank release its W1 ticket and acquire the other
+// ranks' stripes. Keep the same 16-way W2 reduction as tensorDown.
+__global__ void __launch_bounds__(512, 2) expertGrid(const __grid_constant__ MoeGrid a) {
+    auto grid = cooperative_groups::this_grid();
+    auto p = a.shard.part;
+    if (!a.ready.rank && a.ready.ticket)
+        a.ready.link.release(a.ready.ticket - 1);
+    constexpr int lanes = 32, Cols = 4;
+    int parts = p.width / lanes;
+    for (int idx = blockIdx.x; idx < a.n * Routes * parts; idx += gridDim.x) {
+        int t = idx / (Routes * parts), expert = idx / parts % Routes;
+        const Task &task = a.packet[t];
+        gateTile<lanes>(a.shard, task.x, task.id[expert], (Routes + 1) * t + expert,
+                        idx % parts * lanes, a.rootMid, a.mids);
+        if (idx + gridDim.x < a.n * Routes * parts)
+            __syncthreads();
+    }
+    grid.sync();
+    if (blockIdx.x < a.ready.blocks)
+        prefetchTile(a.down.w, 0);
+    a.ready.join();
+    int tiles = p.width / Cols + a.down.n / Routes;
+    for (int idx = blockIdx.x; idx < a.n * tiles; idx += gridDim.x) {
+        downTile<false, Cols>(a.shard, a.down, a.packet, a.localMid, a.routed, a.shared, a.ready.rank * a.down.n,
+                              a.outputs, idx / tiles, idx % tiles);
+        if (idx + gridDim.x < a.n * tiles)
+            __syncthreads();
     }
 }
 // Resident W2 has finished. Read replacements from the immutable GPU

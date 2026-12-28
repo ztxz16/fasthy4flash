@@ -478,6 +478,39 @@ void checkTensorExperts(int parts, Expert weights, int count) {
     GPU(cudaDeviceSynchronize());
     require(std::equal(sum.ptr, sum.ptr + Width, routed.ptr), "TP two-column W2 mismatch");
     require(std::equal(expected.ptr, expected.ptr + Hidden, shared.ptr), "TP single-row shared mismatch");
+    // Leave other ranks' activations intact. Poison this rank's W1
+    // stripe so a missing write or a premature W2 cannot pass by reuse.
+    int coop = 0, device = 0;
+    GPU(cudaGetDevice(&device));
+    GPU(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device));
+    if (parts == 4 && coop) {
+        int sm = 0, blocks = 0;
+        GPU(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device));
+        GPU(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, expertGrid, 512, 0));
+        require(blocks > 0, "Cannot schedule cooperative expert grid");
+        for (int n : {1, rows}) {
+            GPU(cudaMemset(routed.ptr, 0xff, rows * Width * sizeof(B)));
+            GPU(cudaMemset(shared.ptr, 0xff, rows * Hidden * sizeof(B)));
+            for (int r = 0; r < parts; ++r) {
+                Partition p{0, count, r * columns, columns};
+                ready.rank = r;
+                for (int t = 0; t < n; ++t)
+                    GPU(cudaMemset2D(mid.ptr + t * stride + p.col, Width * sizeof(B), 0xff,
+                                     columns * sizeof(B), Routes));
+                MoeGrid args{{p, weights}, out, task, mid.ptr, mid.ptr, routed.ptr, shared.ptr, {}, {}, ready, n};
+                void *params[] = {&args};
+                // Force repeated use of shared storage and a partial final wave.
+                GPU(cudaLaunchCooperativeKernel(expertGrid, std::min(47, sm * blocks), 512, params));
+            }
+            GPU(cudaDeviceSynchronize());
+            require(std::equal(ref.ptr, ref.ptr + n * stride, mid.ptr), "Cooperative W1 mismatch");
+            require(std::equal(sum.ptr, sum.ptr + n * Width, routed.ptr), "Cooperative W2 mismatch");
+            require(std::equal(expected.ptr, expected.ptr + n * Hidden, shared.ptr), "Cooperative shared mismatch");
+            if (n < rows)
+                require(routed[n * Width] == B(0xffff) && shared[n * Hidden] == B(0xffff),
+                        "Cooperative experts overwrote an inactive row");
+        }
+    }
     Buffer<B> mixed(Routes * Width);
     GPU(cudaMemset(mixed.ptr, 0xff, Routes * Width * sizeof(B)));
     for (int r = 0; r < parts; ++r) {
