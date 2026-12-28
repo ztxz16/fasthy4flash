@@ -46,6 +46,34 @@ struct StripeLink {
         __syncthreads();
     }
 };
+// Signal completion of the previous kernel from the first resident
+// consumer CTA. A CTA cannot rely on block zero having been scheduled.
+struct StripeBarrier {
+    StripeLink link{};
+    int rank = 0;
+    unsigned ticket = 0;
+    int blocks = 0;
+    __device__ void arrive() const {
+        if (!ticket)
+            return;
+        int peer = threadIdx.x;
+        if (peer < 4 && peer != rank && link.inbox[peer]) {
+            auto local = link.inbox[rank];
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> sent(local->value[rank][peer + 1]);
+            if (sent.load(cuda::memory_order_relaxed) != ticket &&
+                sent.exchange(ticket, cuda::memory_order_relaxed) != ticket)
+                link.arrive(rank, peer, ticket);
+        }
+    }
+    __device__ void wait() const {
+        if (!ticket)
+            return;
+        int peer = threadIdx.x;
+        if (peer < 4 && peer != rank && link.inbox[peer])
+            link.inbox[rank]->wait(peer, ticket);
+        __syncthreads();
+    }
+};
 struct ProjectionReady {
     StripeFlags *inbox = nullptr;
     unsigned ticket = 0;

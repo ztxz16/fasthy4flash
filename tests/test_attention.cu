@@ -204,6 +204,54 @@ void checkIndexRing() {
     run(c, 24, 8);
     require(std::equal(ref.ptr, ref.ptr + n / 4 * 128, actual.ptr), "Index ring lost a partial group");
 }
+void checkWindowProjection() {
+    // Compare the fused write with projection + packKV across a wrap.
+    // Advance by just one row after each round to overwrite rejected tails.
+    constexpr int heads = 2, width = heads * 256, entry = heads * 448, cap = 11;
+    constexpr int rows = MaxVerifyRows;
+    Buffer<Byte> weights(width * (1024 + Hidden));
+    Buffer<B> scale(width * (1024 + Hidden) / (128 * 128)), wk(entry * 512);
+    Buffer<B> x(rows * Hidden), qa(rows * 1024), key(rows * 512), kva(rows * 576);
+    Buffer<B> q(rows * width), gate(rows * width), refQ(rows * width), refGate(rows * width);
+    Buffer<B> expanded(rows * entry), kv(cap * entry), pe(cap * 64), refKV(cap * entry), refPE(cap * 64);
+    Buffer<int> base(1);
+    std::mt19937 rng(616);
+    for (int i = 0; i < width * (1024 + Hidden); ++i)
+        weights[i] = Byte(rng() % 127 + (rng() & 128));
+    for (int i = 0; i < width * (1024 + Hidden) / (128 * 128); ++i)
+        scale[i] = encodeB((1 + rng() % 500) / 16384.f);
+    auto fill = [&](B *p, int size) {
+        for (int i = 0; i < size; ++i)
+            p[i] = encodeB((int(rng() % 1024) - 512) / 1024.f);
+    };
+    fill(wk.ptr, entry * 512);
+    fill(kv.ptr, cap * entry);
+    fill(pe.ptr, cap * 64);
+    std::copy_n(kv.ptr, cap * entry, refKV.ptr);
+    std::copy_n(pe.ptr, cap * 64, refPE.ptr);
+    Cache c{kv.ptr, pe.ptr, nullptr, nullptr, cap, cap, nullptr};
+    Cache ref{refKV.ptr, refPE.ptr, nullptr, nullptr, cap, cap, nullptr};
+    MatrixView qb{weights.ptr, scale.ptr, width, 1024};
+    MatrixView g{weights.ptr + width * 1024, scale.ptr + width * 1024 / (128 * 128), width, Hidden};
+    MatrixView kb{wk.ptr, nullptr, entry, 512};
+    Matmul mm{nullptr, nullptr, nullptr, true};
+    base[0] = cap * 97 - 3;
+    for (int n : {8, 2, 7, 3, 6, 4, 5}) {
+        fill(x.ptr, n * Hidden);
+        fill(qa.ptr, n * 1024);
+        fill(key.ptr, n * 512);
+        fill(kva.ptr, n * 576);
+        mm.run(n, {qb, qa.ptr, refQ.ptr}, {g, x.ptr, refGate.ptr}, {kb, key.ptr, expanded.ptr});
+        packKV<<<dim3(heads, n), 64>>>(ref, expanded.ptr, kva.ptr, refQ.ptr, base.ptr, heads, 0, true);
+        projectWindow(nullptr, n, c, base.ptr, kva.ptr, {qb, qa.ptr, q.ptr}, {g, x.ptr, gate.ptr}, kb, key.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(refQ.ptr, refQ.ptr + n * width, q.ptr), "Window query changed");
+        require(std::equal(refGate.ptr, refGate.ptr + n * width, gate.ptr), "Window gate changed");
+        require(std::equal(refKV.ptr, refKV.ptr + cap * entry, kv.ptr), "Window KV ring changed");
+        require(std::equal(refPE.ptr, refPE.ptr + cap * 64, pe.ptr), "Window rotary keys changed");
+        ++base[0];
+    }
+}
 void checkSlidingRing() {
     constexpr int first = 513, n = 1037, heads = 64, cap = first + n, ring = 1024;
     constexpr int width = heads * 256, entry = heads * 448;
@@ -459,6 +507,7 @@ void testAttention() {
     checkLatentSpill();
     checkKV();
     checkIndexRing();
+    checkWindowProjection();
     checkSlidingRing();
     checkAttention<64, 528>(1000);
     checkAttention<32, 528>(0);

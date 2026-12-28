@@ -181,6 +181,11 @@ struct NextProjection {
     const Layer *layer = nullptr;
     MatrixView TensorShard::*field = nullptr;
 };
+struct SlidingPlan {
+    bool publish = false;
+    bool projectRing = false;
+    unsigned inputTicket = 0;
+};
 struct Stripes {
     StripeLink link;
     unsigned ticket = 0;
@@ -382,9 +387,20 @@ struct Stripes {
         if (published && mesh)
             input.source = n <= MaxVerifyRows || field == &TensorShard::routed ? Broadcast::Out : Broadcast::Mid;
         bool fuseWait = ticket && field != &TensorShard::downProj;
+        // All ranks already hold the input. Fold the all-peer barrier
+        // into the projection only for the corresponding GEMV layouts.
+        bool fp8 = field == &TensorShard::out && n >= 3 && l.tensors.front().out.scale &&
+                   ranks.size() == 3 && !mm.legacy;
+        bool routed = field == &TensorShard::routed && !l.tensors.front().routed.scale;
+        unsigned inputTicket = published && (fp8 || routed) && n <= MaxVerifyRows ? ticket : 0;
         parallel(mm, n, input, [&](Matmul &local, int rank, const B *src) {
-            local.run(n, stripe(l.tensors[rank].*field, rank, src, y));
-        }, fuseWait, Phase::All, {&l, field});
+            Op o = stripe(l.tensors[rank].*field, rank, src, y);
+            if (inputTicket) {
+                int blocks = prefetchBlocks(o.mat, 256);
+                projectPeer(local.stream, n, o, {link, rank, inputTicket, blocks});
+            } else
+                local.run(n, o);
+        }, fuseWait, inputTicket ? Phase::Fused : Phase::All, {&l, field});
         return fuseWait ? ProjectionReady{link.inbox[0], ticket, unsigned(ranks.size())} : ProjectionReady{};
     }
     // The worker's output is still in local staging. Exchange each
@@ -452,7 +468,8 @@ struct Stripes {
     // through gating. Only the final BF16 vector crosses the peer link.
     template <int H>
     void sliding(Matmul &mm, int rank, int n, Attn w, Cache c, const int *base, const B *x, const B *qa,
-                 const B *k, const B *kva, B *scratch, B *att, int rewind, bool pack, bool fast, int slot) {
+                 const B *k, const B *kva, B *scratch, B *att, int rewind, bool pack, bool fast, int slot,
+                 SlidingPlan plan) {
         bool paired = pair;
         auto sink = w.sink;
         B *stage = nullptr;
@@ -487,6 +504,11 @@ struct Stripes {
             else
                 expandQKV<false, true><<<blocks, 256, 0, s>>>(base, c, w, H, qa, k, x, q, gate, nullptr,
                                                          nullptr, 0, pos);
+        } else if (plan.projectRing) {
+            StripeBarrier ready{};
+            if (plan.inputTicket)
+                ready = {link, rank, plan.inputTicket, rank ? prefetchBlocks(w.gate, 256) : 0};
+            projectWindow(s, n, c, base, kva, {w.qb, qa, q}, {w.gate, x, gate}, w.kvb, k, ready);
         } else {
             mm.run(n, {w.qb, qa, q}, {w.gate, x, gate}, {w.kvb, k, kv});
             if (n > rewind || (fast && n >= 32)) {
@@ -503,7 +525,7 @@ struct Stripes {
             }
             packKV<<<dim3(H, n), 64, 0, s>>>(c, kv, kva, q, base, H, 0, true);
         }
-        PeerRows dest = n == 1 || c.rows ? outputs(rank * H * 256) : PeerRows{};
+        PeerRows dest = plan.publish ? outputs(rank * H * 256) : PeerRows{};
         if (n >= 2 && n <= MaxVerifyRows && mm.legacy && !c.rows)
             attendWindow<<<dim3((n + 1) / 2, H), 512, 0, s>>>(base, c, n, q, gate, sink, att);
         else if (n <= 2)

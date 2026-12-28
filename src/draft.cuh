@@ -39,17 +39,22 @@ __global__ void draftInit(const int *control, MatrixView embed, const B *target,
         both[i + Hidden] = norm(h[i], c, hnorm[i]);
     }
 }
-__global__ void fuse012(B *h, const B *fusion, const B *a, const B *b1, const B *c) {
-    int i = threadIdx.x + blockIdx.x * 256;
-    auto gate = blockIdx.y == 0 ? a : blockIdx.y == 1 ? b1 : c;
-    B &v = h[blockIdx.y * Hidden + i];
-    v = b(f(v) + roundB(f(gate[i]) * f(fusion[i])));
-}
+struct DraftFusion {
+    const B *gates[3]{};
+};
 __global__ void draftNorm(B *h, const B *gamma, B *out, const B *residual = nullptr,
-                          const B *before = nullptr) {
+                          const B *before = nullptr, DraftFusion fusion = {}) {
     h += blockIdx.x * Hidden;
     out += blockIdx.x * Hidden;
-    if (residual) {
+    if (fusion.gates[0]) {
+        // Only the first three positions mix in the common target feature.
+        if (blockIdx.x < 3) {
+            auto gate = fusion.gates[blockIdx.x];
+            for (int i = threadIdx.x; i < Hidden; i += 256)
+                h[i] = b(f(h[i]) + roundB(f(gate[i]) * f(residual[i])));
+            __syncthreads();
+        }
+    } else if (residual) {
         residual += blockIdx.x * Hidden;
         float z = before ? rms(residual, Hidden) : 0;
         for (int i = threadIdx.x; i < Hidden; i += 256) {
@@ -100,13 +105,18 @@ template <bool Packed> __global__ void correctLow(MatrixView w, const B *mid, co
     if (threadIdx.x % 32 == 0)
         out[row] = b(roundB(v) * f(*slot));
 }
-template <bool Packed> __global__ void correctLogits(MatrixView w, const B *low, float *logits) {
-    int row = blockIdx.x * 8 + threadIdx.x / 32;
-    float v = deltaDot<Packed>(w, low, row);
-    if (threadIdx.x % 32 == 0)
-        logits[row] += roundB(v);
-}
-__global__ void confidence(const B *w, const B *bias, const B *hidden, const B *low, float *out) {
+// Confidence only needs the low-rank features, so it can run alongside
+// the vocabulary correction in a separate CTA with the same reduction.
+template <bool Packed>
+__global__ void correctLogits(MatrixView proj, const B *low, float *logits, const B *w, const B *bias,
+                              const B *hidden, float *out) {
+    if (blockIdx.x < Vocab / 8) {
+        int row = blockIdx.x * 8 + threadIdx.x / 32;
+        float v = deltaDot<Packed>(proj, low, row);
+        if (threadIdx.x % 32 == 0)
+            logits[row] += roundB(v);
+        return;
+    }
     float dot = 0;
     for (int i = threadIdx.x; i < 3200; i += 256)
         dot = fmaf(f(w[i]), i < Hidden ? f(hidden[i]) : f(low[i - Hidden]), dot);

@@ -629,6 +629,14 @@ struct Engine::Impl {
         else
             normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
         B *expanded = c.units == 448 ? nullptr : kv;
+        // The attention producer and output projection must agree on where
+        // the assembled heads live. Only consecutive rows can share a base.
+        SlidingPlan sliding;
+        sliding.publish = n == 1 || batching || (publish && stripes.ticket && n <= rewindRows && !mm.legacy);
+        sliding.projectRing = distributed && sliding.publish && !batching && n > 1 && c.units == 448 && a.qb.scale;
+        // Waiting in every CTA is more expensive on the wider TP2 shard.
+        if (sliding.projectRing && opts.tp == 4)
+            sliding.inputTicket = stripes.ticket;
         auto expand = [&](Matmul &local, int rank, const B *src) {
             auto w = a;
             if (!l.tensors.empty()) {
@@ -643,9 +651,9 @@ struct Engine::Impl {
             if (distributed) {
                 if (opts.tp == 2)
                     return stripes.sliding<32>(local, rank, n, w, c, input, src, latent, key, kva, q, att,
-                                               rewindRows, packWindows, opts.fastPrefill, current);
+                                               rewindRows, packWindows, opts.fastPrefill, current, sliding);
                 return stripes.sliding<16>(local, rank, n, w, c, input, src, latent, key, kva, q, att,
-                                           rewindRows, packWindows, opts.fastPrefill, current);
+                                           rewindRows, packWindows, opts.fastPrefill, current, sliding);
             }
             if (earlyKey) {
                 B *part = rank ? stripes.ranks[rank - 1]->mid + n * (Hidden + 1024) : q;
@@ -679,13 +687,14 @@ struct Engine::Impl {
                 inputs.source = Broadcast::Mid;
             if (distributed)
                 inputs.window = {input, a.sink, kva, 64 / opts.tp, c.rows};
-            stripes.parallel(mm, n, inputs, expand, distributed, Stripes::Phase::All, {&l, &TensorShard::gate});
+            auto phase = sliding.inputTicket ? Stripes::Phase::Fused : Stripes::Phase::All;
+            stripes.parallel(mm, n, inputs, expand, distributed, phase, {&l, &TensorShard::gate});
         }
         if (distributed) {
             bool exchange = stripes.mesh && opts.fastPrefill && n >= 32;
             if (exchange)
                 stripes.exchangeHeads(mm, n, att);
-            return attentionOutput(l, n, n == 1 || batching || exchange);
+            return attentionOutput(l, n, sliding.publish || exchange);
         }
         if (direct) {
             if (expanded)
@@ -1491,7 +1500,8 @@ struct Engine::Impl {
     template <bool Packed> void correct(const Draft &d, int t) {
         correctGate<Packed><<<Hidden / 8, 256, 0, s>>>(d.gate, d.up, memProj, gu);
         correctLow<Packed><<<16, 256, 0, s>>>(d.down, gu, d.slot + t, low);
-        correctLogits<Packed><<<Vocab / 8, 256, 0, s>>>(d.out, low, logits + t * Vocab);
+        correctLogits<Packed><<<Vocab / 8 + 1, 256, 0, s>>>(
+            d.out, low, logits + t * Vocab, d.confidence, d.bias, x + t * Hidden, confidenceOut + t);
     }
     void propose(int n) {
         const auto &m = store->model;
@@ -1500,21 +1510,19 @@ struct Engine::Impl {
         GPU(cudaMemcpyAsync(input - 2, control - 2, 4 * sizeof(int), cudaMemcpyHostToDevice, s));
         draftInit<<<n, 256, 0, s>>>(input, m.embed, ring, d.embedNorm, d.targetNorm, draftH, memProj);
         mm.run(1, {d.fuse, memProj, y});
-        fuse012<<<dim3(Hidden / 256, std::min(n, 3)), 256, 0, s>>>(draftH, y, d.gates[0], d.gates[1],
-                                                                   d.gates[2]);
+        DraftFusion fusion{{d.gates[0], d.gates[1], d.gates[2]}};
         for (int j = 0; j < 5; ++j) {
             auto &l = d.layers[j];
             auto &a = l.a;
             auto &provider = providers[j];
-            draftNorm<<<n, 256, 0, s>>>(draftH, l.input, x, j ? shared : nullptr);
+            draftNorm<<<n, 256, 0, s>>>(draftH, l.input, x, j ? shared : y, nullptr, j ? DraftFusion{} : fusion);
             mm.run(n, {a.qa, x, qa}, {a.kva, x, kva});
             normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
             mm.run(n, {a.qb, qa, q}, {a.gate, x, gate});
             attendDraft(mm, input, provider.cache, a, provider.selected, k, kva, q, gate, att, n);
             mm.run(n, {a.out, att, y});
             draftNorm<<<n, 256, 0, s>>>(draftH, l.post, x, y, l.after);
-            mm.run(n, {l.gate, x, gu}, {l.up, x, up});
-            activate<<<n * 9216 / 256, 256, 0, s>>>(gu, up, gu, n * 9216);
+            projectDraftGate(s, n, l.gate, l.up, x, gu);
             mm.run(n, {l.down, gu, shared});
         }
         draftNorm<<<n, 256, 0, s>>>(draftH, d.finalNorm, x, shared);
@@ -1530,7 +1538,6 @@ struct Engine::Impl {
                 correct<true>(d, t);
             else
                 correct<false>(d, t);
-            confidence<<<1, 256, 0, s>>>(d.confidence, d.bias, x + t * Hidden, low, confidenceOut + t);
             argmax<<<1, 1024, 0, s>>>(logits + t * Vocab, result + t);
         }
         GPU(cudaMemcpyAsync(predictions, result, n * sizeof(int), cudaMemcpyDeviceToHost, s));

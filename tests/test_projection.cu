@@ -211,14 +211,18 @@ template <int k, int ldx> void checkLegacyGemm() {
     }
 }
 #endif
+__global__ void gateReference(const B *gate, const B *up, B *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    out[i] = silu(f(gate[i]), f(up[i]), false);
+}
 void checkProjections() {
     // An FP8 query and a BF16 KV projection in one launch. Include padded
     // widths and require exact agreement with separate one-row kernels.
     constexpr int rows = 128, k = 512;
-    Buffer<Byte> weights(rows * k);
-    Buffer<B> bf16(rows * k), scale(k / 128), input(k * 8), output(rows * 16), ref(rows * 16);
+    Buffer<Byte> weights(2 * rows * k);
+    Buffer<B> bf16(2 * rows * k), scale(k / 128), input(k * 8), output(rows * 16), ref(rows * 16);
     std::mt19937 rng(33);
-    for (int i = 0; i < rows * k; ++i) {
+    for (int i = 0; i < 2 * rows * k; ++i) {
         weights[i] = Byte((rng() % 126) | (rng() & 128));
         bf16[i] = encodeB((int(rng() % 257) - 128) / 256.f);
     }
@@ -243,6 +247,23 @@ void checkProjections() {
                 require(output[off + n * rows] == 0xffff, "Projection wrote padded row");
         }
     }
+    Buffer<B> expected(rows * 8);
+    for (auto gate : {a, b}) {
+        MatrixView up = gate;
+        if (gate.scale)
+            up.w = weights.ptr + rows * k;
+        else
+            up.w = bf16.ptr + rows * k;
+        for (int n = 1; n <= 8; ++n) {
+            mm.run(n, {gate, input.ptr, ref.ptr}, {up, input.ptr, ref.ptr + 8 * rows});
+            gateReference<<<n, rows>>>(ref.ptr, ref.ptr + 8 * rows, expected.ptr);
+            GPU(cudaMemset(output.ptr, 0xff, rows * 16 * sizeof(B)));
+            projectDraftGate(nullptr, n, gate, up, input.ptr, output.ptr);
+            GPU(cudaDeviceSynchronize());
+            require(std::equal(expected.ptr, expected.ptr + n * rows, output.ptr), "Draft gate changed");
+            require(output[n * rows] == 0xffff, "Draft gate wrote padded row");
+        }
+    }
 }
 void checkTensorOutput() {
     std::mt19937 rng(4321);
@@ -263,13 +284,23 @@ void checkTensorOutput() {
             for (auto [parts, legacy] : {std::pair{2, false}, std::pair{4, false}, std::pair{4, true}}) {
                 mm.legacy = legacy;
                 int rows = Hidden / parts;
-                GPU(cudaMemset(out.ptr, 0xff, 8 * Hidden * sizeof(B)));
-                for (int rank = 0; rank < parts; ++rank) {
-                    MatrixView part{w.ptr + rank * rows * k, scales.ptr + rank * rows * k / (128 * 128), rows, k};
-                    mm.run(n, {part, x.ptr, out.ptr + rank * rows, Hidden});
-                }
-                GPU(cudaDeviceSynchronize());
-                require(std::equal(ref.ptr, ref.ptr + n * Hidden, out.ptr), "TP FP8 projection changed");
+                auto check = [&](bool fused) {
+                    GPU(cudaMemset(out.ptr, 0xff, 8 * Hidden * sizeof(B)));
+                    for (int rank = 0; rank < parts; ++rank) {
+                        int offset = rank * rows * k;
+                        MatrixView part{w.ptr + offset, scales.ptr + offset / (128 * 128), rows, k};
+                        Op op{part, x.ptr, out.ptr + rank * rows, Hidden};
+                        if (fused)
+                            projectPeer(nullptr, n, op, {});
+                        else
+                            mm.run(n, op);
+                    }
+                    GPU(cudaDeviceSynchronize());
+                    require(std::equal(ref.ptr, ref.ptr + n * Hidden, out.ptr), "TP FP8 projection changed");
+                };
+                check(false);
+                if (parts == 4 && !legacy && n >= 3)
+                    check(true);
             }
         }
     }
