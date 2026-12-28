@@ -388,7 +388,7 @@ __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int sta
     auto a = static_cast<const B *>(gate.w) + row * Hidden;
     auto z = static_cast<const B *>(up.w) + row * Hidden;
     float g = 0, u = 0;
-#pragma unroll
+#pragma unroll 4
     for (int i = 0; i < Hidden; i += 256) {
         int col = i + (threadIdx.x % 32) * 8;
         Vec v = vec(x + col);
@@ -401,24 +401,78 @@ __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int sta
     if (ticket && routed && !threadIdx.x && blockIdx.x + 1 == gate.n / 8 && blockIdx.y + 1 == gridDim.y)
         link.inbox[rank]->wait(0, ticket + 1);
 }
+// Each half contains an integer in [1024, 1039]. Subtracting 1032
+// unpacks two signed nibbles exactly. Convert the codes to FP32 before
+// multiplying the unchanged BF16 activations in their original order.
+__device__ __forceinline__ float int4Dot8(unsigned bits, Vec x) {
+    float2 code[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        unsigned pair = ((bits >> (4 * i)) & 0x000f000fu) | 0x64006400u;
+        auto h = __hsub2(*reinterpret_cast<__half2 *>(&pair), __float2half2_rn(1032.f));
+        code[i] = __half22float2(h);
+    }
+    float v = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        v = fmaf(i < 4 ? code[i].x : code[i - 4].y, f(x.x[i]), v);
+    return v;
+}
+template <bool Wide = false>
 __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers = {},
                            const __grid_constant__ StripeLink link = {}, unsigned ticket = 0) {
     link.release(ticket);
     task += blockIdx.z;
     auto p = shard.part;
-    int row = blockIdx.x * 8 + threadIdx.x / 32, id = task->id[blockIdx.y];
+    constexpr int cols = Wide ? 16 : 8;
+    int row = blockIdx.x * cols + threadIdx.x / 32 * (Wide ? 2 : 1);
+    int id = task->id[blockIdx.y];
     if (id >= p.end)
         return;
-    float g = expertDot<Format::Int4>(shard.weights, task->x, id, 0, row, p.width);
-    float u = expertDot<Format::Int4>(shard.weights, task->x, id, 1, row, p.width);
     int route = blockIdx.z * (Routes + 1) + blockIdx.y;
-    publishActivation(mid, peers, route * Width + p.col + row, g, u, true);
+    if constexpr (Wide) {
+        int index = id * 2 * p.width + row;
+        auto w = static_cast<const unsigned *>(shard.weights.gu) + size_t(index) * (Width / 8);
+        auto s = shard.weights.guScale + index * Groups;
+        float g[2]{}, u[2]{};
+#pragma unroll
+        for (int i = 0; i < Width; i += 256) {
+            int k = i + threadIdx.x % 32 * 8;
+            Vec x = vec(task->x + k);
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                int up = p.width + c;
+                g[c] = fmaf(int4Dot8(w[c * (Width / 8) + k / 8], x), f(s[c * Groups + k / 128]), g[c]);
+                u[c] = fmaf(int4Dot8(w[up * (Width / 8) + k / 8], x), f(s[up * Groups + k / 128]), u[c]);
+            }
+        }
+        // The first warp publishes 16 contiguous BF16 values per peer.
+        __shared__ B tile[cols];
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float a = warp(g[c]), z = warp(u[c]);
+            if (!(threadIdx.x % 32))
+                tile[threadIdx.x / 32 * 2 + c] = silu(roundB(a), roundB(z), true);
+        }
+        __syncthreads();
+        if (threadIdx.x < cols) {
+            int col = route * Width + p.col + blockIdx.x * cols + threadIdx.x;
+            B val = tile[threadIdx.x];
+            mid[col] = val;
+            peers.publish(col, val);
+        }
+    } else {
+        float g = expertDot<Format::Int4>(shard.weights, task->x, id, 0, row, p.width);
+        float u = expertDot<Format::Int4>(shard.weights, task->x, id, 1, row, p.width);
+        publishActivation(mid, peers, route * Width + p.col + row, g, u, true);
+    }
 }
-// One warp per selected expert. Round each W2 result before summing
-// in router order, just as expertDown + combine do for an unsplit layer.
-template <bool Mixed = false>
+// A warp owns one route. Reuse each activation vector across adjacent
+// output columns without changing either dot or router reduction order.
+template <bool Mixed = false, int Cols = 1>
 __global__ void tensorDown(Shard shard, MatrixView down, const Task *task, const B *mid,
                            B *routed, B *shared, int sharedOffset, PeerRows peers = {}) {
+    static_assert(Cols == 1 || (!Mixed && (Cols == 2 || Cols == 4)));
     task += blockIdx.y;
     mid += blockIdx.y * (Routes + 1) * Width;
     shared += blockIdx.y * Hidden + sharedOffset;
@@ -452,21 +506,46 @@ __global__ void tensorDown(Shard shard, MatrixView down, const Task *task, const
         if (threadIdx.x < Routes)
             routed[route * Width + p.col + col + threadIdx.x] = tile[threadIdx.x];
         return;
-    }
-    float v = expertDot<Format::Int4>(shard.weights, mid + warpId * Width, task->id[warpId], 2, row,
-                                      p.width);
-    __shared__ float values[Routes];
-    if (!(threadIdx.x % 32))
-        values[warpId] = roundB(v);
-    __syncthreads();
-    if (!threadIdx.x) {
-        float sum = 0;
+    } else {
+        __shared__ float values[Cols][Routes];
+        int id = task->id[warpId], first = row * Cols;
+        auto x = mid + warpId * Width;
+        if constexpr (Cols == 1) {
+            float v = expertDot<Format::Int4>(shard.weights, x, id, 2, first, p.width);
+            if (!(threadIdx.x % 32))
+                values[0][warpId] = roundB(v);
+        } else {
+            int index = id * p.width + first;
+            auto w = static_cast<const unsigned *>(shard.weights.down) + size_t(index) * (Width / 8);
+            auto s = shard.weights.downScale + index * Groups;
+            float acc[Cols]{};
+#pragma unroll 2
+            for (int i = 0; i < Width; i += 256) {
+                int k = i + threadIdx.x % 32 * 8;
+                Vec a = vec(x + k);
 #pragma unroll
-        for (int j = 0; j < Routes; ++j)
-            sum = fmaf(task->weight[j], values[j], sum);
-        int col = blockIdx.y * Width + p.col + row;
-        routed[col] = b(sum);
-        peers.publish(col, b(sum));
+                for (int j = 0; j < Cols; ++j) {
+                    float dot = int4Dot8(w[j * (Width / 8) + k / 8], a);
+                    acc[j] = fmaf(dot, f(s[j * Groups + k / 128]), acc[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < Cols; ++j) {
+                float v = warp(acc[j]);
+                if (!(threadIdx.x % 32))
+                    values[j][warpId] = roundB(v);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < Cols) {
+            float sum = 0;
+#pragma unroll
+            for (int j = 0; j < Routes; ++j)
+                sum = fmaf(task->weight[j], values[threadIdx.x][j], sum);
+            int col = blockIdx.y * Width + p.col + first + threadIdx.x;
+            routed[col] = b(sum);
+            peers.publish(col, b(sum));
+        }
     }
 }
 // Resident W2 has finished. Read replacements from the immutable GPU

@@ -555,8 +555,8 @@ struct Stripes {
             }
             const auto &w = l.tensors[rank];
             int tiles = w.gateProj.n / 8;
-            int extra = n == 1 && ranks.size() == 3
-                            ? std::min(tiles, prefetchBlocks(w.gateProj, 256, 1, prefetchBudget / 2)) : 0;
+            int extra = ranks.size() == 3
+                            ? std::min(tiles, prefetchBlocks(w.gateProj, 256, n, prefetchBudget / 2)) : 0;
             tensorShared<<<dim3(tiles + extra, n), 256, 0, local.stream>>>(
                 w.gateProj, w.upProj, src, l.gateOffset(rank), mid, destinations,
                 link, rank, normalized, l.resident != 0);
@@ -569,10 +569,16 @@ struct Stripes {
         // Shared W1 consumes out, routed W1 writes mid. Only the
         // coordinator's route packet is a dependency between them.
         unsigned routedReady = ticket;
+        // Only fully resident stripes can reduce all 16 routes locally.
+        // Placement may still leave an individual rank without a stripe.
+        const bool wide = ticket && l.resident == Experts && !mm.legacy;
         if (l.resident)
             parallel(mm, n, hidden, [&](Matmul &local, int rank, const B *) {
                 auto &shard = l.ranks[rank];
-                if (shard.part.end)
+                if (wide && n >= 2 && shard.part.end)
+                    tensorGate<true><<<dim3(shard.part.width / 16, Routes, n), 256, 0, local.stream>>>(
+                        shard, packet(rank), mid, destinations, link, rank ? 0 : routedReady);
+                else if (shard.part.end)
                     tensorGate<<<dim3(shard.part.width / 8, Routes, n), 256, 0, local.stream>>>(
                         shard, packet(rank), mid, destinations, link, rank ? 0 : routedReady);
                 else if (!rank && routedReady)
@@ -585,7 +591,15 @@ struct Stripes {
             auto down = l.tensors[rank].downProj;
             auto &shard = l.ranks[rank];
             int blocks = (shard.part.end ? shard.part.width : 0) + down.n / Routes;
-            if (l.resident == Experts)
+            if (wide && n >= 2) {
+                int tiles = shard.part.width / 4 + down.n / Routes;
+                tensorDown<false, 4><<<dim3(tiles, n), Routes * 32, 0, local.stream>>>(
+                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
+            } else if (wide) {
+                int tiles = shard.part.width / 2 + down.n / Routes;
+                tensorDown<false, 2><<<dim3(tiles, n), Routes * 32, 0, local.stream>>>(
+                    shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
+            } else if (l.resident == Experts)
                 tensorDown<<<dim3(blocks, n), Routes * 32, 0, local.stream>>>(
                     shard, down, packet(rank), src, routed, shared, rank * down.n, outputs());
             else

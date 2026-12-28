@@ -169,6 +169,7 @@ struct Engine::Impl {
     Grouped group;
     int *counters, *input, *control, *result, *answer, *chosen;
     float *tmp, *post, *scores, *logits, *groupScores;
+    unsigned *mixCounts;
     B *h, *x, *y, *qa, *kva, *k, *q, *kv, *gate, *att, *shared, *gu, *up, *mid, *gpuOut, *cpuOut, *routed;
     B *keys, *queries, *weights, *memInput, *memStage, *memProj, *memX;
     Byte *prefetch[2]{};
@@ -342,6 +343,8 @@ struct Engine::Impl {
         answer = res.allocate<int>(n, true);
         chosen = res.allocate<int>(n * 512);
         tmp = res.allocate<float>(n * 216);
+        mixCounts = res.allocate<unsigned>(MaxVerifyRows);
+        GPU(cudaMemsetAsync(mixCounts, 0, MaxVerifyRows * sizeof(unsigned), s));
         post = res.allocate<float>(n * 4);
         scores = res.allocate<float>(n * Experts);
         logits = res.allocate<float>((opts.dfly ? 8 : opts.batch) * Vocab);
@@ -566,13 +569,26 @@ struct Engine::Impl {
             hyperDot<<<dim3(rows * 24, n), 128, 0, s>>>(hc, h, tmp, rows);
         hyperMixNorm<<<n, 768, 0, s>>>(hc, h, tmp, x, post, rows);
     }
-    // TP4 leaves bandwidth on the coordinator while the workers finish
-    // their stripes. Fetch the next two input matrices in separate stages.
-    void residualInput(int n, HC hc, const B *extra, const float *fn, ProjectionReady ready, MatrixView w) {
+    // The last tile of each row can finish the mix while other rows
+    // still reduce. A single row benefits from a separate launch.
+    bool fusedMix(int n) const {
+        return stripes.ticket && n >= 2 && n <= MaxVerifyRows;
+    }
+    // TP4 prefetches both input matrices while waiting for peer outputs.
+    void residualInput(int n, HC hc, const B *extra, HC next, ProjectionReady ready, MatrixView w,
+                       MatrixView panel, PeerRows peers = {}) {
         int blocks = opts.tp == 4 ? stripes.prefetchBlocks(w, 768, n, 6 << 20) : 0;
-        residualDot<<<dim3(24 + blocks, n), 768, 0, s>>>(hc, h, y, extra, post, fn, tmp, ready, w.w);
+        if (fusedMix(n)) {
+            int hints = opts.tp == 4 ? stripes.prefetchBlocks(panel, 768, n) : 0;
+            MixOutput mix{next, x, mixCounts, peers, panel.w, 24 + blocks};
+            residualDot<true><<<dim3(24 + blocks + hints, n), 768, 0, s>>>(
+                hc, h, y, extra, post, next.fn, tmp, ready, w.w, mix);
+        } else
+            residualDot<<<dim3(24 + blocks, n), 768, 0, s>>>(hc, h, y, extra, post, next.fn, tmp, ready, w.w);
     }
     void mixInput(int n, HC hc, MatrixView w, PeerRows peers = {}) {
+        if (fusedMix(n))
+            return;
         int blocks = opts.tp == 4 ? stripes.prefetchBlocks(w, 768) : 0;
         hyperMixNorm<<<n + blocks, 768, 0, s>>>(hc, h, tmp, x, post, 8, peers, w.w, n);
     }
@@ -857,7 +873,8 @@ struct Engine::Impl {
         else
             ready = stripes.project(mm, n, l, &TensorShard::out, att, y, published);
         if (n <= 8)
-            residualInput(n, l.attn, nullptr, l.mlp.fn, ready, l.in);
+            residualInput(n, l.attn, nullptr, l.mlp, ready, l.in, l.router,
+                          mm.verify && l.resident == Experts ? stripes.outputs() : PeerRows{});
         else
             residualNorm<<<n, 768, 0, s>>>(l.attn, h, y, nullptr, post, ready);
     }
@@ -1366,7 +1383,7 @@ struct Engine::Impl {
                                     striped && !mapped);
         if (n <= 8 && i + 1 < end && !memoryLayer(i + 1)) {
             auto &next = store->model.layers[i + 1];
-            residualInput(n, l.mlp, shared, next.attn.fn, ready, next.a.qa);
+            residualInput(n, l.mlp, shared, next.attn, ready, next.a.qa, next.a.kva);
         } else
             residualNorm<<<n, 768, 0, s>>>(l.mlp, h, y, shared, post, ready);
     }

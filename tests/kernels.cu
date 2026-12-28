@@ -45,9 +45,17 @@ void checkResidualDot() {
     HC hc{};
     hc.fn = weights.ptr;
     hc.post = gamma.ptr;
+    hc.base = weights.ptr;
+    hc.scale = weights.ptr + 8;
+    hc.gamma = gamma.ptr;
+    Buffer<unsigned> counts(rows);
+    GPU(cudaMemset(counts.ptr, 0, rows * sizeof(unsigned)));
+    Buffer<B> fused(size), expected(rows * Hidden), out(rows * Hidden);
+    Buffer<float> gates(rows * 4);
     for (bool routed : {false, true}) {
         for (int i = 0; i < size; ++i)
-            a[i] = b[i] = encodeB(sample());
+            a[i] = b[i] = fused[i] = encodeB(sample());
+        std::copy_n(post.ptr, rows * 4, gates.ptr);
         auto add = routed ? shared.ptr : nullptr;
         residualNorm<<<rows, 768>>>(hc, a.ptr, y.ptr, add, post.ptr);
         hyperDot<<<dim3(24 * 8, rows), 128>>>(hc, a.ptr, ref.ptr, 8);
@@ -56,14 +64,20 @@ void checkResidualDot() {
         GPU(cudaDeviceSynchronize());
         require(std::equal(a.ptr, a.ptr + size, b.ptr), "Residual output changed");
         require(std::equal(tmp.ptr, tmp.ptr + rows * 216, ref.ptr), "Fused iHC reduction changed");
+        hyperMixNorm<<<rows, 768>>>(hc, a.ptr, ref.ptr, expected.ptr, post.ptr, 8);
+        MixOutput mix{hc, out.ptr, counts.ptr, {}, panel.ptr, 25};
+        residualDot<true><<<dim3(26, rows), 768>>>(hc, fused.ptr, y.ptr, add, gates.ptr, weights.ptr,
+                                                   tmp.ptr, {}, panel.ptr, mix);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(a.ptr, a.ptr + size, fused.ptr), "Fused mix changed residuals");
+        require(std::equal(post.ptr, post.ptr + rows * 4, gates.ptr), "Fused mix changed gates");
+        require(std::equal(expected.ptr, expected.ptr + rows * Hidden, out.ptr), "Fused mix changed output");
+        require(std::all_of(counts.ptr, counts.ptr + rows, [](unsigned n) { return !n; }), "Stale mix counters");
     }
     // Keep the eight gate reductions distinct from the number of tokens
     // and the number of independent weight blocks.
     constexpr int tokens = 3;
     Buffer<float> actual(tokens * 4);
-    hc.base = weights.ptr;
-    hc.scale = weights.ptr + 8;
-    hc.gamma = gamma.ptr;
     hyperMixNorm<<<tokens, 768>>>(hc, a.ptr, ref.ptr, y.ptr, post.ptr, 8);
     hyperMixNorm<<<tokens + rows, 768>>>(hc, b.ptr, tmp.ptr, shared.ptr, actual.ptr, 8, {}, panel.ptr, tokens);
     GPU(cudaDeviceSynchronize());
@@ -380,9 +394,11 @@ void checkQuantizedExperts(int n, std::initializer_list<int> types) {
     }
 }
 
-void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
+void checkTensorExperts(int parts, Expert weights, int count) {
     int columns = Width / parts, outputs = Hidden / parts;
-    constexpr int rows = 2, stride = (Routes + 1) * Width;
+    constexpr int rows = 5, stride = (Routes + 1) * Width;
+    Buffer<Task> tasks(rows);
+    Task *task = tasks.ptr;
     Buffer<B> w(3 * columns * Hidden), x(rows * Hidden), ref(rows * stride), mid(rows * stride);
     Buffer<B> down(rows * Routes * Width), sum(rows * Width), routed(rows * Width), striped(rows * Width);
     Buffer<B> shared(rows * Hidden), expected(rows * Hidden);
@@ -390,6 +406,13 @@ void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
     auto sample = [&] { return encodeB((int(rng() % 257) - 128) / 1024.f); };
     std::generate_n(w.ptr, 3 * columns * Hidden, sample);
     std::generate_n(x.ptr, rows * Hidden, sample);
+    for (int i = 0; i < rows; ++i) {
+        std::generate_n(task[i].x, Width, sample);
+        for (int k = 0; k < Routes; ++k) {
+            task[i].id[k] = (i + k) % count;
+            task[i].weight[k] = (1 + (i + 7 * k) % Routes) / 37.f;
+        }
+    }
     MatrixView gate{w.ptr, nullptr, columns, Hidden}, up{w.ptr + columns * Hidden, nullptr, columns, Hidden};
     MatrixView out{w.ptr + 2 * columns * Hidden, nullptr, outputs, Width};
     // Independent, materialized W1 and W2 for each row of the reference.
@@ -402,7 +425,7 @@ void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
             expertGate<Format::Int4, true><<<grid, 256>>>(weights, count, task + t, row, {}, nullptr, nullptr, p);
             sharedFFN<<<columns / 8, 256>>>(gate, up, x.ptr + t * Hidden, row + Routes * Width + p.col);
         }
-        int hints = parts == 4 ? columns / 16 : 0;
+        int hints = parts == 4 ? columns * Hidden * sizeof(B) / (256 * WeightLine * rows) : 0;
         tensorShared<<<dim3(columns / 8 + hints, rows), 256>>>(gate, up, x.ptr, p.col, mid.ptr);
         tensorGate<<<dim3(columns / 8, Routes, rows), 256>>>({p, weights}, task, mid.ptr);
     }
@@ -424,6 +447,32 @@ void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
     require(std::equal(sum.ptr, sum.ptr + rows * Width, routed.ptr), "TP routed sum mismatch");
     require(std::equal(sum.ptr, sum.ptr + rows * Width, striped.ptr), "TP local W2 reduction mismatch");
     require(std::equal(expected.ptr, expected.ptr + rows * Hidden, shared.ptr), "TP shared projection mismatch");
+    for (int t = 0; t < rows; ++t)
+        GPU(cudaMemset(mid.ptr + t * stride, 0xff, Routes * Width * sizeof(B)));
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count, r * columns, columns};
+        tensorGate<true><<<dim3(columns / 16, Routes, rows), 256>>>({p, weights}, task, mid.ptr);
+    }
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(ref.ptr, ref.ptr + rows * stride, mid.ptr), "TP wide W1 mismatch");
+    GPU(cudaMemset(routed.ptr, 0xff, rows * Width * sizeof(B)));
+    GPU(cudaMemset(shared.ptr, 0xff, rows * Hidden * sizeof(B)));
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count, r * columns, columns};
+        tensorDown<false, 4><<<dim3(columns / 4 + outputs / Routes, rows), Routes * 32>>>(
+            {p, weights}, out, task, mid.ptr, routed.ptr, shared.ptr, r * outputs);
+    }
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(sum.ptr, sum.ptr + rows * Width, routed.ptr), "TP four-column W2 mismatch");
+    require(std::equal(expected.ptr, expected.ptr + rows * Hidden, shared.ptr), "TP wide shared mismatch");
+    GPU(cudaMemset(routed.ptr, 0xff, Width * sizeof(B)));
+    for (int r = 0; r < parts; ++r) {
+        Partition p{0, count, r * columns, columns};
+        tensorDown<false, 2><<<columns / 2 + outputs / Routes, Routes * 32>>>(
+            {p, weights}, out, task, mid.ptr, routed.ptr, shared.ptr, r * outputs);
+    }
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(sum.ptr, sum.ptr + Width, routed.ptr), "TP two-column W2 mismatch");
     Buffer<B> mixed(Routes * Width);
     GPU(cudaMemset(mixed.ptr, 0xff, Routes * Width * sizeof(B)));
     for (int r = 0; r < parts; ++r) {
@@ -459,7 +508,7 @@ void checkExperts() {
     }
     Expert e{data.ptr, data.ptr + count * Matrix, scales.ptr, scales.ptr + 2 * count * Width * Groups};
     for (int parts : {2, 4})
-        checkTensorExperts(parts, e, tasks.ptr, count);
+        checkTensorExperts(parts, e, count);
     auto grid = dim3(Width / 8, Routes, rows);
     expertGate<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr);
     expertDown<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr, y.ptr);

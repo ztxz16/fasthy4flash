@@ -76,12 +76,8 @@ __global__ void hyperDotTile(HC hc, const B *h, float *tmp, int n) {
         tmp[token * 216 + (t % 9) * 24 + group] = (p[0] + p[2]) + (p[1] + p[3]);
     }
 }
-__global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float *post, int rows,
-                             PeerRows peers = {}, const void *next = nullptr, int tokens = 0) {
-    if (next && blockIdx.x >= tokens) {
-        prefetchTile(next, tokens);
-        return;
-    }
+__device__ inline void mixRow(HC hc, const B *h, const float *tmp, B *out, float *post, int rows,
+                              PeerRows peers, int token) {
     __shared__ float gates[4];
     int t = threadIdx.x, lane = t % 32, j = t / 32;
     // Fetch the four residual streams and gamma while the gates reduce.
@@ -91,9 +87,8 @@ __global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float 
         gamma[i] = f(hc.gamma[t + i * 768]);
 #pragma unroll
         for (int k = 0; k < 4; ++k)
-            inputs[i][k] = f(h[blockIdx.x * 4 * Hidden + k * Hidden + t + i * 768]);
+            inputs[i][k] = f(h[k * Hidden + t + i * 768]);
     }
-    tmp += blockIdx.x * 216;
     if (j < rows) {
         float sq = warp(lane < 24 ? tmp[rows * 24 + lane] : 0.f);
         float dot = warp(lane < 24 ? tmp[j * 24 + lane] : 0.f);
@@ -102,7 +97,7 @@ __global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float 
             if (j < 4)
                 gates[j] = a + 1e-6f;
             else
-                post[blockIdx.x * 4 + j - 4] = 2 * a + 1e-6f;
+                post[j - 4] = 2 * a + 1e-6f;
         }
     }
     __syncthreads();
@@ -121,9 +116,18 @@ __global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float 
     for (int i = 0; i < 4; ++i) {
         int col = t + i * 768;
         B v = b(roundB(vals[i] * r) * gamma[i]);
-        out[blockIdx.x * Hidden + col] = v;
-        peers.publish(blockIdx.x * Hidden + col, v);
+        out[token * Hidden + col] = v;
+        peers.publish(token * Hidden + col, v);
     }
+}
+__global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float *post, int rows,
+                             PeerRows peers = {}, const void *next = nullptr, int tokens = 0) {
+    if (next && blockIdx.x >= tokens) {
+        prefetchTile(next, tokens);
+        return;
+    }
+    int token = blockIdx.x;
+    mixRow(hc, h + token * Hidden * 4, tmp + token * 216, out, post + token * 4, rows, peers, token);
 }
 __global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, const float *post,
                              ProjectionReady ready = {}) {
@@ -148,12 +152,28 @@ __global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, con
         }
     }
 }
+struct MixOutput {
+    HC norm{};
+    B *out = nullptr;
+    unsigned *counts = nullptr;
+    PeerRows peers{};
+    const void *panel = nullptr;
+    int first = 0;
+};
 // Fuse the sandwich norm and residual into the next iHC projection.
 // One CTA owns a 512-element stream tile. Re-reading the 6 KiB FFN output
 // from L1 avoids a grid barrier and a second trip through the residual.
-__global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, const float *post,
-                            const float *next, float *tmp, ProjectionReady ready = {}, const void *weight = nullptr) {
+template <bool Mix = false>
+__global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, float *post,
+                            const float *next, float *tmp, ProjectionReady ready = {}, const void *weight = nullptr,
+                            MixOutput mix = {}) {
     if (blockIdx.x >= 24) {
+        if constexpr (Mix) {
+            if (blockIdx.x >= mix.first) {
+                prefetchTile(mix.panel, mix.first);
+                return;
+            }
+        }
         prefetchTile(weight, 24);
         return;
     }
@@ -224,6 +244,21 @@ __global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, cons
     if (tid < 9) {
         auto row = parts[tid];
         tmp[tid * 24 + blockIdx.x] = (row[0] + row[2]) + (row[1] + row[3]);
+    }
+    if constexpr (Mix) {
+        // Publish all tile stores before this CTA reports completion.
+        // Only the last CTA per token continues. No block spins on a
+        // block that may not have been scheduled yet.
+        __syncthreads();
+        bool lastTile = false;
+        if (!tid) {
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> count(mix.counts[blockIdx.y]);
+            lastTile = count.fetch_add(1, cuda::memory_order_acq_rel) == 23;
+            if (lastTile)
+                count.store(0, cuda::memory_order_relaxed);
+        }
+        if (__syncthreads_or(lastTile))
+            mixRow(mix.norm, streams, tmp, mix.out, post, 8, mix.peers, blockIdx.y);
     }
 }
 __global__ void head(MatrixView w, const B *x, float *logits) {

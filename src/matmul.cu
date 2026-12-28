@@ -157,6 +157,13 @@ template <int N>
 __global__ void routedRows(int n, Op op, const __grid_constant__ StripeBarrier ready) {
     waitInputs(ready, op.mat);
     const int first = blockIdx.x * 8;
+    if constexpr (N == 1) {
+        int row = first + threadIdx.x / 32;
+        float value = dotRow<false, Width>(op.mat, op.x, row);
+        if (threadIdx.x % 32 == 0)
+            op.y[row] = b(value);
+        return;
+    }
     op.mat.k = Width;
     float values[N] = {};
     dotRows<N, false>(op.mat, first + threadIdx.x / 32, op.x, n, values);
