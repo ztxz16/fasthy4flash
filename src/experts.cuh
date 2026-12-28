@@ -374,6 +374,13 @@ __device__ inline void publishActivation(B *mid, PeerRows peers, int index, floa
 __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int start, B *mid,
                              PeerRows peers = {}, const __grid_constant__ StripeLink link = {}, int rank = 0, unsigned ticket = 0,
                              bool routed = false) {
+    // Fetch both BF16 panels while the compute CTAs wait for the root
+    // to publish normalized hidden rows. Hints never touch the inbox.
+    if (blockIdx.x >= gate.n / 8) {
+        prefetchTile(gate.w, gate.n / 8);
+        prefetchTile(up.w, gate.n / 8);
+        return;
+    }
     link.acquire(rank, ticket);
     x += blockIdx.y * Hidden;
     start += blockIdx.y * (Routes + 1) * Width;
@@ -391,7 +398,7 @@ __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int sta
     publishActivation(mid, peers, Routes * Width + start + row, warp(g), warp(u), false);
     // W1 needs the route packet, not the other shared stripes. One lane
     // holds the stream until the coordinator has published the packet.
-    if (ticket && routed && !threadIdx.x && blockIdx.x + 1 == gridDim.x && blockIdx.y + 1 == gridDim.y)
+    if (ticket && routed && !threadIdx.x && blockIdx.x + 1 == gate.n / 8 && blockIdx.y + 1 == gridDim.y)
         link.inbox[rank]->wait(0, ticket + 1);
 }
 __global__ void tensorGate(Shard shard, const Task *task, B *mid, PeerRows peers = {},

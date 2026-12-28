@@ -77,7 +77,11 @@ __global__ void hyperDotTile(HC hc, const B *h, float *tmp, int n) {
     }
 }
 __global__ void hyperMixNorm(HC hc, const B *h, const float *tmp, B *out, float *post, int rows,
-                             PeerRows peers = {}) {
+                             PeerRows peers = {}, const void *next = nullptr, int tokens = 0) {
+    if (next && blockIdx.x >= tokens) {
+        prefetchTile(next, tokens);
+        return;
+    }
     __shared__ float gates[4];
     int t = threadIdx.x, lane = t % 32, j = t / 32;
     // Fetch the four residual streams and gamma while the gates reduce.
@@ -148,7 +152,11 @@ __global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, con
 // One CTA owns a 512-element stream tile. Re-reading the 6 KiB FFN output
 // from L1 avoids a grid barrier and a second trip through the residual.
 __global__ void residualDot(HC hc, B *streams, const B *y, const B *shared, const float *post,
-                            const float *next, float *tmp, ProjectionReady ready = {}) {
+                            const float *next, float *tmp, ProjectionReady ready = {}, const void *weight = nullptr) {
+    if (blockIdx.x >= 24) {
+        prefetchTile(weight, 24);
+        return;
+    }
     int tid = threadIdx.x;
     streams += blockIdx.y * 4 * Hidden;
     y += blockIdx.y * Hidden;

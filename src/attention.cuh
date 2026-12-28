@@ -22,6 +22,7 @@ struct SlidingState {
     Placement slots[MaxVerifyRows];
 };
 struct AttentionPeers {
+    static constexpr int Blocks = 2 + (Hidden + 2047) / 2048;
     PeerRows rows;
     SlidingState *state[3]{};
     const B *hidden = nullptr;
@@ -36,6 +37,10 @@ __global__ void latentNormalize(const int *base, Cache cache, Attn a, B *q, cons
     kv += token * 576;
     k += token * 512;
     if constexpr (Publish) {
+        if (blockIdx.x >= AttentionPeers::Blocks) {
+            prefetchTile(a.gate.w, AttentionPeers::Blocks);
+            return;
+        }
         // Send hidden rows concurrently with the two RMS reductions. The
         // global latent path only needs hidden and normalized Q on peers.
         if (blockIdx.x >= 2) {

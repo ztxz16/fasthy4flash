@@ -566,6 +566,16 @@ struct Engine::Impl {
             hyperDot<<<dim3(rows * 24, n), 128, 0, s>>>(hc, h, tmp, rows);
         hyperMixNorm<<<n, 768, 0, s>>>(hc, h, tmp, x, post, rows);
     }
+    // TP4 leaves bandwidth on the coordinator while the workers finish
+    // their stripes. Fetch the next two input matrices in separate stages.
+    void residualInput(int n, HC hc, const B *extra, const float *fn, ProjectionReady ready, MatrixView w) {
+        int blocks = opts.tp == 4 ? stripes.prefetchBlocks(w, 768, n, 6 << 20) : 0;
+        residualDot<<<dim3(24 + blocks, n), 768, 0, s>>>(hc, h, y, extra, post, fn, tmp, ready, w.w);
+    }
+    void mixInput(int n, HC hc, MatrixView w, PeerRows peers = {}) {
+        int blocks = opts.tp == 4 ? stripes.prefetchBlocks(w, 768) : 0;
+        hyperMixNorm<<<n + blocks, 768, 0, s>>>(hc, h, tmp, x, post, 8, peers, w.w, n);
+    }
     void attention(const Layer &l, int i, int n) {
         auto &a = l.a;
         auto c = caches[i];
@@ -610,10 +620,11 @@ struct Engine::Impl {
         }
         bool direct = !absorbed && n == 1 && !batching;
         bool publish = stripes.mesh && (n == 1 || (mm.verify && n <= MaxVerifyRows)) && (absorbed || distributed);
-        if (publish)
-            latentNormalize<true><<<dim3(2 + (Hidden + 2047) / 2048, n), 256, 0, s>>>(
+        if (publish) {
+            int blocks = AttentionPeers::Blocks + stripes.prefetchBlocks(a.gate, 256, n, 3 << 20);
+            latentNormalize<true><<<dim3(blocks, n), 256, 0, s>>>(
                 input, c, a, qa, kva, k, heads, stripes.attentionPeers(x));
-        else if (direct)
+        } else if (direct)
             latentNormalize<<<2, 256, 0, s>>>(input, c, a, qa, kva, k, heads);
         else
             normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
@@ -668,7 +679,7 @@ struct Engine::Impl {
                 inputs.source = Broadcast::Mid;
             if (distributed)
                 inputs.window = {input, a.sink, kva, 64 / opts.tp, c.rows};
-            stripes.parallel(mm, n, inputs, expand, distributed);
+            stripes.parallel(mm, n, inputs, expand, distributed, Stripes::Phase::All, {&l, &TensorShard::gate});
         }
         if (distributed) {
             bool exchange = stripes.mesh && opts.fastPrefill && n >= 32;
@@ -837,7 +848,7 @@ struct Engine::Impl {
         else
             ready = stripes.project(mm, n, l, &TensorShard::out, att, y, published);
         if (n <= 8)
-            residualDot<<<dim3(24, n), 768, 0, s>>>(l.attn, h, y, nullptr, post, l.mlp.fn, tmp, ready);
+            residualInput(n, l.attn, nullptr, l.mlp.fn, ready, l.in);
         else
             residualNorm<<<n, 768, 0, s>>>(l.attn, h, y, nullptr, post, ready);
     }
@@ -1344,10 +1355,10 @@ struct Engine::Impl {
         else
             ready = stripes.project(mm, n, l, &TensorShard::routed, hostSum ? cpuOut : routed, y,
                                     striped && !mapped);
-        if (n <= 8 && i + 1 < end && !memoryLayer(i + 1))
-            residualDot<<<dim3(24, n), 768, 0, s>>>(l.mlp, h, y, shared, post,
-                                                    store->model.layers[i + 1].attn.fn, tmp, ready);
-        else
+        if (n <= 8 && i + 1 < end && !memoryLayer(i + 1)) {
+            auto &next = store->model.layers[i + 1];
+            residualInput(n, l.mlp, shared, next.attn.fn, ready, next.a.qa);
+        } else
             residualNorm<<<n, 768, 0, s>>>(l.mlp, h, y, shared, post, ready);
     }
     void beginChunk(int n) {
@@ -1375,7 +1386,7 @@ struct Engine::Impl {
             if (memoryLayer(i))
                 memory(l.mem, n, i / 10);
             if (n <= 8 && i > first && !memoryLayer(i))
-                hyperMixNorm<<<n, 768, 0, s>>>(l.attn, h, tmp, x, post, 8);
+                mixInput(n, l.attn, l.a.kva);
             else
                 hyper(l.attn, n);
             attention(l, i, n);
@@ -1384,7 +1395,7 @@ struct Engine::Impl {
                 // residual. The first MoE handshake orders peer reads.
                 PeerRows peers = i && (n == 1 || (mm.verify && l.resident == Experts))
                                      ? stripes.outputs() : PeerRows{};
-                hyperMixNorm<<<n, 768, 0, s>>>(l.mlp, h, tmp, x, post, 8, peers);
+                mixInput(n, l.mlp, l.router, peers);
             } else
                 hyper(l.mlp, n);
             if (i)

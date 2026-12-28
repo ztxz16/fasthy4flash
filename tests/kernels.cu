@@ -29,6 +29,7 @@ void checkResidualDot() {
     constexpr int rows = 8, size = rows * 4 * Hidden;
     Buffer<B> y(rows * Hidden), shared(rows * Hidden), a(size), b(size), gamma(Hidden);
     Buffer<float> weights(8 * 4 * Hidden), post(rows * 4), ref(rows * 216), tmp(rows * 216);
+    Buffer<Byte> panel(rows * 768 * WeightLine);
     std::mt19937 rng(127);
     auto sample = [&] { return (int(rng() % 4096) - 2048) / 1775.f; };
     for (int i = 0; i < 8 * 4 * Hidden; ++i)
@@ -50,11 +51,24 @@ void checkResidualDot() {
         auto add = routed ? shared.ptr : nullptr;
         residualNorm<<<rows, 768>>>(hc, a.ptr, y.ptr, add, post.ptr);
         hyperDot<<<dim3(24 * 8, rows), 128>>>(hc, a.ptr, ref.ptr, 8);
-        residualDot<<<dim3(24, rows), 768>>>(hc, b.ptr, y.ptr, add, post.ptr, weights.ptr, tmp.ptr);
+        residualDot<<<dim3(24 + int(routed), rows), 768>>>(hc, b.ptr, y.ptr, add, post.ptr, weights.ptr,
+                                                         tmp.ptr, {}, routed ? panel.ptr : nullptr);
         GPU(cudaDeviceSynchronize());
         require(std::equal(a.ptr, a.ptr + size, b.ptr), "Residual output changed");
         require(std::equal(tmp.ptr, tmp.ptr + rows * 216, ref.ptr), "Fused iHC reduction changed");
     }
+    // Keep the eight gate reductions distinct from the number of tokens
+    // and the number of independent weight blocks.
+    constexpr int tokens = 3;
+    Buffer<float> actual(tokens * 4);
+    hc.base = weights.ptr;
+    hc.scale = weights.ptr + 8;
+    hc.gamma = gamma.ptr;
+    hyperMixNorm<<<tokens, 768>>>(hc, a.ptr, ref.ptr, y.ptr, post.ptr, 8);
+    hyperMixNorm<<<tokens + rows, 768>>>(hc, b.ptr, tmp.ptr, shared.ptr, actual.ptr, 8, {}, panel.ptr, tokens);
+    GPU(cudaDeviceSynchronize());
+    require(std::equal(post.ptr, post.ptr + tokens * 4, actual.ptr), "TP prefetch changed iHC gates");
+    require(std::equal(y.ptr, y.ptr + tokens * Hidden, shared.ptr), "TP prefetch changed iHC output");
 }
 
 void checkHyperDot() {
@@ -388,7 +402,8 @@ void checkTensorExperts(int parts, Expert weights, Task *task, int count) {
             expertGate<Format::Int4, true><<<grid, 256>>>(weights, count, task + t, row, {}, nullptr, nullptr, p);
             sharedFFN<<<columns / 8, 256>>>(gate, up, x.ptr + t * Hidden, row + Routes * Width + p.col);
         }
-        tensorShared<<<dim3(columns / 8, rows), 256>>>(gate, up, x.ptr, p.col, mid.ptr);
+        int hints = parts == 4 ? columns / 16 : 0;
+        tensorShared<<<dim3(columns / 8 + hints, rows), 256>>>(gate, up, x.ptr, p.col, mid.ptr);
         tensorGate<<<dim3(columns / 8, Routes, rows), 256>>>({p, weights}, task, mid.ptr);
     }
     for (int r = 0; r < parts; ++r) {

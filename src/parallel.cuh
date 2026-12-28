@@ -5,6 +5,7 @@
 #include "attention_launch.cuh"
 #include "workspace.cuh"
 #include "matmul.h"
+#include <algorithm>
 namespace hy {
 struct SlidingInput {
     const int *base = nullptr;
@@ -159,7 +160,12 @@ struct Rank {
 // Each incoming flag has exactly one remote writer. No peer atomic
 // read-modify-write is required. Only the receiver polls its own memory.
 template <bool Send = true, bool Wait = true, bool RootOnly = false>
-__global__ void rendezvous(const __grid_constant__ StripeLink link, int rank, unsigned ticket) {
+__global__ void rendezvous(const __grid_constant__ StripeLink link, int rank, unsigned ticket,
+                           const void *weight = nullptr) {
+    if (blockIdx.x) {
+        prefetchTile(weight, 1);
+        return;
+    }
     int peer = threadIdx.x;
     if (RootOnly && peer)
         return;
@@ -171,6 +177,10 @@ __global__ void rendezvous(const __grid_constant__ StripeLink link, int rank, un
         return;
     link.inbox[rank]->wait(peer, ticket);
 }
+struct NextProjection {
+    const Layer *layer = nullptr;
+    MatrixView TensorShard::*field = nullptr;
+};
 struct Stripes {
     StripeLink link;
     unsigned ticket = 0;
@@ -178,6 +188,19 @@ struct Stripes {
     cudaEvent_t signal{};
     bool duplex = false, pair = false, mesh = false;
     bool mappedResults = false;
+    static constexpr size_t MaxPrefetch = 8 << 20;
+    size_t prefetchBudget = MaxPrefetch;
+    // Only captured TP handshakes have slack to hide independent reads.
+    // Stay within the local shard's payload (excluding scales and tails)
+    // and reserve at least half the smallest L2 for live activations.
+    int prefetchBlocks(MatrixView w, int threads, int rows = 1, size_t limit = MaxPrefetch) const {
+        if (!ticket || !w.w)
+            return 0;
+        size_t elements = size_t(w.n) * w.k;
+        // The compact BF16 payload stores 12 bits per element.
+        size_t bytes = w.scale ? elements : w.tails ? elements * 3 / 2 : elements * sizeof(B);
+        return int(std::min({bytes, limit, prefetchBudget}) / (threads * WeightLine * rows));
+    }
     bool enableMesh(int size) {
         for (int i = 0; i < size; ++i)
             for (int j = 1; j < size; ++j) {
@@ -236,6 +259,9 @@ struct Stripes {
                 int mapped = 0;
                 GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, id));
                 mappedResults &= mapped != 0;
+                int l2 = 0;
+                GPU(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, id));
+                prefetchBudget = std::min(prefetchBudget, size_t(l2) / 2);
             }
         }
     }
@@ -288,7 +314,8 @@ struct Stripes {
     // Fused folds both halves of the handshake into compute kernels.
     enum class Phase { All, Release, Fused };
     template <class Fn>
-    void parallel(Matmul root, int n, Broadcast a, Fn fn, bool chain = false, Phase phase = Phase::All) {
+    void parallel(Matmul root, int n, Broadcast a, Fn fn, bool chain = false, Phase phase = Phase::All,
+                  NextProjection next = {}) {
         root.partitions = int(ranks.size()) + 1;
         if (!ticket)
             GPU(cudaEventRecord(signal, root.stream));
@@ -296,7 +323,7 @@ struct Stripes {
             GPU(cudaSetDevice(r->device));
             if (ticket) {
                 if (phase == Phase::All)
-                    rendezvous<<<1, 32, 0, r->stream>>>(link, r->device, ticket);
+                    sync(r->device, r->stream, next);
                 else if (phase == Phase::Release)
                     rendezvous<true, true, true><<<1, 32, 0, r->stream>>>(link, r->device, ticket);
             } else
@@ -324,7 +351,7 @@ struct Stripes {
         GPU(cudaSetDevice(0));
         if (ticket) {
             if (phase == Phase::All)
-                rendezvous<<<1, 32, 0, root.stream>>>(link, 0, ticket);
+                sync(0, root.stream, next);
             ++ticket;
         }
         fn(root, 0, a.x);
@@ -338,6 +365,14 @@ struct Stripes {
         for (auto &r : ranks)
             GPU(cudaStreamWaitEvent(root.stream, r->ready));
     }
+    void sync(int rank, cudaStream_t stream, NextProjection next) const {
+        // Rank zero already starts the attention gate in latentNormalize.
+        MatrixView w;
+        if (next.layer && (rank || next.field != &TensorShard::gate))
+            w = next.layer->tensors[rank].*next.field;
+        int extra = prefetchBlocks(w, 256);
+        rendezvous<<<1 + extra, extra ? 256 : 32, 0, stream>>>(link, rank, ticket, w.w);
+    }
     Op stripe(MatrixView w, int rank, const B *x, B *y) const {
         return {w, x, y + rank * w.n, int(ranks.size() + 1) * w.n};
     }
@@ -349,7 +384,7 @@ struct Stripes {
         bool fuseWait = ticket && field != &TensorShard::downProj;
         parallel(mm, n, input, [&](Matmul &local, int rank, const B *src) {
             local.run(n, stripe(l.tensors[rank].*field, rank, src, y));
-        }, fuseWait);
+        }, fuseWait, Phase::All, {&l, field});
         return fuseWait ? ProjectionReady{link.inbox[0], ticket, unsigned(ranks.size())} : ProjectionReady{};
     }
     // The worker's output is still in local staging. Exchange each
@@ -497,7 +532,10 @@ struct Stripes {
                 return;
             }
             const auto &w = l.tensors[rank];
-            tensorShared<<<dim3(w.gateProj.n / 8, n), 256, 0, local.stream>>>(
+            int tiles = w.gateProj.n / 8;
+            int extra = n == 1 && ranks.size() == 3
+                            ? std::min(tiles, prefetchBlocks(w.gateProj, 256, 1, prefetchBudget / 2)) : 0;
+            tensorShared<<<dim3(tiles + extra, n), 256, 0, local.stream>>>(
                 w.gateProj, w.upProj, src, l.gateOffset(rank), mid, destinations,
                 link, rank, normalized, l.resident != 0);
         }, true, Phase::Fused);
@@ -531,7 +569,7 @@ struct Stripes {
             else
                 tensorDown<true><<<blocks, Routes * 32, 0, local.stream>>>(
                     shard, down, packet(rank), src, routed, shared, rank * down.n);
-        }, l.resident == Experts);
+        }, l.resident == Experts, Phase::All, {&l, &TensorShard::downProj});
     }
     template <bool Gate, Format F>
     void work(cudaStream_t stream, const Shard &shard, Grouped group, Task *tasks, B *mid, B *out, int n,

@@ -8,6 +8,16 @@
 #include <math_constants.h>
 
 namespace hy {
+// Extra CTAs issue one hint per L2 line. Grid Y divides a single
+// weight prefix among all tokens, so a batch never rereads it per row.
+constexpr int WeightLine = 128;
+__device__ inline void prefetchTile(const void *weight, int first) {
+    int tile = (blockIdx.x - first) * gridDim.y + blockIdx.y;
+    int line = tile * blockDim.x + threadIdx.x;
+    auto p = static_cast<const Byte *>(weight) + line * WeightLine;
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
+
 // Full CPU, single-GPU and transient prefill matrices carry their own
 // multiplier in the trailer. Shards use a common per-layer scale table.
 struct NvWeights {
