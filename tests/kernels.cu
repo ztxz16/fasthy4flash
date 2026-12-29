@@ -551,6 +551,31 @@ void checkExperts() {
     expertGate<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr);
     expertDown<Format::Int4><<<grid, 256>>>(e, count, tasks.ptr, tmp.ptr, y.ptr);
     GPU(cudaDeviceSynchronize());
+    {
+        Buffer<B> gate(rows * Routes * Width), down(rows * Routes * Width);
+        Buffer<int> indices(1 + rows * Routes);
+        Partition p{0, count, 0, Width};
+        compactLocalRoutes<<<1, RouteRows>>>(tasks.ptr, p, rows, indices.ptr);
+        localExpertRows<true><<<dim3(Width / 4 * LocalWays, 3), 128>>>(e, p, tasks.ptr, indices.ptr, gate.ptr, down.ptr);
+        localExpertRows<false><<<dim3(Width / 8 * LocalWays, 3), 128>>>(e, p, tasks.ptr, indices.ptr, gate.ptr, down.ptr);
+        GPU(cudaDeviceSynchronize());
+        int pairs = 0;
+        for (int id = 0; id < count; ++id) {
+            int hits = 0;
+            for (int t = 0; t < rows; ++t)
+                for (int j = 0; j < Routes; ++j)
+                    hits += tasks[t].id[j] == id;
+            pairs += (hits + 1) / 2;
+        }
+        require(indices[0] == pairs &&
+                std::equal(tmp.ptr, tmp.ptr + rows * Routes * Width, gate.ptr) &&
+                std::equal(y.ptr, y.ptr + rows * Routes * Width, down.ptr), "Local expert row mismatch");
+        std::fill_n(down.ptr, rows * Routes * Width, B(0x7fc0));
+        exportExpertRows<<<dim3(Width / 16 * ExportWays, 1), 256>>>(
+            e, p, tasks.ptr, indices.ptr, gate.ptr, down.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(y.ptr, y.ptr + rows * Routes * Width, down.ptr), "Exported expert row mismatch");
+    }
     auto scalar = [&](int row, const B *x) {
         float dot = 0;
         for (int k = 0; k < Width; ++k) {

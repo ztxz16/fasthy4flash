@@ -7,7 +7,8 @@ namespace hy {
 constexpr int ParallelScatterRows = 4096;
 // Top-k is unique per token. Slot order within an expert is immaterial:
 // each projection writes to the original token and route before reduction.
-__device__ inline void scatter(const Task *tasks, int n, int begin, int keep, const int *map, int *slots,
+template <class TaskT>
+__device__ inline void scatter(const TaskT *tasks, int n, int begin, int keep, const int *map, int *slots,
                                int *counts, int i) {
     int e = tasks[i / Routes].id[i % Routes];
     if (map)
@@ -15,14 +16,15 @@ __device__ inline void scatter(const Task *tasks, int n, int begin, int keep, co
     if (e >= begin && e < keep)
         slots[e * n + atomicAdd(counts + e, 1)] = i;
 }
-__global__ void scatterRoutes(const Task *tasks, int n, int begin, int keep, const int *map, int *slots,
+template <class TaskT>
+__global__ void scatterRoutes(const TaskT *tasks, int n, int begin, int keep, const int *map, int *slots,
                               int *counts) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n * Routes)
         scatter(tasks, n, begin, keep, map, slots, counts, i);
 }
-template <int Packs>
-__global__ void groupRoutes(const Task *tasks, int n, int keep, int *slots, Tile *tiles, int *total, int begin,
+template <int Packs, class TaskT>
+__global__ void groupRoutes(const TaskT *tasks, int n, int keep, int *slots, Tile *tiles, int *total, int begin,
                             const int *map) {
     using Scan = cub::BlockScan<int, Experts>;
     __shared__ typename Scan::TempStorage scan;
@@ -70,8 +72,20 @@ void Grouped::route(cudaStream_t stream, int n, Partition part, const Task *task
     }
     groupRoutes<Packs><<<1, Experts, 0, stream>>>(tasks, n, part.end, slots, tiles, total, part.begin, map);
 }
+template <int Packs>
+void Grouped::routeCompact(cudaStream_t stream, int n, Partition part, const CompactTask *tasks,
+                           const int *map) const {
+    if (n >= ParallelScatterRows) {
+        int *counts = total + Counters;
+        GPU(cudaMemsetAsync(counts, 0, Experts * sizeof(int), stream));
+        scatterRoutes<<<(n * Routes + 255) / 256, 256, 0, stream>>>(tasks, n, part.begin, part.end, map, slots,
+                                                                    counts);
+    }
+    groupRoutes<Packs><<<1, Experts, 0, stream>>>(tasks, n, part.end, slots, tiles, total, part.begin, map);
+}
 template void Grouped::route<1>(cudaStream_t, int, Partition, const Task *, const int *) const;
 template void Grouped::route<2>(cudaStream_t, int, Partition, const Task *, const int *) const;
 template void Grouped::route<4>(cudaStream_t, int, Partition, const Task *, const int *) const;
 template void Grouped::route<8>(cudaStream_t, int, Partition, const Task *, const int *) const;
+template void Grouped::routeCompact<8>(cudaStream_t, int, Partition, const CompactTask *, const int *) const;
 } // namespace hy

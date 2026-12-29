@@ -119,9 +119,17 @@ __device__ inline void selectRoutes(const float *scores, const float *bias, Task
     }
 }
 __global__ void topRoutes(const float *scores, const float *bias, Task *tasks, const int *map = nullptr,
-                          int *counts = nullptr, bool logits = false, int *deferred = nullptr) {
+                          int *counts = nullptr, bool logits = false, int *deferred = nullptr, Task *relay = nullptr) {
     selectRoutes(scores + blockIdx.x * Experts, bias, tasks[blockIdx.x], map, counts, logits,
                  deferred ? deferred + blockIdx.x * Routes : nullptr);
+    if (relay) {
+        // Publish x and the final route IDs as contiguous PCIe sectors.
+        __syncthreads();
+        static_assert(sizeof(Task) <= 256 * sizeof(Vec));
+        if (threadIdx.x < sizeof(Task) / sizeof(Vec))
+            reinterpret_cast<Vec *>(relay + blockIdx.x)[threadIdx.x] =
+                reinterpret_cast<const Vec *>(tasks + blockIdx.x)[threadIdx.x];
+    }
 }
 // The router retains its FP32 logits. Latent projection and router share
 // the input, launch and dispatch packet, including for CPU-owned layers.
@@ -317,6 +325,52 @@ __device__ inline float expertDot(const Expert &e, const B *x, int slot, int pla
         return warp(sum);
     }
 }
+// Put routes using the same expert next to each other so concurrent
+// CTAs can share weight cache lines. Keep the original output slots.
+constexpr int LocalWays = 8;
+constexpr int RouteRows = 128;
+__global__ void compactLocalRoutes(const Task *tasks, Partition p, int n, int *slots) {
+    static_assert(RouteRows == 128);
+    __shared__ int keys[RouteRows], sorted[RouteRows], start[Experts];
+    __shared__ unsigned masks[RouteRows / 32];
+    int i = threadIdx.x, lane = i % 32, warpId = i / 32;
+    int id = i < n * Routes ? tasks[i / Routes].id[i % Routes] : -1;
+    bool local = id >= p.begin && id < p.end;
+    int key = local ? id * RouteRows + i : Experts * RouteRows;
+    keys[i] = key;
+    int count = __syncthreads_count(local);
+    if (local) {
+        int pos = 0;
+#pragma unroll 8
+        for (int j = 0; j < RouteRows; ++j)
+            pos += keys[j] < key;
+        sorted[pos] = key;
+    }
+    __syncthreads();
+    // Pack adjacent routes to the same local expert. The original route
+    // indices are retained so the weighted reduction order never changes.
+    int entry = i < count ? sorted[i] : Experts * RouteRows;
+    int expert = entry / RouteRows;
+    if (i < count && (!i || sorted[i - 1] / RouteRows != expert))
+        start[expert] = i;
+    __syncthreads();
+    bool first = i < count && !((i - start[expert]) & 1);
+    unsigned mask = __ballot_sync(0xffffffff, first);
+    if (!lane)
+        masks[warpId] = mask;
+    int pairs = __syncthreads_count(first);
+    if (!i)
+        slots[0] = pairs;
+    if (!first)
+        return;
+    int index = __popc(mask & ((1u << lane) - 1));
+#pragma unroll
+    for (int j = 0; j < RouteRows / 32; ++j)
+        if (j < warpId)
+            index += __popc(masks[j]);
+    int other = i + 1 < count && sorted[i + 1] / RouteRows == expert ? sorted[i + 1] % RouteRows + 1 : 0;
+    slots[index + 1] = (entry % RouteRows) | (other << 8);
+}
 template <Format F, bool Split = false>
 __global__ void expertGate(Expert expert, int keep, const Task *tasks, B *mid, MatrixView shared = {},
                            const B *hidden = nullptr, B *out = nullptr, Partition part = {}) {
@@ -357,10 +411,11 @@ __global__ void expertDown(Expert expert, int keep, const Task *tasks, const B *
     if (!(threadIdx.x % 32))
         out[pos + row + (Split ? part.col : 0)] = b(v);
 }
-__global__ void combine(const B *gpu, const B *cpu, const Task *tasks, int keep, B *out,
+template <class TaskT = Task>
+__global__ void combine(const B *gpu, const B *cpu, const TaskT *tasks, int keep, B *out,
                         const int *map = nullptr, int start = 0) {
     int col = start + blockIdx.x * blockDim.x + threadIdx.x;
-    const Task &t = tasks[blockIdx.y];
+    const TaskT &t = tasks[blockIdx.y];
     float v = 0;
 #pragma unroll
     for (int j = 0; j < Routes; ++j) {
@@ -414,22 +469,92 @@ __global__ void tensorShared(MatrixView gate, MatrixView up, const B *x, int sta
     if (ticket && routed && !threadIdx.x && blockIdx.x + 1 == gate.n / 8 && blockIdx.y + 1 == gridDim.y)
         link.inbox[rank]->wait(0, ticket + 1);
 }
-// Each half contains an integer in [1024, 1039]. Subtracting 1032
-// unpacks two signed nibbles exactly. Convert the codes to FP32 before
-// multiplying the unchanged BF16 activations in their original order.
 __device__ __forceinline__ float int4Dot8(unsigned bits, Vec x) {
     float2 code[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        unsigned pair = ((bits >> (4 * i)) & 0x000f000fu) | 0x64006400u;
-        auto h = __hsub2(*reinterpret_cast<__half2 *>(&pair), __float2half2_rn(1032.f));
-        code[i] = __half22float2(h);
-    }
+    for (int i = 0; i < 4; ++i)
+        code[i] = unpackSignedPair(bits >> (4 * i));
     float v = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i)
         v = fmaf(i < 4 ? code[i].x : code[i - 4].y, f(x.x[i]), v);
     return v;
+}
+// Share each weight and scale across one or two tokens, preserving the
+// per-token FP32 dot order and the original 128-element scale groups.
+template <bool Gate, int Tokens, bool Export = false>
+__device__ __forceinline__ void expertRow(Expert e, Partition p, const Task *tasks, int pair, int row,
+                                          B *mid, B *out) {
+    int lane = threadIdx.x % 32;
+    int index[2]{pair & 255, (pair >> 8) - 1};
+    int slot = tasks[index[0] / Routes].id[index[0] % Routes] - p.begin;
+    int base = slot * (Gate ? 2 : 1) * Width + row;
+    auto w = static_cast<const unsigned *>(Gate ? e.gu : e.down) + size_t(base) * (Width / 8);
+    auto scales = (Gate ? e.guScale : e.downScale) + base * Groups;
+    constexpr int step = Gate ? Width : 1;
+    float a[Tokens]{}, z[Tokens]{};
+#pragma unroll
+    for (int k = lane * 8; k < Width; k += 256) {
+        unsigned g = w[k / 8], u = w[step * (Width / 8) + k / 8];
+        float sg = f(scales[k / 128]), su = f(scales[step * Groups + k / 128]);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            auto x = Gate ? tasks[index[t] / Routes].x : mid + index[t] * Width;
+            Vec v = vec(x + k);
+            a[t] = fmaf(int4Dot8(g, v), sg, a[t]);
+            z[t] = fmaf(int4Dot8(u, v), su, z[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        float g = warp(a[t]), u = warp(z[t]);
+        if (!lane) {
+            int dest = Export ? t * 16 + threadIdx.x / 32 * 2 : index[t] * Width + row;
+            if constexpr (Gate)
+                mid[dest] = silu(roundB(g), roundB(u), true);
+            else
+                *reinterpret_cast<unsigned *>(out + dest) = bits(b(g), b(u));
+        }
+    }
+}
+template <bool Gate>
+__global__ void localExpertRows(Expert e, Partition p, const Task *tasks, const int *slots, B *mid, B *out) {
+    int row = (blockIdx.x / LocalWays * 4 + threadIdx.x / 32) * (Gate ? 1 : 2);
+    int first = blockIdx.y * LocalWays + blockIdx.x % LocalWays;
+    for (int j = first; j < slots[0]; j += gridDim.y * LocalWays) {
+        int pair = slots[j + 1];
+        if (pair >> 8)
+            expertRow<Gate, 2>(e, p, tasks, pair, row, mid, out);
+        else
+            expertRow<Gate, 1>(e, p, tasks, pair, row, mid, out);
+    }
+}
+// A down-projection CTA owns 16 contiguous BF16 values per token.
+// Publish complete sectors to pinned relay memory while other CTAs
+// still compute. Never issue a four-byte PCIe store from each warp.
+constexpr int ExportWays = 4;
+__global__ void exportExpertRows(Expert e, Partition p, const Task *tasks, const int *slots, B *mid, B *host) {
+    __shared__ Vec tile[4];
+    int first = blockIdx.y * ExportWays + blockIdx.x % ExportWays;
+    int base = blockIdx.x / ExportWays * 16;
+    int row = base + threadIdx.x / 32 * 2;
+    for (int j = first; j < slots[0]; j += gridDim.y * ExportWays) {
+        int pair = slots[j + 1];
+        auto dst = reinterpret_cast<B *>(tile);
+        if (pair >> 8)
+            expertRow<false, 2, true>(e, p, tasks, pair, row, mid, dst);
+        else
+            expertRow<false, 1, true>(e, p, tasks, pair, row, mid, dst);
+        __syncthreads();
+        if (threadIdx.x < 2) {
+            int col = base + threadIdx.x * 8;
+            *reinterpret_cast<Vec *>(host + (pair & 255) * Width + col) = tile[threadIdx.x];
+            if (pair >> 8)
+                *reinterpret_cast<Vec *>(host + ((pair >> 8) - 1) * Width + col) = tile[2 + threadIdx.x];
+        }
+        if (j + gridDim.y * ExportWays < slots[0])
+            __syncthreads();
+    }
 }
 template <int cols>
 __device__ __forceinline__ void gateTile(Shard shard, const B *xptr, int id, int route, int offset,

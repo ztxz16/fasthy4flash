@@ -1,4 +1,5 @@
 #include "grouped.cuh"
+#include "expert_imma_sm75.cuh"
 #include <type_traits>
 #include "quant_grouped.cuh"
 
@@ -134,12 +135,12 @@ void Grouped::run(cudaStream_t s, int n, int keep, Expert e, const Task *p, B *m
         launch<false>(s, n, keep, e, p, mid, out);
 }
 void Grouped::shard(cudaStream_t stream, int n, const Shard &shard, const Task *tasks, B *mid, B *out,
-                    bool gate, bool packed, const PeerRows *peers) const {
+                    bool gate, bool packed, const PeerRows *peers, float *partial) const {
     auto p = shard.part;
     auto dispatch = [&](auto phase) {
         constexpr bool Gate = decltype(phase)::value;
         if (packed)
-            project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out, peers);
+            project<Gate, true, 4, true>(stream, n, p, shard.weights, tasks, mid, out, peers, partial);
         else
             project<Gate, false, 1, true>(stream, n, p, shard.weights, tasks, mid, out);
     };
@@ -147,5 +148,16 @@ void Grouped::shard(cudaStream_t stream, int n, const Shard &shard, const Task *
         dispatch(std::true_type{});
     else
         dispatch(std::false_type{});
+}
+void Grouped::shardImma(cudaStream_t stream, int n, const Shard &shard, const CompactTask *tasks, B *mid,
+                        B *out, bool gate, float *partial, const int *map) const {
+    if (shard.part.begin >= shard.part.end || !shard.part.width)
+        return;
+    if (gate) {
+        routeCompact<8>(stream, n, shard.part, tasks, map);
+        imma75::launchExpertImma<true, true>(stream, n, shard, *this, tasks, mid, out, partial);
+    } else {
+        imma75::launchExpertImma<false, true>(stream, n, shard, *this, tasks, mid, out, partial);
+    }
 }
 } // namespace hy

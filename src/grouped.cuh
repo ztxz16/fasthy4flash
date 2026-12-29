@@ -113,15 +113,15 @@ __global__ void groupedExpert(Expert expert, const Task *tasks, const int *slots
 template <bool Gate, bool Split>
 __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *slots, const Tile *tiles,
                                   const int *total, const B *input, B *out, Partition part,
-                                  PeerRows peers = {}) {
+                                  PeerRows peers = {}, float *partial = nullptr) {
     if (blockIdx.y >= *total)
         return;
     auto tile = tiles[blockIdx.y];
     const int *owners = slots + tile.first;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    legacy::expertTuring<Gate, Split>(expert, tasks, slots, tile, input, out, part);
+    legacy::expertTuring<Gate, Split>(expert, tasks, slots, tile, input, out, part, partial);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    legacy::legacyExpert<Gate, Split>(expert, tasks, slots, tile, input, out, part);
+    legacy::legacyExpert<Gate, Split>(expert, tasks, slots, tile, input, out, part, partial);
 #else
     const int tid = threadIdx.x, lane = tid % 32;
     const int first = blockIdx.x * (Gate ? 64 : 128);
@@ -194,7 +194,19 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
     }
     auto save = [&](int token, int c, float a, float u) {
         if (token < tile.valid) {
-            B *ptr = out + slots[token] * Width + first + col + c + (Split ? part.col : 0);
+            int slot = slots[token];
+            if constexpr (!Gate) {
+                if (partial) {
+                    int row = slot / Routes;
+                    float w = tasks[row].weight[slot % Routes];
+                    float *dst = partial + row * Width + first + col + c + (Split ? part.col : 0);
+                    atomicAdd(dst, w * roundB(a));
+                    if (step)
+                        atomicAdd(dst + 64, w * roundB(u));
+                    return;
+                }
+            }
+            B *ptr = out + slot * Width + first + col + c + (Split ? part.col : 0);
             if constexpr (Gate)
                 *ptr = silu(roundB(a), roundB(u), true);
             else {
@@ -230,7 +242,7 @@ __global__ void groupedExpertTile(Expert expert, const Task *tasks, const int *s
 // including TP after the intermediate rows have been gathered.
 template <bool Gate, bool Packed, int Packs, bool Split>
 void Grouped::project(cudaStream_t stream, int n, Partition part, Expert e, const Task *p, B *mid,
-                      B *out, const PeerRows *peers) const {
+                      B *out, const PeerRows *peers, float *partial) const {
     constexpr int rows = Packs * 8;
     int limit = part.end - part.begin + (n * Routes + rows - 1) / rows;
     if constexpr (Gate)
@@ -242,7 +254,7 @@ void Grouped::project(cudaStream_t stream, int n, Partition part, Expert e, cons
         // read the same 64 channels and only the first half writes back.
         dim3 grid(Gate ? part.width / 64 : (part.width + 127) / 128, limit);
         groupedExpertTile<Gate, Split><<<grid, 128, 0, stream>>>(
-            e, p, slots, tiles, total, input, dst, part, peers ? *peers : PeerRows{});
+            e, p, slots, tiles, total, input, dst, part, peers ? *peers : PeerRows{}, partial);
     } else {
         dim3 grid(part.width / 64, limit);
         groupedExpert<Gate, Packed, Split, Packs>

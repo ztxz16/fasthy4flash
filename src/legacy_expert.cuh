@@ -37,7 +37,7 @@ __device__ __noinline__ float wideInt4(const unsigned *w, const B *x) {
 }
 template <bool Gate, bool Split>
 __device__ inline void legacyExpert(Expert expert, const Task *tasks, const int *slots, Tile tile,
-                                    const B *input, B *out, Partition part) {
+                                    const B *input, B *out, Partition part, float *partial = nullptr) {
     __shared__ __align__(32) unsigned char storage[sizeof(ExpertBlock)];
     auto &s = *reinterpret_cast<ExpertBlock *>(storage);
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -115,7 +115,19 @@ __device__ inline void legacyExpert(Expert expert, const Task *tasks, const int 
     for (int i = 0; i < 16; ++i) {
         int r = 2 * i + lane / 16;
         if (r < tile.valid) {
-            B *dst = out + slots[r] * Width + first + lane % 16 + (Split ? part.col : 0);
+            int slot = slots[r];
+            if constexpr (!Gate) {
+                if (partial) {
+                    int row = slot / Routes;
+                    float w = tasks[row].weight[slot % Routes];
+                    float *dst = partial + row * Width + first + lane % 16 + (Split ? part.col : 0);
+                    atomicAdd(dst, w * roundB(y[0][i]));
+                    if (step)
+                        atomicAdd(dst + 64, w * roundB(y[1][i]));
+                    continue;
+                }
+            }
+            B *dst = out + slot * Width + first + lane % 16 + (Split ? part.col : 0);
             if constexpr (Gate)
                 *dst = silu(roundB(y[0][i]), roundB(y[1][i]), true);
             else {
@@ -158,7 +170,7 @@ __device__ __noinline__ float correctInt4(unsigned mask, float sum, const unsign
 }
 template <bool Gate, bool Split>
 __device__ inline void expertTuring(Expert expert, const Task *tasks, const int *slots, Tile tile,
-                                   const B *input, B *out, Partition part) {
+                                   const B *input, B *out, Partition part, float *partial = nullptr) {
     __shared__ __align__(16) B x[32][128];
     __shared__ unsigned wide[32];
     int tid = threadIdx.x, lane = tid % 32;
@@ -247,7 +259,19 @@ __device__ inline void expertTuring(Expert expert, const Task *tasks, const int 
     }
     auto save = [&](int token, int c, float a, float u) {
         if (token < tile.valid) {
-            B *ptr = out + slots[token] * Width + first + col + c + (Split ? part.col : 0);
+            int slot = slots[token];
+            if constexpr (!Gate) {
+                if (partial) {
+                    int row = slot / Routes;
+                    float w = tasks[row].weight[slot % Routes];
+                    float *dst = partial + row * Width + first + col + c + (Split ? part.col : 0);
+                    atomicAdd(dst, w * roundB(a));
+                    if (step)
+                        atomicAdd(dst + 64, w * roundB(u));
+                    return;
+                }
+            }
+            B *ptr = out + slot * Width + first + col + c + (Split ? part.col : 0);
             if constexpr (Gate)
                 *ptr = silu(roundB(a), roundB(u), true);
             else {

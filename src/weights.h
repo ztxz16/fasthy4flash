@@ -58,6 +58,15 @@ struct alignas(16) Task {
     float weight[Routes];
     B x[Width];
 };
+struct alignas(16) CompactTask {
+    int id[Routes];
+    float weight[Routes];
+    int8_t xQ[Width];
+    B xS[Groups];
+    B pad[4];
+};
+static_assert(sizeof(CompactTask) == 1696 && sizeof(CompactTask) % 16 == 0);
+static_assert(sizeof(CompactTask) <= sizeof(Task));
 struct HC {
     const float *fn, *base, *scale;
     const B *gamma, *post;
