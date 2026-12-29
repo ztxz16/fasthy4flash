@@ -75,6 +75,12 @@ class Engine {
     // as an input in the same block. This keeps exchange heat on visible rows.
     int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
                   const std::function<bool(int)> &mayStop);
+    // Sample only target rows reached by the accepted prefix. The callback
+    // gets the argmax and writable host logits for this row, valid during the
+    // call. Exchange tracks greedy routes and cannot use sampled predictions.
+    using TargetSampler = std::function<int(int, float *)>;
+    int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
+                  const std::function<bool(int)> &mayStop, const TargetSampler &sample);
     // Append tokens and return the last predicted token. Optionally read logits.
     int append(const int *tokens, int count, float *logits = nullptr);
 

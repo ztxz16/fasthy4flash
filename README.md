@@ -80,7 +80,7 @@ M=/models/Hy4.1-flash-INT4
 | `--context N` / `--chunk N` | 每个请求的上下文上限和预填充分块，默认 4096 和 512。chunk 上限 16384，实际不超过 context。长输入混推建议先对照 2048 和 4096。加大分块前核算主存和显存 |
 | `--batch N` | 1 至 8 个独立会话，预填充依次入场，解码合批。每路独立分配 KV |
 | `--history` | 尝试复用同一槽的最长公共文本前缀。超出滑窗回退范围时重算。冷热路径可能因分块不同而产生数值差异 |
-| `--dfly N` | DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求贪心验证，不支持 PP 或图片。采样时直接使用主模型 |
+| `--dfly N` | DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求，不支持 PP 或图片。支持贪心验证和静态专家放置下的采样验证。语法约束、返回 logprobs 及动态交换下的采样使用普通解码 |
 | `--draft-model FILE` | 为 GGUF 指定 DFly2.1 草稿文件，需同时传 `--dfly 1` 至 `--dfly 7` |
 | `--confidence auto\|F` | 默认 0。固定值 0 至 1 按置信度截取连续候选。`auto` 结合逐位置置信度、历史接受情况和实测轮时动态选择验证长度。连续未接受时缩短草稿或暂时转为普通解码。可配合 `--dfly 7` 使用 |
 | `--no-fast-prefill` | 关闭跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照。稠密层仍使用 cuBLAS |
@@ -136,7 +136,7 @@ CUDA_VISIBLE_DEVICES=0,1 "$BIN" "$M" "${dual[@]}" --ep 2 --cache 31.58718862,38 
 
 关闭草稿时使用 `--dfly 0`，移除 `--draft-model`，并将两例的主卡预算分别改为 26 和 30，保持主模型专家放置不变。NVFP4 和 GGUF 均须让未上卡的专家驻留主存，不支持 `--disk` 和 `--ssd-cache`。若显存充足，可以把预算和放置选项一起换成 `--gpu`。
 
-以单卡 GGUF 和外部草稿文件为例，先把 `M` 和 `DRAFT` 分别设置为目标模型目录和草稿文件路径。将草稿放入目标目录后可省略 `--draft-model "$DRAFT"`。推测解码使用贪心验证，阈值可按负载调整。
+以单卡 GGUF 和外部草稿文件为例，先把 `M` 和 `DRAFT` 分别设置为目标模型目录和草稿文件路径。将草稿放入目标目录后可省略 `--draft-model "$DRAFT"`。本例使用贪心验证，阈值可按负载调整。
 
 ```bash
 "$BIN" "$M" --context 8192 --chunk 4096 --threads 96 --spread --engram mmap --mla native \
@@ -213,7 +213,7 @@ fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency
 
 Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
-启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽贪心解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，优先选择支持 P2P 的设备。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，优先选能互相直连的卡。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
 
 ```bash
 "$BIN" --hub-help

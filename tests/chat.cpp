@@ -1,8 +1,25 @@
-#include "chat.h"
+#include "cli.h"
 #include <iostream>
 using namespace hy;
 int main() {
     try {
+        Request r;
+        r.temperature = 1;
+        r.seed = 123;
+        r.p = .95f;
+        for (int k : {0, 1, 20}) {
+            r.k = k;
+            Sampler sequential(r), verified(r);
+            std::vector<float> row(Vocab);
+            for (int step = 0; step < 8; ++step) {
+                for (int i = 0; i < Vocab; ++i)
+                    row[i] = -float((i + Vocab - step) % Vocab) / 16;
+                sequential.logits = row;
+                int id = sequential.sample(r, step, sequential.logits.data());
+                require(id == verified.sample(r, step, row.data()), "Target sampling changed RNG sequence");
+                require(k != 1 || id == step, "Top-1 did not return the best candidate");
+            }
+        }
         auto request = [](const char *s) { return hy::parse(meta::parse(s), {}); };
         auto reject = [&](const char *s) {
             try {
@@ -12,6 +29,10 @@ int main() {
             }
             throw std::runtime_error("Invalid request accepted");
         };
+        request(R"({"prompt":"x","repetition_penalty":1,"frequency_penalty":0,"presence_penalty":0})");
+        reject(R"({"prompt":"x","repetition_penalty":1.1})");
+        reject(R"({"prompt":"x","frequency_penalty":1})");
+        reject(R"({"prompt":"x","presence_penalty":-1})");
         auto a = request(R"({
       "messages":[{"role":"user","content":"weather"}],
       "tools":[{"type":"function","function":{"name":"get","parameters":{"type":"object","properties":{"days":{"type":"integer"},"city":{"type":"string"}}}}}],

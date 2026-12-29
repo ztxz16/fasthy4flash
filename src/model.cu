@@ -230,6 +230,7 @@ struct Engine::Impl {
     float *confidenceOut = nullptr, *hostConfidence = nullptr;
     DraftWindow adaptive;
     int *predictions = nullptr;
+    float *targetRows = nullptr;
     bool verifying = false;
     bool hasHidden = false;
     B *hostOut;
@@ -346,6 +347,8 @@ struct Engine::Impl {
             confidenceOut = res.allocate<float>(8);
             hostConfidence = res.allocate<float>(8, true);
             predictions = res.allocate<int>(8, true);
+            if (!o.exchange)
+                targetRows = res.allocate<float>((o.dfly + 1) * Vocab, true);
         }
         // The CPU result buffer doubles as the staging window. Keep the
         // projection workspace adjacent for layers that do not need it
@@ -1694,7 +1697,8 @@ struct Engine::Impl {
         GPU(cudaSetDevice(device));
     }
     int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
-                  const std::function<bool(int)> &mayStop) {
+                  const std::function<bool(int)> &mayStop, const TargetSampler &sample = {}) {
+        require(!sample || targetRows, "Sampled DFly requires static expert placement");
         auto &used = seq().used;
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
@@ -1737,17 +1741,23 @@ struct Engine::Impl {
         int before = used;
         verifying = mm.verify = proposed > 0;
         try {
-            step(block, proposed + 1, true, nullptr);
+            step(block, proposed + 1, true, sample ? targetRows : nullptr);
         } catch (...) {
             verifying = mm.verify = false;
             throw;
         }
         verifying = mm.verify = false;
+        // The draft is a point prediction. Draw once from the target
+        // for each reached row and stop at the first disagreement.
         int count = 0;
         do {
-            out[count] = answer[count];
-            ++count;
-        } while (count <= proposed && answer[count - 1] == block[count]);
+            int id = answer[count];
+            if (sample) {
+                id = sample(id, targetRows + count * Vocab);
+                require(unsigned(id) < Vocab, "Sampled token outside vocabulary");
+            }
+            out[count++] = id;
+        } while (count <= proposed && out[count - 1] == block[count]);
         if (opts.exchange && proposed)
             updateExperts(count);
         if (opts.automatic)
@@ -1849,8 +1859,10 @@ struct Engine::Impl {
             reading = false;
         } else
             forward(n, emit);
-        if (!next && emit && out)
-            GPU(cudaMemcpyAsync(out, logits, sizeof(float) * Vocab, cudaMemcpyDeviceToHost, s));
+        if (!next && emit && out) {
+            size_t rows = verifying ? n : 1;
+            GPU(cudaMemcpyAsync(out, logits, rows * Vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
         if (!next && batchLogits)
             for (int t = 0; t < n; ++t)
                 if (batchLogits[t])
@@ -2062,6 +2074,10 @@ int Engine::speculate(int anchor, int limit, int *out, int &proposed, double *dr
 int Engine::speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
                       const std::function<bool(int)> &mayStop) {
     return p->speculate(anchor, limit, out, proposed, draftSeconds, mayStop);
+}
+int Engine::speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
+                      const std::function<bool(int)> &mayStop, const TargetSampler &sample) {
+    return p->speculate(anchor, limit, out, proposed, draftSeconds, mayStop, sample);
 }
 int Engine::append(const int *ids, int count, float *logits) {
     require(ids && count > 0 && count <= p->opts.context - p->seq().used, "Input exceeds context");

@@ -261,7 +261,7 @@ struct Sampler {
         if (r.grammar)
             return constrain(greedy, tok, *r.grammar, out.text);
         if (r.topLogs < 0)
-            return sample(r, greedy);
+            return sample(r, greedy, logits.data());
         // Return log probabilities from the unmodified target distribution.
         double total = 0;
         for (float v : logits)
@@ -276,7 +276,7 @@ struct Sampler {
         // Sampling mutates logits, so preserve the selected logit when needed.
         if (r.temperature)
             original = logits;
-        int id = sample(r, greedy);
+        int id = sample(r, greedy, logits.data());
         score.id = id;
         score.logp = float((r.temperature ? original : logits)[id] - z);
         if (id != chat::EndTurn && id != chat::ThinkBegin && id != chat::ThinkEnd)
@@ -284,18 +284,18 @@ struct Sampler {
         return id;
     }
     vector<float> original;
-    int sample(const Request &r, int greedy) {
+    int sample(const Request &r, int greedy, float *values) {
         if (!r.temperature)
             return greedy;
         std::iota(ranks.begin(), ranks.end(), 0);
         int size = r.k ? r.k : Vocab;
         if (r.k || r.p < 1)
             std::partial_sort(ranks.begin(), ranks.begin() + size, ranks.end(),
-                              [&](int a, int b) { return logits[a] > logits[b]; });
-        float top = logits[greedy];
+                              [&](int a, int b) { return values[a] > values[b]; });
+        float top = values[greedy];
         double sum = 0;
         for (int i = 0; i < size; ++i) {
-            auto &v = logits[ranks[i]];
+            auto &v = values[ranks[i]];
             v = std::exp((v - top) / r.temperature);
             sum += v;
         }
@@ -304,12 +304,12 @@ struct Sampler {
             sum = 0;
             int k = 0;
             while (k < size && sum < goal)
-                sum += logits[ranks[k++]];
+                sum += values[ranks[k++]];
             size = k;
         }
         double value = std::generate_canonical<double, 32>(rng) * sum;
         for (int i = 0; i < size; ++i)
-            if ((value -= logits[ranks[i]]) <= 0)
+            if ((value -= values[ranks[i]]) <= 0)
                 return ranks[i];
         return ranks[size - 1];
     }
@@ -357,8 +357,11 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
             emit(std::string_view(out.text).substr(sent), false, nullptr);
         sent = out.text.size();
     };
+    Engine::TargetSampler target;
+    if (opt.dfly && !opt.exchange && r.temperature && !r.grammar && r.topLogs < 0)
+        target = [&](int greedy, float *row) { return sample.sample(r, greedy, row); };
     std::function<bool(int)> mayStop;
-    if (opt.exchange && opt.dfly && (!r.ignoreEos || !r.tools.functions.empty() || !r.stop.empty())) {
+    if ((opt.exchange || target) && opt.dfly && (!r.ignoreEos || !r.tools.functions.empty() || !r.stop.empty())) {
         mayStop = [&](int token) {
             if ((!r.ignoreEos && token == chat::EndTurn) ||
                 (!r.tools.functions.empty() && token == chat::CallsEnd))
@@ -376,12 +379,12 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
         if (i) {
             if (pos == n) {
                 int drafts = 0;
-                bool useDraft = opt.dfly && !logits && r.maxTokens - i >= 2 &&
+                bool useDraft = opt.dfly && (!logits || target) && r.maxTokens - i >= 2 &&
                                 ids.size() + i - 1 + opt.dfly < size_t(opt.context);
                 double start = now(), draftTime = 0;
                 if (useDraft)
                     n = slot.exclusive([&](Engine &engine) {
-                        return engine.speculate(id, r.maxTokens - i, block, drafts, &draftTime, mayStop);
+                        return engine.speculate(id, r.maxTokens - i, block, drafts, &draftTime, mayStop, target);
                     });
                 else {
                     block[0] = sample.choose(r, slot.decode(id, logits), tok, out);
