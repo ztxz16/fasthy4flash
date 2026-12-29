@@ -39,8 +39,8 @@ __device__ inline void rankGroups(int own, const float *scores, int stride, int 
 }
 template <int N>
 __global__ void selectGroups(const int *base, const float *scores, int stride, int *chosen,
-                             const Placement *rows, const GroupList *list) {
-    int pos = rows ? rows[blockIdx.x].position : *base + blockIdx.x;
+                             const Placement *rows, const GroupList *list, int offset) {
+    int pos = rows ? rows[blockIdx.x].position : *base + offset + blockIdx.x;
     if (pos < 2048)
         return;
     int own = pos / 4;
@@ -69,6 +69,105 @@ __global__ void indexMaxNorm(const B *keys, int count, unsigned *maximum) {
 __device__ inline unsigned indexOrder(float x) {
     unsigned bits = __float_as_uint(x);
     return bits ^ (int(bits) < 0 ? ~0u : 0x80000000u);
+}
+
+// For long prefills, radix-select a superset of the first 511 groups,
+// then sort just one tile. Scanning candidates in group order preserves
+// the stable tie break of rankGroups, even for a row of identical scores.
+__global__ void selectLongGroups(const int *base, const float *scores, int stride, int *chosen, int offset, int step) {
+    int row = blockIdx.x, own = (*base + offset + row * step) / 4, t = threadIdx.x;
+    if (own < 512)
+        return;
+    scores += size_t(row) * stride;
+    chosen += row * 512;
+    using Scan = cub::BlockScan<int, 256>;
+    using Sort = cub::BlockRadixSort<float, 256, 4, int>;
+    __shared__ union {
+        struct {
+            typename Scan::TempStorage scan;
+            unsigned bins[256];
+            int ids[1024];
+        } work;
+        typename Sort::TempStorage sort;
+    } tmp;
+    __shared__ unsigned prefix;
+    __shared__ int rank, candidates;
+    if (!t) {
+        prefix = 0;
+        rank = 511;
+        candidates = own;
+    }
+    __syncthreads();
+    for (int shift = 24; shift >= 0 && candidates > 1024; shift -= 8) {
+        unsigned p = prefix, mask = ~(0xffffffffu >> (24 - shift));
+        int target = rank;
+        tmp.work.bins[t] = 0;
+        __syncthreads();
+        for (int i = t; i < own; i += 256) {
+            float x = scores[i];
+            unsigned key = indexOrder(x == 0.f ? 0.f : x);
+            if ((key & mask) == p) {
+                unsigned digit = (key >> shift) & 255;
+                unsigned peers = __match_any_sync(__activemask(), digit);
+                if ((t & 31) == __ffs(peers) - 1)
+                    atomicAdd(&tmp.work.bins[digit], __popc(peers));
+            }
+        }
+        __syncthreads();
+        int hits = tmp.work.bins[255 - t], before;
+        Scan(tmp.work.scan).ExclusiveSum(hits, before);
+        if (before < target && before + hits >= target) {
+            prefix = p | ((255u - t) << shift);
+            rank = target - before;
+            candidates = 511 - rank + hits;
+        }
+        __syncthreads();
+    }
+    unsigned cut = prefix;
+    int ties = candidates > 1024 ? rank : 1024;
+    int found = 0;
+    for (int start = 0; start < own; start += 2048) {
+        int first = start + t * 8;
+        unsigned greater = 0, equal = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (first + j < own) {
+                float x = scores[first + j];
+                unsigned key = indexOrder(x == 0.f ? 0.f : x);
+                greater |= unsigned(key > cut) << j;
+                equal |= unsigned(key == cut) << j;
+            }
+        }
+        int before, total;
+        Scan(tmp.work.scan).ExclusiveSum((__popc(greater) << 16) + __popc(equal), before, total);
+        __syncthreads();
+        int quota = max(0, ties - (before & 65535));
+        int dst = found + (before >> 16) + min(ties, before & 65535);
+        unsigned bits = greater | equal;
+        while (bits) {
+            int j = __ffs(bits) - 1;
+            if ((greater & (1u << j)) || quota-- > 0)
+                tmp.work.ids[dst++] = first + j;
+            bits &= bits - 1;
+        }
+        int used = min(ties, total & 65535);
+        ties -= used;
+        found += (total >> 16) + used;
+    }
+    __syncthreads();
+    float keys[4];
+    int ids[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = t * 4 + j;
+        ids[j] = i < found ? tmp.work.ids[i] : -1;
+        keys[j] = i < found ? scores[ids[j]] : -CUDART_INF_F;
+    }
+    __syncthreads();
+    Sort(tmp.sort).SortDescending(keys, ids);
+    if (t < 128)
+        for (int j = 0; j < 4; ++j)
+            chosen[t * 4 + j] = t * 4 + j == 511 ? own : ids[j];
 }
 
 // Only the lower edge of the rank-511 bucket is needed. A score below
@@ -165,10 +264,12 @@ void launchFilter(cudaStream_t stream, int n, const int *base, const B *q, const
     indexFilter<<<n, 256, 0, stream>>>(base, q, weights, scores, stride, maximum, lists);
 }
 void launchSelect(cudaStream_t stream, int n, const int *base, const float *scores, int stride, int *chosen,
-                  const Placement *rows, const GroupList *list) {
-    if (n <= 8)
-        selectGroups<8><<<n, 256, 0, stream>>>(base, scores, stride, chosen, rows, list);
+                  const Placement *rows, const GroupList *list, int offset, int step) {
+    if (step > 1 || (n >= 32 && stride > 2048 && !list && !rows))
+        selectLongGroups<<<n, 256, 0, stream>>>(base, scores, stride, chosen, offset, step);
+    else if (n <= 8)
+        selectGroups<8><<<n, 256, 0, stream>>>(base, scores, stride, chosen, rows, list, offset);
     else
-        selectGroups<4><<<n, 256, 0, stream>>>(base, scores, stride, chosen, rows, list);
+        selectGroups<4><<<n, 256, 0, stream>>>(base, scores, stride, chosen, rows, list, offset);
 }
 } // namespace hy

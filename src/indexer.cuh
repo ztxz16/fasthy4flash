@@ -1,5 +1,7 @@
 #pragma once
+#include "attention_mma.cuh"
 #include "selection.h"
+#include <cuda_fp16.h>
 
 namespace hy {
 __global__ void scoreGroups(const int *base, const B *query, const B *weights, Cache cache, float *scores,
@@ -127,10 +129,168 @@ __global__ void indexMma(const int *base, const B *q, const B *weights, const B 
     }
 }
 
+__device__ inline Vec indexHalfRow(const B *src, int hLane, float &inv) {
+    Vec v = vec(src + hLane * 8);
+    float peak = 0.f;
+#pragma unroll
+    for (int c = 0; c < 8; ++c)
+        peak = fmaxf(peak, fabsf(f(v.x[c])));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 4));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 8));
+    int e = __float_as_uint(peak) >> 23;
+    int power = min(48, max(-48, 135 - e));
+    float shift = __uint_as_float((127 + power) << 23);
+    inv = __uint_as_float((127 - power) << 23);
+    Vec h;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        *reinterpret_cast<half2 *>(&h.x[2 * i]) = __floats2half2_rn(f(v.x[2 * i]) * shift, f(v.x[2 * i + 1]) * shift);
+    return h;
+}
+
+// Each 64-key tile used to scale and convert the same query again. Store
+// it once in the idle attention output, folding the inverse into the weight.
+__global__ void packIndexQueries(const B *q, const B *weights, B *dst, float *scaled, int step = 1) {
+    int head = blockIdx.x * 16 + threadIdx.x / 16, lane = threadIdx.x % 16;
+    float inv;
+    int src = blockIdx.x * step * 16 + threadIdx.x / 16;
+    Vec h = indexHalfRow(q + src * 128, lane, inv);
+    *reinterpret_cast<Vec *>(dst + head * 128 + lane * 8) = h;
+    if (!lane)
+        scaled[head] = f(weights[src]) * inv;
+}
+
+// SM75 FP16 Tensor Core indexer: per-row and per-key power-of-two scaling
+// preserves exact 7-bit BF16 mantissas in 10-bit FP16 with FP32 accumulation.
+__global__ void __launch_bounds__(128, 2)
+indexMmaSm75(const int *base, const B *q, const B *weights, const B *keys, float *scores, int n, int stride,
+             int offset = 0, const float *scaled = nullptr, int step = 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int Rows = 32, Cols = 64;
+    const int first = blockIdx.y * Rows, col = blockIdx.x * Cols;
+    const int last = *base + offset + (min(first + Rows, n) - 1) * step;
+    if (last < 2048 || col >= last / 4)
+        return;
+    const int maxKey = last / 4 - 1;
+    __shared__ __align__(16) B ks[Cols][128], qs[Rows][128];
+    __shared__ float kInv[Cols], qInv[Rows];
+    const int tid = threadIdx.x, lane = tid % 32, warpId = tid / 32;
+    const int halfId = tid / 16, hLane = tid % 16; // 8 half-warps of 16 lanes (16 * 8 = 128 elems)
+    const int wm = warpId / 2, wn = warpId % 2;    // 2 M-warps x 2 N-warps (16 x 32 per warp)
+    const int g = lane / 4, p = (lane % 4) * 2;
+    const int r0 = first + wm * 16 + g, r1 = r0 + 8;
+
+    auto scaleRow = [&](const B *src, B *dstRow, float *invSlot, int rowIdx) {
+        float inv;
+        Vec h = indexHalfRow(src, hLane, inv);
+        *reinterpret_cast<Vec *>(dstRow + (hLane ^ (rowIdx & 7)) * 8) = h;
+        if (!hLane)
+            *invSlot = inv;
+    };
+
+    // Load 64 keys once (8 iterations across 8 half-warps).
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int row = it * 8 + halfId;
+        int keyIdx = min(col + row, maxKey);
+        scaleRow(keys + size_t(keyIdx) * 128, ks[row], &kInv[row], row);
+    }
+    __syncthreads();
+
+    float ki0[4], ki1[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int c0 = wn * 32 + j * 8 + p;
+        ki0[j] = kInv[c0];
+        ki1[j] = kInv[c0 + 1];
+    }
+
+    auto smAddr = [](const void *basePtr, int row, int vecIdx) -> unsigned {
+        return static_cast<unsigned>(__cvta_generic_to_shared(basePtr)) + (row * 16 + (vecIdx ^ (row & 7))) * 16u;
+    };
+
+    Acc result[4]{};
+#pragma unroll 1
+    for (int h = 0; h < 16; ++h) {
+        // Load 32 queries for head h (4 iterations across 8 half-warps).
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            int row = it * 8 + halfId;
+            int qRow = min(first + row, n - 1);
+            auto src = q + size_t(qRow) * 2048 + h * 128;
+            if (scaled)
+                *reinterpret_cast<Vec *>(qs[row] + (hLane ^ (row & 7)) * 8) = vec(src + hLane * 8);
+            else
+                scaleRow(src, qs[row], &qInv[row], row);
+        }
+        __syncthreads();
+
+        int id0 = min(r0, n - 1) * 16 + h;
+        float w0 = scaled ? scaled[id0] : f(weights[id0]) * qInv[wm * 16 + g];
+        int id1 = min(r1, n - 1) * 16 + h;
+        float w1 = scaled ? scaled[id1] : f(weights[id1]) * qInv[wm * 16 + g + 8];
+        Acc dot[4]{};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint4 qa;
+            unsigned aAddr = smAddr(qs, wm * 16 + lane % 16, i * 2 + lane / 16);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(qa.x), "=r"(qa.y), "=r"(qa.z), "=r"(qa.w)
+                         : "r"(aAddr));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint2 kb;
+                unsigned bAddr = smAddr(ks, wn * 32 + j * 8 + lane % 8, i * 2 + (lane / 8) % 2);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(kb.x), "=r"(kb.y)
+                             : "r"(bAddr));
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                             : "+f"(dot[j].x), "+f"(dot[j].y), "+f"(dot[j].z), "+f"(dot[j].w)
+                             : "r"(qa.x), "r"(qa.y), "r"(kb.x));
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                             : "+f"(dot[j].x), "+f"(dot[j].y), "+f"(dot[j].z), "+f"(dot[j].w)
+                             : "r"(qa.z), "r"(qa.w), "r"(kb.y));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            result[j].x = fmaf(fmaxf(dot[j].x, 0.f), w0 * ki0[j], result[j].x);
+            result[j].y = fmaf(fmaxf(dot[j].y, 0.f), w0 * ki1[j], result[j].y);
+            result[j].z = fmaf(fmaxf(dot[j].z, 0.f), w1 * ki0[j], result[j].z);
+            result[j].w = fmaf(fmaxf(dot[j].w, 0.f), w1 * ki1[j], result[j].w);
+        }
+        __syncthreads();
+    }
+
+    auto store = [&](int i, int j, float value) {
+        if (i < n && j < stride)
+            scores[size_t(i) * stride + j] = value;
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int c = col + wn * 32 + j * 8 + p;
+        store(r0, c, result[j].x);
+        store(r0, c + 1, result[j].y);
+        store(r1, c, result[j].z);
+        store(r1, c + 1, result[j].w);
+    }
+#endif
+}
+
 inline GroupList *scorePrefill(cudaStream_t stream, const int *base, int n, int past, const B *queries,
                                const B *weights, const B *keys, float *scores, int stride, B *att) {
     int count = (past + n - 1) / 4;
     int tiles = (count + 63) / 64;
+    int dev = 0;
+    GPU(cudaGetDevice(&dev));
+    if (count >= 128 && n >= 32 && turingAttention(dev)) {
+        indexMmaSm75<<<dim3(tiles, (n + 31) / 32), 128, 0, stream>>>(base, queries, weights, keys, scores, n, stride);
+        return nullptr;
+    }
     if (count <= 1536) {
         scoreGroupTile<8><<<dim3(tiles, n), 256, 0, stream>>>(base, queries, weights, keys, scores, stride);
         return nullptr;

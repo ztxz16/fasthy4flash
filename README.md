@@ -25,7 +25,7 @@ cmake --install build --prefix "$PWD/out"
 
 SM70 和 SM75 提供实验性兼容后端。用 `-DHY4_SM=75` 编译 Turing 版本。Volta 需要单独选用 CUDA 12.8 或 12.9 并传入 `-DHY4_SM=70`，CUDA 13 已移除该目标的离线编译支持。多个目标包含 SM70 时也有此限制。请使用 `--mla native`。可选的 FlashInfer MLA 仍要求 SM80 及以上。请按实际显存设置 `--cache` 和 `--chunk`。这两条路径已做目标编译和新卡上的 PTX 执行测试，尚待原生设备验收。
 
-原生 MLA 使用项目自带的 CUDA 代码。需要对照 FlashInfer 时，配置 CMake 加上 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party`，使用 FastLLM 的定制头文件，参考提交 `78e1317`。两条路径均不需要 Torch。
+原生 MLA 使用项目自带的 CUDA 代码。SM75 的滑窗和稀疏 MLA 预填充使用分块计算和在线 softmax，无需额外安装注意力库。SM80 及以上可在配置 CMake 时传入 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party` 启用可选的 FlashInfer 对照后端。所需定制头文件的来源和版本见 [NOTICE](NOTICE)。
 
 依赖 [fastllm-runtime](https://github.com/ztxz16/fastllm-runtime) 0.2.0。CMake 依次检查显式指定的 `FASTLLM_RUNTIME_DIR`、本项目的 `third_party/fastllm-runtime`、同级源码、已安装 SDK，然后下载 [固定提交](cmake/Runtime.cmake)。离线构建可传 `-DFASTLLM_RUNTIME_FETCH=OFF`。
 

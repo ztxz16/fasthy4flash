@@ -80,6 +80,40 @@ __global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *b
     ready.wait();
     packLatentHead(c, k, kva, q, pos, blockIdx.x);
 }
+// One CTA per token computes cos/sin once for all 32 heads and uses 32-bit
+// pair loads/stores. Used when M-RoPE (image) and graph barrier are inactive.
+__global__ void packLatentFast(Cache c, const B *k, const B *kva, B *q, const int *base) {
+    int row = blockIdx.x, t = threadIdx.x;
+    int pos = c.bind(base, row, 32);
+    __shared__ float cs[32], sn[32];
+    if (t < 32) {
+        float angle = pos * __powf(1e7f, -float(t) / 32.f);
+        __sincosf(angle, &sn[t], &cs[t]);
+    }
+    __syncthreads();
+    if (t < 64) {
+        B *dst = c.write(pos, 32);
+        Vec value = vec(k + row * 512 + t * 8);
+        if (c.units == LatentFP8)
+            quantStore(dst, LatentFP8, t, value);
+        else
+            reinterpret_cast<Vec *>(dst)[t] = value;
+    }
+    if (t < 32) {
+        unsigned u = reinterpret_cast<const unsigned *>(kva + row * 576 + 512)[t];
+        float x0 = f(B(u)), x1 = f(B(u >> 16));
+        reinterpret_cast<unsigned *>(c.pe + pos * 64)[t] =
+            bits(b(x0 * cs[t] - x1 * sn[t]), b(x1 * cs[t] + x0 * sn[t]));
+    }
+#pragma unroll
+    for (int idx = t; idx < 32 * 32; idx += 256) {
+        int head = idx / 32, pair = idx % 32;
+        auto *ptr = reinterpret_cast<unsigned *>(q + (row * 32 + head) * 256 + 192) + pair;
+        unsigned u = *ptr;
+        float x0 = f(B(u)), x1 = f(B(u >> 16));
+        *ptr = bits(b(x0 * cs[pair] - x1 * sn[pair]), b(x1 * cs[pair] + x0 * sn[pair]));
+    }
+}
 __global__ void mlaGate(B *output, const B *gate, const float *lse, const float *sink) {
     int h = blockIdx.x, i = h * 256 + threadIdx.x;
     output[i] = b(roundB(f(output[i]) * sig(lse[h] - sink[h % 32])) * roundB(sig(f(gate[i]))));
@@ -206,7 +240,7 @@ struct MlaWorkspace {
         projection(true, q, absorbed);
         if (split) {
             launchMla(mm.stream, c, base, chosen, n, absorbed, q, latent, lse, split, native,
-                      mm.transient, history, owners, gated ? a.sink : nullptr);
+                      mm.transient, history, owners, gated ? a.sink : nullptr, mm.transientBytes());
         }
 #ifdef HY4_FLASHINFER
         else {

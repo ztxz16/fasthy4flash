@@ -5,6 +5,35 @@ namespace {
 __global__ void checkScoreTiles(int start, const B *q, const B *w, const B *keys, float *scores, int stride) {
     scoreIndexTile(int(blockIdx.x) - 1, start, q, w, keys, scores, stride);
 }
+void checkLongSelection() {
+    constexpr int n = 35, stride = 32793, offset = 37;
+    Buffer<float> scores(n * stride);
+    Buffer<int> base(1), selected(n * 512);
+    std::mt19937 gen(1234);
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < stride; ++i) {
+            int mod = r % 5 == 0 ? 1 : r % 5 == 1 ? 5 : 100000;
+            scores[r * stride + i] = float(int(gen() % mod) - mod / 2);
+        }
+    for (int pos : {2040, 4094, 8399, 131071}) {
+        base[0] = pos - offset;
+        launchSelect(nullptr, n, base.ptr, scores.ptr, stride, selected.ptr, nullptr, nullptr, offset);
+        GPU(cudaDeviceSynchronize());
+        for (int r = 0; r < n; ++r) {
+            int own = (pos + r) / 4;
+            if (own < 512)
+                continue;
+            auto p = scores.ptr + r * stride;
+            std::vector<int> order(own);
+            for (int i = 0; i < own; ++i)
+                order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return p[i] > p[j]; });
+            auto dst = selected.ptr + r * 512;
+            require(std::equal(order.begin(), order.begin() + 511, dst) && dst[511] == own,
+                    "Long-context index order changed");
+        }
+    }
+}
 void checkGroups() {
     // Cross the selection boundary, including incomplete key tiles.
     constexpr int n = 61, columns = 527;
@@ -27,6 +56,22 @@ void checkGroups() {
     GPU(cudaDeviceSynchronize());
     require(std::equal(reference.ptr, reference.ptr + n * columns, actual.ptr),
             "Index score tile changed results");
+    if (turingAttention(0)) {
+        // The final tile starts at a different logical base and has a partial warp.
+        constexpr int offset = 32, tail = n - offset;
+        Buffer<int> full(n * 512), tiled(tail * 512);
+        indexMmaSm75<<<dim3((columns + 63) / 64, 2), 128>>>(
+            base.ptr, q.ptr, w.ptr, keys.ptr, reference.ptr, n, columns);
+        launchSelect(nullptr, n, base.ptr, reference.ptr, columns, full.ptr);
+        indexMmaSm75<<<dim3((columns + 63) / 64, 1), 128>>>(
+            base.ptr, q.ptr + offset * 2048, w.ptr + offset * 16, keys.ptr, actual.ptr, tail, columns, offset);
+        launchSelect(nullptr, tail, base.ptr, actual.ptr, columns, tiled.ptr, nullptr, nullptr, offset);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(tiled.ptr, tiled.ptr + tail * 512, full.ptr + offset * 512), "Tiled selection mismatch");
+        GPU(cudaMemset(reference.ptr, 0, n * columns * sizeof(float)));
+        scoreGroups<<<dim3((columns + 7) / 8, n), 256>>>(base.ptr, q.ptr, w.ptr, c, reference.ptr, columns);
+        GPU(cudaDeviceSynchronize());
+    }
     for (int start : {2043, 2044, 2045, 2046, 2055}) {
         int offset = start - base[0];
         GPU(cudaMemset(actual.ptr, 0, 8 * columns * sizeof(float)));
@@ -97,6 +142,7 @@ void checkIndexFilter() {
 } // namespace
 
 void testIndex() {
+    checkLongSelection();
     checkGroups();
     checkIndexFilter();
 }

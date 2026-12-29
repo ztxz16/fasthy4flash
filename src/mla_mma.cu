@@ -7,7 +7,7 @@ NativeMla initNativeMla(int device, bool fp8) {
 }
 void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen, int n, const B *absorbed,
                const B *q, B *latent, float *lse, float *split, NativeMla plan, B *work, int history,
-               PeerRows owners, const float *sink) {
+               PeerRows owners, const float *sink, size_t workBytes) {
     // Keep the softmax partition and merge order independent of the
     // number of draft rows. Longer prefills still size splits by occupancy.
     int count = n <= MaxVerifyRows ? MlaDecodeSplits : mlaSplits(n);
@@ -15,8 +15,9 @@ void launchMla(cudaStream_t stream, Cache c, const int *base, const int *chosen,
     // Borrow the idle routed output until the first MoE operation.
     int length = n + history;
     size_t elements = (size_t(n) * 32 + length) * 576 + 2 * (n + 1);
+    size_t limit = workBytes ? workBytes : size_t(n) * Routes * Width * sizeof(B);
     if (plan.packed && work && n >= 256 && c.units == LatentBF16 && !c.rows && !c.cold && length <= c.hot &&
-        elements <= size_t(n) * Routes * Width) {
+        elements * sizeof(B) <= limit) {
         B *keys = work + size_t(n) * 32 * 576;
         wide = reinterpret_cast<int *>(keys + length * 576);
         GPU(cudaMemsetAsync(wide, 0, (n + 1) * sizeof(int), stream));

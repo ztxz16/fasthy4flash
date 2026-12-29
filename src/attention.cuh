@@ -165,7 +165,7 @@ __global__ void expandQKV(const int *base, Cache cache, Attn a, int heads, const
             queries[j] = b(v);
     }
 }
-__global__ void normQK(Attn a, B *q, const B *kv, B *k) {
+__global__ void normQK(Attn a, B *q, const B *kv, B *k, B *peOut = nullptr) {
     int n = blockIdx.y ? 512 : 1024;
     auto x = blockIdx.y ? kv + blockIdx.x * 576 : q + blockIdx.x * 1024;
     B *y = blockIdx.y ? k + blockIdx.x * 512 : q + blockIdx.x * 1024;
@@ -173,6 +173,8 @@ __global__ void normQK(Attn a, B *q, const B *kv, B *k) {
     float r = rms(x, n);
     for (int i = threadIdx.x; i < n; i += blockDim.x)
         y[i] = norm(x[i], r, w[i]);
+    if (blockIdx.y && peOut && threadIdx.x < 8)
+        reinterpret_cast<Vec *>(peOut + blockIdx.x * 64)[threadIdx.x] = vec(x + 512 + threadIdx.x * 8);
 }
 __global__ void compressKV(const int *base, Cache cache, const B *expanded, int heads) {
     int t = threadIdx.x;
@@ -283,6 +285,89 @@ __global__ void indexNormalize(const int *base, Index ix, const B *key, B *query
 __global__ void poolKeys(const int *base, Index ix, Cache cache) {
     int pos = cache.bind(base, blockIdx.x, 32);
     publishPool(pos, ix, cache);
+}
+// Single-CTA-per-token index normalization and 16-head RoPE (computes cos/sin once).
+__global__ void indexNormalizeFast(const int *base, Index ix, const B *key, B *query, Cache cache,
+                                   bool rotateQ) {
+    int row = blockIdx.x, t = threadIdx.x;
+    int pos = cache.bind(base, row, 32);
+    __shared__ float cs[32], sn[32], sq[4];
+    if (t < 128) {
+        float v = f(key[row * 128 + t]);
+        float s = warp(v * v);
+        if ((t & 31) == 0)
+            sq[t / 32] = s;
+        __syncthreads();
+        float r = rsqrtf((sq[0] + sq[1] + sq[2] + sq[3]) / 128.f + 1e-5f);
+        cache.unpooled(pos)[t] = b(roundB(v * r) * f(ix.gamma[t]));
+    } else {
+        if (rotateQ && t < 160) {
+            int p = t - 128;
+            float angle = pos * __powf(1e7f, -float(p) / 32.f);
+            __sincosf(angle, &sn[p], &cs[p]);
+        }
+        __syncthreads();
+    }
+    if (!rotateQ)
+        return;
+    __syncthreads();
+#pragma unroll
+    for (int idx = t; idx < 16 * 32; idx += 256) {
+        int h = idx / 32, pair = idx % 32;
+        auto *ptr = reinterpret_cast<unsigned *>(query + row * 2048 + h * 128 + 64) + pair;
+        unsigned u = *ptr;
+        float x0 = f(B(u)), x1 = f(B(u >> 16));
+        *ptr = bits(b(x0 * cs[pair] - x1 * sn[pair]), b(x1 * cs[pair] + x0 * sn[pair]));
+    }
+}
+// Launch only completed 4-token groups and stage the 4x128 keys in shared memory.
+__global__ void poolKeysFast(const int *base, Index ix, Cache cache, int n) {
+    int startPos = *base;
+    int first = (3 - (startPos & 3)) & 3;
+    int row = first + blockIdx.x * 4;
+    if (row >= n)
+        return;
+    int pos = startPos + row;
+    const B *keys = cache.unpooled(pos - 3);
+    int i = threadIdx.x;
+    __shared__ float sk[4][128];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        sk[j][i] = f(keys[j * 128 + i]);
+    __syncthreads();
+    float s[4], v[4], maxval = -CUDART_INF_F;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[j] = ix.ape[j * 128 + i];
+        v[j] = 0.f;
+    }
+#pragma unroll 4
+    for (int col = 0; col < 128; ++col) {
+        float a = ix.gate[i * 128 + col], b1 = ix.value[i * 128 + col];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = sk[j][col];
+            s[j] = fmaf(x, a, s[j]);
+            v[j] = fmaf(x, b1, v[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        maxval = fmaxf(maxval, s[j]);
+    float sum = 0, d = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float p = __expf(s[j] - maxval);
+        sum += p;
+        d = fmaf(p, v[j], d);
+    }
+    d /= sum;
+    float inv = rsqrtf(reduce(d * d) / 128.f + 1e-5f);
+    __shared__ B pooled[128];
+    pooled[i] = b(d * inv * ix.norm[i]);
+    __syncthreads();
+    cache.groups[(pos / 4) * 128 + i] =
+        i < 64 ? pooled[i] : rope(pooled + 64, i - 64, cache.rotary(pos - 3, i - 64), 1e7f);
 }
 template <int Heads, bool Draft = false, bool Quant = false, int Warps = 8, bool ResidentPrefill = false,
           bool Window = Heads == 16>

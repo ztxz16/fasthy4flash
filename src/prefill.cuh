@@ -17,6 +17,33 @@ __global__ void rotateSliding(Cache cache, const int *base, B *q, const B *kva, 
     x[t] = rotated;
 }
 
+// Compute cos/sin once per token across all sliding heads. Supports compact 64-wide
+// PE input (kvaStride=64, kvaOff=0) as well as full 576-wide kva (576, 512).
+__global__ void rotateSlidingFast(Cache cache, const int *base, B *q, const B *kva, B *pe, int heads,
+                                  int kvaStride = 576, int kvaOff = 512) {
+    int row = blockIdx.x, t = threadIdx.x;
+    int pos = *base + row;
+    __shared__ float cs[32], sn[32];
+    if (t < 32) {
+        float angle = pos * __powf(1e4f, -float(t) / 32.f);
+        __sincosf(angle, &sn[t], &cs[t]);
+    }
+    __syncthreads();
+    if (t < 32) {
+        unsigned u = reinterpret_cast<const unsigned *>(kva + row * kvaStride + kvaOff)[t];
+        float x0 = f(B(u)), x1 = f(B(u >> 16));
+        reinterpret_cast<unsigned *>(pe + row * 64)[t] =
+            bits(b(x0 * cs[t] - x1 * sn[t]), b(x1 * cs[t] + x0 * sn[t]));
+    }
+    for (int idx = t; idx < heads * 32; idx += 256) {
+        int h = idx / 32, pair = idx % 32;
+        auto *ptr = reinterpret_cast<unsigned *>(q + (row * heads + h) * 256 + 192) + pair;
+        unsigned u = *ptr;
+        float x0 = f(B(u)), x1 = f(B(u >> 16));
+        *ptr = bits(b(x0 * cs[pair] - x1 * sn[pair]), b(x1 * cs[pair] + x0 * sn[pair]));
+    }
+}
+
 __global__ void commitSliding(Cache cache, const int *base, const B *kv, const B *pe, int n) {
     int row = n - 1 - blockIdx.y, slot = (*base + row) % cache.capacity;
     int vectors = gridDim.x * blockDim.x;

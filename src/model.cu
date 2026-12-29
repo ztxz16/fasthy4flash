@@ -170,7 +170,7 @@ struct Engine::Impl {
         std::vector<float> scores;
         int used = 0, highWater = 0;
     } sequences[8];
-    int current = 0, groups = 0;
+    int current = 0, groups = 0, scoreRows = 0;
     Sequence &seq() { return sequences[current]; }
     Placement *layout = nullptr, *layoutHost = nullptr;
     bool batching = false, indexQueries = false;
@@ -271,7 +271,11 @@ struct Engine::Impl {
                        cacheUnits(o, 64, false) == kvUnits(16);
         rewindRows = compact ? std::min(opts.chunk, std::max(o.compactRewind, 32)) : opts.chunk;
         pairWindows = rewindRows < opts.chunk && initSliding(device);
-        packWindows = rewindRows < opts.chunk && turingAttention(device);
+        // Shared fast paths must be supported by every participating rank.
+        bool allSm75 = opts.fastPrefill;
+        for (int rank = 0; allSm75 && rank < std::max(opts.tp, opts.pp); ++rank)
+            allSm75 = turingAttention(rank);
+        packWindows = rewindRows < opts.chunk && allSm75;
         require(o.kvmem >= 0 && o.kvmem <= o.context && (!o.kvmem || o.kvmem >= opts.chunk),
                 "kvmem must fit chunk and not exceed context");
         if (o.vision) {
@@ -399,9 +403,17 @@ struct Engine::Impl {
         // Non-fused MLA selects before writing the absorbed queries.
         // The fused decoder moves index scores into the idle MLA workspace.
         constexpr size_t mlaHeads = 32 * 256;
-        if (o.mla != Mla::Off && size_t(groups) * sizeof(float) <= (headSize - mlaHeads + kvSize) * sizeof(B))
+        // Keep the existing score plane even for long Turing prompts.
+        // Finish selection for a row tile before reusing its storage.
+        const size_t available = n * (headSize - mlaHeads + kvSize) * sizeof(B) / sizeof(float);
+        const size_t rows = std::min(n, available / groups);
+        scoreRows = int(n);
+        const size_t tiledRows = rows / 32 * 32;
+        if (o.mla != Mla::Off && (rows == n || (allSm75 && tiledRows >= std::max<size_t>(128, o.batch)))) {
             groupScores = reinterpret_cast<float *>(q + n * mlaHeads);
-        else
+            if (rows < n)
+                scoreRows = int(tiledRows);
+        } else
             groupScores = res.allocate<float>(std::max(n * groups, work));
         shared = res.allocate<B>(n * Hidden);
         gu = q;
@@ -809,7 +821,7 @@ struct Engine::Impl {
             launchSelect(s, n, input, mla.split, groups, chosen);
         else if (c.groups && indexQueries)
             selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
-                        earlyKey ? mla.split : groupScores, groups, att, chosen);
+                        earlyKey ? mla.split : groupScores, groups, att, chosen, scoreRows);
         cold.stage(mm, c, input, chosen, n, verifying ? -1 : seq().highWater);
         bool tile = opts.fastPrefill && n >= 32 && (heads == 64 || seq().used + n <= 2048);
         auto launch = [&](int rank, cudaStream_t stream) {
