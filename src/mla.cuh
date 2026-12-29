@@ -80,35 +80,45 @@ __global__ void packLatent(Cache c, const B *k, const B *kva, B *q, const int *b
     ready.wait();
     packLatentHead(c, k, kva, q, pos, blockIdx.x);
 }
-// One CTA per token computes cos/sin once for all 32 heads and uses 32-bit
+// One CTA per token computes cos/sin once and uses 32-bit
 // pair loads/stores. Used when M-RoPE (image) and graph barrier are inactive.
+// The segmented TP path rotates 0..7,16..23 in place on the coordinator.
+// The other rank keeps 8..15,24..31 packed and never touches the cache.
+template <int StartHead = -1>
 __global__ void packLatentFast(Cache c, const B *k, const B *kva, B *q, const int *base) {
     int row = blockIdx.x, t = threadIdx.x;
-    int pos = c.bind(base, row, 32);
+    static_assert(StartHead == -1 || StartHead == 0 || StartHead == 8);
+    int pos = StartHead == 8 ? *base + row : c.bind(base, row, 32);
     __shared__ float cs[32], sn[32];
     if (t < 32) {
         float angle = pos * __powf(1e7f, -float(t) / 32.f);
         __sincosf(angle, &sn[t], &cs[t]);
     }
     __syncthreads();
-    if (t < 64) {
-        B *dst = c.write(pos, 32);
-        Vec value = vec(k + row * 512 + t * 8);
-        if (c.units == LatentFP8)
-            quantStore(dst, LatentFP8, t, value);
-        else
-            reinterpret_cast<Vec *>(dst)[t] = value;
+    if constexpr (StartHead != 8) {
+        if (t < 64) {
+            B *dst = c.write(pos, 32);
+            Vec value = vec(k + row * 512 + t * 8);
+            if (c.units == LatentFP8)
+                quantStore(dst, LatentFP8, t, value);
+            else
+                reinterpret_cast<Vec *>(dst)[t] = value;
+        }
+        if (t < 32) {
+            unsigned u = reinterpret_cast<const unsigned *>(kva + row * 576 + 512)[t];
+            float x0 = f(B(u)), x1 = f(B(u >> 16));
+            reinterpret_cast<unsigned *>(c.pe + pos * 64)[t] =
+                bits(b(x0 * cs[t] - x1 * sn[t]), b(x1 * cs[t] + x0 * sn[t]));
+        }
     }
-    if (t < 32) {
-        unsigned u = reinterpret_cast<const unsigned *>(kva + row * 576 + 512)[t];
-        float x0 = f(B(u)), x1 = f(B(u >> 16));
-        reinterpret_cast<unsigned *>(c.pe + pos * 64)[t] =
-            bits(b(x0 * cs[t] - x1 * sn[t]), b(x1 * cs[t] + x0 * sn[t]));
-    }
+    constexpr int heads = StartHead < 0 ? 32 : 16;
+    constexpr int pitch = StartHead == 8 ? 16 : 32;
 #pragma unroll
-    for (int idx = t; idx < 32 * 32; idx += 256) {
+    for (int idx = t; idx < heads * 32; idx += 256) {
         int head = idx / 32, pair = idx % 32;
-        auto *ptr = reinterpret_cast<unsigned *>(q + (row * 32 + head) * 256 + 192) + pair;
+        if constexpr (StartHead == 0)
+            head += (head / 8) * 8;
+        auto *ptr = reinterpret_cast<unsigned *>(q + (row * pitch + head) * 256 + 192) + pair;
         unsigned u = *ptr;
         float x0 = f(B(u)), x1 = f(B(u >> 16));
         *ptr = bits(b(x0 * cs[pair] - x1 * sn[pair]), b(x1 * cs[pair] + x0 * sn[pair]));

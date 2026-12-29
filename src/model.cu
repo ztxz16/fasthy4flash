@@ -17,6 +17,126 @@
 
 namespace hy {
 namespace {
+// Publish a contiguous eight-head stripe to the other NVLink pair.
+// Both fields are BF16; no change to the KVB projection or softmax precision.
+__global__ void relayMlaHeads(const B *q, const B *gate, int pitch, B *buf, int n) {
+    int row = blockIdx.x % n;
+    const B *src = blockIdx.x < n ? q : gate;
+    reinterpret_cast<Vec *>(buf)[blockIdx.x * 256 + threadIdx.x] =
+        vec(src + size_t(row) * pitch + threadIdx.x * 8);
+}
+
+struct PeerMla {
+    // All offsets and sizes are in BF16 elements. The output buffer holds the
+    // GEMM workspace, inputs, expanded KV and FP32 online softmax state.
+    static constexpr size_t Weight = 8 * 448 * 512;
+    static constexpr size_t Meta = 128;
+    static constexpr size_t Work = (8ul << 20) / sizeof(B);
+    size_t plane, params, kv, state, aux, occupied;
+
+    explicit PeerMla(size_t rows, int step) {
+        plane = rows * 8 * 256;
+        params = plane * 2 + Weight + Meta;
+        kv = Work + params;
+        state = kv + size_t(step) * 4 * 8 * 448;
+        aux = state + plane * 2;
+        occupied = aux + rows * 8 * sizeof(float2) / sizeof(B);
+    }
+
+    void stageWeights(Stripes &stripes, int device, cudaStream_t s, const Layer &l, const int *input) const {
+        GPU(cudaEventRecord(stripes.signal, s));
+        GPU(cudaStreamWaitEvent(stripes.upload, stripes.signal));
+        for (int j = 0; j < 2; ++j) {
+            B *w = stripes.relay.input + j * params + 2 * plane;
+            GPU(cudaMemcpyAsync(w, l.tensors[j + 2].kvb.w, Weight * sizeof(B),
+                                cudaMemcpyDeviceToHost, stripes.upload));
+            GPU(cudaMemcpyAsync(w + Weight, l.a.sink, 32 * sizeof(float), cudaMemcpyDeviceToHost, stripes.upload));
+            GPU(cudaMemcpyAsync(w + Weight + 64, input, sizeof(int), cudaMemcpyDeviceToHost, stripes.upload));
+            GPU(cudaEventRecord(stripes.stagedReady, stripes.upload));
+            auto &dst = *stripes.ranks[j + 1];
+            GPU(cudaSetDevice(dst.device));
+            GPU(cudaStreamWaitEvent(dst.upload, stripes.stagedReady));
+            GPU(cudaMemcpyAsync(dst.out + Work + 2 * plane, w, (Weight + Meta) * sizeof(B),
+                                cudaMemcpyHostToDevice, dst.upload));
+            GPU(cudaSetDevice(device));
+        }
+    }
+
+    void stageQueries(Stripes &stripes, int device, cudaStream_t s, int n, const B *q, B *gate,
+                      const B *peerQuery, size_t peerMidCap, size_t gate1Elems) const {
+        auto &r = *stripes.ranks.front();
+        GPU(cudaEventRecord(stripes.signal, s));
+        for (int j : {1, 0}) {
+            GPU(cudaSetDevice(j ? r.device : device));
+            auto tx = j ? r.upload : stripes.upload;
+            auto ready = j ? r.uploaded : stripes.stagedReady;
+            B *buf = j ? r.mid + peerMidCap - gate1Elems * 2 : gate + n * 8192;
+            B *host = stripes.relay.input + j * params;
+            GPU(cudaStreamWaitEvent(tx, stripes.signal));
+            relayMlaHeads<<<2 * n, 256, 0, tx>>>(j ? peerQuery + 2048 : q + 4096,
+                j ? r.mid + peerMidCap - gate1Elems + 2048 : gate + 4096, j ? 4096 : 8192, buf, n);
+            auto &dst = *stripes.ranks[j + 1];
+            for (size_t k = 0; k < plane * 2; k += plane) {
+                GPU(cudaMemcpyAsync(host + k, buf + k, plane * sizeof(B), cudaMemcpyDeviceToHost, tx));
+                GPU(cudaEventRecord(ready, tx));
+                GPU(cudaSetDevice(dst.device));
+                GPU(cudaStreamWaitEvent(dst.upload, ready));
+                GPU(cudaMemcpyAsync(dst.out + Work + k, host + k, plane * sizeof(B),
+                                    cudaMemcpyHostToDevice, dst.upload));
+                GPU(cudaSetDevice(j ? r.device : device));
+            }
+        }
+    }
+
+    // Upload a single immutable packet to both peers. Their upload streams already
+    // carry the weight and query transfers. Results reuse the consumed host inputs.
+    void distribute(Stripes &stripes, B *src, B *host, size_t cursor, size_t bytes, size_t peerMidCap,
+                    int n, size_t pe, size_t orig, size_t mask, int segCnt, bool isFirst, bool isLast) const {
+        GPU(cudaMemcpyAsync(host, src, bytes, cudaMemcpyDeviceToHost, stripes.upload));
+        GPU(cudaEventRecord(stripes.stagedReady, stripes.upload));
+        for (int j = 0; j < 2; ++j) {
+            auto &dst = *stripes.ranks[j + 1];
+            B *packet = dst.mid + cursor;
+            B *out = dst.mid + peerMidCap - plane;
+            GPU(cudaSetDevice(dst.device));
+            GPU(cudaStreamWaitEvent(dst.upload, stripes.stagedReady));
+            GPU(cudaMemcpyAsync(packet, host, bytes, cudaMemcpyHostToDevice, dst.upload));
+            GPU(cudaEventRecord(dst.uploaded, dst.upload));
+            GPU(cudaStreamWaitEvent(dst.stream, dst.uploaded));
+            run(dst, j, n, packet, pe, orig,
+                    mask, segCnt, isFirst, isLast, out);
+            if (isLast) {
+                auto *qp = reinterpret_cast<int8_t *>(dst.out);
+                auto *sp = reinterpret_cast<float *>(qp + plane);
+                quantizeGlobalAttHalf<2, true><<<n, 256, 0, dst.stream>>>(out, n, qp, sp, nullptr, nullptr);
+                GPU(cudaMemcpyAsync(stripes.relay.input + j * params, qp,
+                                    plane + size_t(n) * 16 * sizeof(float),
+                                    cudaMemcpyDeviceToHost, dst.stream));
+                GPU(cudaEventRecord(dst.ready, dst.stream));
+            }
+        }
+    }
+
+    void run(Rank &r, int index, int n, B *packet, size_t pe, size_t orig, size_t mask,
+             int count, bool first, bool last, B *output) const {
+        auto mm = r.mm;
+        mm.imma = true;
+        mm.transient = r.out;
+        mm.transientLimit = Work * sizeof(B);
+        mm.partitions = 1;
+        B *q = r.out + Work;
+        B *w = q + plane * 2;
+        auto *sinks = reinterpret_cast<const float *>(w + Weight);
+        auto *base = reinterpret_cast<const int *>(sinks + 32);
+        B *chunk = r.out + kv;
+        bool half = mm.expandKvb({w, nullptr, 8 * 448, 512}, packet, count * 4, chunk, 8 * 448, false, true);
+        launchGlobalFlashSeg(r.stream, base, q, q + plane, sinks, n, output, chunk, packet + pe,
+                             16 + 8 * index, false, count, count * 4, reinterpret_cast<int *>(packet + orig),
+                             packet + mask, reinterpret_cast<float *>(r.out + state),
+                             reinterpret_cast<float2 *>(r.out + aux), first, last, true, true, half, true, 8);
+    }
+};
+
 struct MlaPanels {
     const B *w[4];
 };
@@ -750,11 +870,12 @@ struct Engine::Impl {
         const size_t stateMS1Elems = align128(size_t(n) * 64);
         const size_t state1Elems = stateAcc1Elems + stateMS1Elems;
         constexpr size_t stateOutGuardBytes = 33ul << 20;
+        const size_t peerScratchBytes = nearPairKvb
+            ? size_t(stripes.ranks.front()->mm.scratch - stripes.ranks.front()->out) * sizeof(B) : 0;
         const bool stateInOut1 =
             baseExpandEligible && !canExpandMla && nearPairKvb && !stripes.coldPrefetched &&
             stripes.ranks.front()->outBytes >= stateOutGuardBytes + state1Elems * sizeof(B) &&
-            size_t(stripes.ranks.front()->mm.scratch - stripes.ranks.front()->out) * sizeof(B) >=
-                stateOutGuardBytes + state1Elems * sizeof(B);
+            peerScratchBytes >= stateOutGuardBytes + state1Elems * sizeof(B);
         const size_t stateMid1Elems = stateInOut1 ? 0 : state1Elems;
         const bool gate1FitsInput = size_t(n) * (Hidden + 1024) + gate1Elems <= peerMidCap;
         const int multiMax1Gate =
@@ -796,13 +917,34 @@ struct Engine::Impl {
         };
         if (c.cold)
             spill<<<dim3(absorbed ? 1 : 7, n), 256, 0, s>>>(c, input);
+        // Copy a contiguous cold prefix while projecting and selecting on the main stream.
+        // Keep the front of the transient buffer for GEMM, leaving scratch untouched.
+        auto prefillMm = mm;
+        B *stagedPrefix = nullptr;
+        if (canExpandMlaLong && nearPairKvb && nearMla && c.cold && !c.remap && !c.image &&
+            stateInOut1 && mm.imma && mm.transient && !prefix && n >= 1024 &&
+            seq().highWater > c.hot && seq().highWater <= c.capacity) {
+            const size_t coldElems = size_t(seq().highWater - c.hot) * c.rowUnits(32);
+            const size_t bytes = coldElems * sizeof(B);
+            const size_t cap = mm.transientBytes();
+            // Avoid changing the space available to the GEMM path for a long
+            // prefix when the inactive tail cannot hold all cold rows.
+            if (bytes + stateOutGuardBytes <= cap) {
+                prefillMm.transientLimit = cap - bytes;
+                stagedPrefix = mm.transient + prefillMm.transientLimit / sizeof(B);
+                GPU(cudaEventRecord(res.ready, s));
+                GPU(cudaStreamWaitEvent(res.side, res.ready));
+                GPU(cudaMemcpyAsync(stagedPrefix, c.cold, bytes, cudaMemcpyHostToDevice, res.side));
+                GPU(cudaEventRecord(res.finished, res.side));
+            }
+        }
         // The residual and attention share these counters on one stream.
         // Each token needs two independent reductions for sliding Q and KV.
         bool publish = stripes.mesh && decodeRows && (absorbed || distributed);
         bool projectWindowInput = distributed && publish && !batching && stripes.ticket && !mm.legacy &&
                                   !a.qa.scale && !a.kva.scale;
         if (!projectWindowInput)
-            mm.run(n, {a.qa, x, qa}, {a.kva, x, kva}, {ix.key, x, keys}, {ix.weight, x, weights});
+            prefillMm.run(n, {a.qa, x, qa}, {a.kva, x, kva}, {ix.key, x, keys}, {ix.weight, x, weights});
         // The short graph still builds index groups for a later switch
         // to sparse decoding. No consumer needs them in this layer yet.
         bool publishIndex = gated && stripes.ticket && !batching && c.groups && (indexQueries || n > 1);
@@ -913,6 +1055,65 @@ struct Engine::Impl {
                     stripes.rotary(local.stream, n, rank, q);
             }
         };
+        // A long prefix reuses Q for every segment. Leave the peer heads
+        // above the online softmax state instead of streaming them over NVLink.
+        B *peerQuery = nullptr;
+        const size_t queryOffset = stateOutGuardBytes + state1Elems * sizeof(B);
+        if (canExpandMlaLong && stateInOut1 && !c.image && !fuseValues && mm.imma && localGate1 &&
+            queryOffset + gate1Elems * sizeof(B) <= peerScratchBytes)
+            peerQuery = stripes.ranks.front()->out + queryOffset / sizeof(B);
+        auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+        const size_t xqBytes = align256(size_t(n) * 8192);
+        const size_t xsBytes = align256(size_t(n) * 64 * sizeof(float));
+        const size_t att1Off = xqBytes + xsBytes;
+        const size_t att1Bytes = size_t(n) * 16 * 256 * sizeof(B);
+        const size_t outRows = nearPairKvb ? l.tensors[0].out.n : 0;
+        const size_t oProjWork = att1Off + align256(outRows * 8192) +
+                                 align256(outRows * 64 * sizeof(float));
+        const bool bidirAttImma =
+            (canExpandMla || canExpandMlaLong) && nearPairKvb && nearMla && mm.imma && mm.transient &&
+            mm.isImmaG128(l.tensors[0].out) &&
+            att1Off + att1Bytes <= stateOutGuardBytes &&
+            oProjWork <= mm.transientBytes() &&
+            oProjWork <= peerScratchBytes &&
+            stripes.ranks.front()->outBytes >= att1Off + att1Bytes + size_t(n) * Width * sizeof(float);
+        // The far pair can consume only the compact form. Stage Q, gates and
+        // projection weights while the first pair does exact index selection.
+        const int peerStep = std::min(maxSeg0, multiPassMax1);
+        PeerMla far(n, peerStep);
+        auto packetElems = [&](int count) {
+            return size_t(count) * 4 * 576 + align128(size_t(count) * 2) +
+                   align128(sparseBlocksBytes(n, count) / sizeof(B));
+        };
+        // Peer layout in B elements: keys, raw queries and weights, packed
+        // queries and FP32 factors, 512 integer results per row, then the position.
+        constexpr size_t peerRowElems = 2048 + 16 + 2048 + 16 * sizeof(float) / sizeof(B) +
+                                        512 * sizeof(int) / sizeof(B);
+        const size_t keyElems = size_t(maxGroups) * 128;
+        const size_t indexElems = keyElems + size_t(n / 2) * peerRowElems + sizeof(int) / sizeof(B);
+        auto canShare = [&] {
+            if (!stagedPrefix || !peerQuery || !bidirAttImma || n > 2048 || n % 64 ||
+                seq().used < 12288 || indexElems + 2 * gate1Elems > peerMidCap ||
+                (i && l.resident != Experts) || stripes.coldPrefetched ||
+                !c.groups || !indexQueries || opts.mlaQueryBlock != 1)
+                return false;
+            const size_t packets = packetElems(peerStep) * (maxGroups / peerStep) +
+                                   packetElems(maxGroups % peerStep);
+            for (int j = 1; j < 3; ++j) {
+                auto &r = *stripes.ranks[j];
+                if (!r.mm.legacy || size_t(r.mm.scratch - r.out) < far.occupied)
+                    return false;
+            }
+            const size_t ring = 2 * packetElems(peerStep);
+            return size_t(peerStep) * 4 * 8 * 448 + ring + usedTop1 <= peerMidCap &&
+                   fixed0Long + size_t(peerStep) * 4 * 8 * 448 + packets <= gap0Elems &&
+                   packets + far.plane <= peerMidCap && packets * sizeof(B) <= stripes.relay.outputBytes &&
+                   far.params * 2 * sizeof(B) <= stripes.relay.inputBytes;
+        };
+        // Keep the two upper stripes clear while rank 1 selects its half of the index.
+        const bool shareHeads = canShare();
+        if (shareHeads)
+            far.stageWeights(stripes, device, s, l, input);
         if (l.tensors.empty())
             expand(mm, 0, x);
         else if (nearMla) {
@@ -922,7 +1123,7 @@ struct Engine::Impl {
             peer.imma = mm.imma;
             peer.transient = mm.transient ? r.out : nullptr;
             peer.partitions = 4;
-            auto local = mm;
+            auto local = prefillMm;
             local.partitions = 4;
             B *g1Buf = localGate1 ? (r.mid + peerMidCap - gate1Elems) : nullptr;
             GPU(cudaEventRecord(stripes.signal, s));
@@ -932,14 +1133,19 @@ struct Engine::Impl {
             GPU(cudaMemcpyAsync(r.mid + size_t(n) * Hidden, qa, size_t(n) * 1024 * sizeof(B),
                                 cudaMemcpyDeviceToDevice, r.stream));
             const B *pQa = r.mid + size_t(n) * Hidden;
-            // Group projections by input so each rank quantizes qa and x once.
-            Op qb1{l.tensors[1].qb, pQa, q + l.tensors[1].qb.n, 32 * 256};
-            Op qb3{l.tensors[3].qb, pQa, q + 3 * l.tensors[3].qb.n, 32 * 256};
+            if (peerQuery)
+                peer.transientLimit = queryOffset;
+            Op qb1{l.tensors[1].qb, pQa, peerQuery ? peerQuery : q + l.tensors[1].qb.n,
+                   peerQuery ? 16 * 256 : 32 * 256};
+            Op qb3{l.tensors[3].qb, pQa, peerQuery ? peerQuery + 8 * 256 : q + 3 * l.tensors[3].qb.n,
+                   qb1.stride};
             Op gt1 = localGate1 ? Op{l.tensors[1].gate, r.mid, g1Buf, 16 * 256}
                                 : Op{l.tensors[1].gate, r.mid, gate + l.tensors[1].gate.n, 32 * 256};
             Op gt3 = localGate1 ? Op{l.tensors[3].gate, r.mid, g1Buf + 8 * 256, 16 * 256}
                                 : Op{l.tensors[3].gate, r.mid, gate + 3 * l.tensors[3].gate.n, 32 * 256};
             peer.run(n, qb1, qb3, gt1, gt3);
+            if (peerQuery)
+                packLatentFast<8><<<n, 256, 0, r.stream>>>({}, nullptr, nullptr, peerQuery, input);
             GPU(cudaEventRecord(r.ready, r.stream));
             GPU(cudaSetDevice(0));
             Op qb0{l.tensors[0].qb, qa, q, 32 * 256};
@@ -991,12 +1197,17 @@ struct Engine::Impl {
                 int tiles = scoreInline ? HistoryTiles : indexQueries ? 16 : 0;
                 publishLatent<<<dim3(17 + tiles, n), 128, 0, s>>>(
                     c, input, k, kva, q, ready, ix, keys, queries, weights, scoreInline ? mla.split : nullptr, groups);
-            } else if (!c.image && !fuseValues && n >= 32)
-                packLatentFast<<<n, 256, 0, s>>>(c, k, kva, q, input);
+            } else if (peerQuery)
+                packLatentFast<0><<<n, 256, 0, s>>>(c, k, kva, q, input);
+            else if (!c.image && !fuseValues && n >= 32)
+                packLatentFast<><<<n, 256, 0, s>>>(c, k, kva, q, input);
             else
                 packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input, ready);
         } else if (heads != 64 || n <= rewindRows)
             packKV<<<dim3(heads, n), 64, 0, s>>>(c, kv, kva, q, input, heads);
+        if (shareHeads)
+            far.stageQueries(stripes, device, s, n, q, gate, peerQuery, peerMidCap, gate1Elems);
+
         if (c.groups && !poolAside && !publishIndex) {
             dim3 normalize(indexQueries ? 17 : 1, n);
             if (n == 1 || batching)
@@ -1019,11 +1230,45 @@ struct Engine::Impl {
                  (n + opts.mlaQueryBlock - 1) / opts.mlaQueryBlock <= scoreRows)
             selectSharedIndex(s, input, n, seq().used, opts.mlaQueryBlock, queries, weights,
                               c.groups, groupScores, groups, att, chosen);
-        else if (c.groups && indexQueries)
+        else if (peerQuery && c.groups && indexQueries && opts.mlaQueryBlock == 1 && seq().used >= 8192 &&
+                 n >= 1024 && n % 64 == 0 && !earlyKey && scoreRows >= 32 &&
+                 indexElems + gate1Elems <= peerMidCap &&
+                 size_t(groups) * 32 * sizeof(float) <= stateOutGuardBytes) {
+            // Split on the original 32-query tile boundary, keeping every key and the same stable top-k.
+            // The KVB buffers are unused until selection is complete. Do not touch the peer's local Q.
+            auto &r = *stripes.ranks.front();
+            const int split = n / 2;
+            auto *peerScores = reinterpret_cast<float *>(r.out);
+            B *peerQ = r.mid + keyElems;
+            B *peerWeights = peerQ + size_t(split) * 2048;
+            B *packed = peerWeights + size_t(split) * 16;
+            auto *result = reinterpret_cast<int *>(packed + size_t(split) * (2048 + 32));
+            int *peerBase = result + split * 512;
+            size_t cap = size_t(peerQuery - r.out) * sizeof(B);
+            int peerRows = int(std::min<size_t>(split, cap / sizeof(float) / groups)) / 32 * 32;
+            GPU(cudaEventRecord(stripes.signal, s));
+            GPU(cudaSetDevice(r.device));
+            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+            GPU(cudaMemcpyAsync(peerBase, input, sizeof(int), cudaMemcpyDeviceToDevice, r.stream));
+            GPU(cudaMemcpyAsync(r.mid, c.groups, keyElems * sizeof(B), cudaMemcpyDeviceToDevice, r.stream));
+            GPU(cudaMemcpyAsync(peerQ, queries, size_t(split) * 2048 * sizeof(B),
+                                cudaMemcpyDeviceToDevice, r.stream));
+            GPU(cudaMemcpyAsync(peerWeights, weights, size_t(split) * 16 * sizeof(B),
+                                cudaMemcpyDeviceToDevice, r.stream));
+            selectTiledIndex(r.stream, peerBase, split, seq().used, 0, peerQ, peerWeights, r.mid, peerScores,
+                             groups, packed, result, peerRows);
+            GPU(cudaMemcpyAsync(chosen, result, size_t(split) * 512 * sizeof(int),
+                                cudaMemcpyDeviceToDevice, r.stream));
+            GPU(cudaEventRecord(r.ready, r.stream));
+            GPU(cudaSetDevice(device));
+            selectTiledIndex(s, input, split, seq().used, split, queries + split * 2048, weights + split * 16,
+                             c.groups, groupScores, groups, att, chosen + split * 512, scoreRows);
+            GPU(cudaStreamWaitEvent(s, r.ready));
+        } else if (c.groups && indexQueries)
             selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
                         earlyKey ? mla.split : groupScores, groups, att, chosen, scoreRows);
         // Segmented expansion fetches every active group exactly once.
-        // Avoid staging the whole cold prefix or a second page map.
+        // The segmented path already resolves positions during the gather.
         if (!canExpandMlaLong)
             cold.stage(mm, c, input, chosen, n, verifying ? -1 : seq().highWater);
         bool tile = opts.fastPrefill && n >= 32 && (heads == 64 || seq().used + n <= 2048);
@@ -1091,19 +1336,6 @@ struct Engine::Impl {
                     B *kvb3 = kvb1 + 8 * 448 * 512;
                     void *sparseWork1 = indexQueries ? static_cast<void *>(kvb3 + 8 * 448 * 512) : nullptr;
                     const B *gate1 = localGate1 ? (r.mid + peerMidCap - gate1Elems) : gate;
-                    auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
-                    const size_t xqBytes = align256(size_t(n) * 8192);
-                    const size_t xsBytes = align256(size_t(n) * 64 * sizeof(float));
-                    const size_t att1Off = xqBytes + xsBytes;
-                    const size_t att1Bytes = size_t(n) * 16 * 256 * sizeof(B);
-                    const size_t oProjWork = att1Off + align256(size_t(l.tensors[0].out.n) * 8192) +
-                                             align256(size_t(l.tensors[0].out.n) * 64 * sizeof(float));
-                    const bool bidirAttImma =
-                        nearMla && mm.imma && mm.transient && n >= 256 && mm.isImmaG128(l.tensors[0].out) &&
-                        att1Off + att1Bytes <= (33ul << 20) &&
-                        oProjWork <= size_t(mm.scratch - mm.transient) * sizeof(B) &&
-                        oProjWork <= size_t(r.mm.scratch - r.out) * sizeof(B) &&
-                        r.outBytes >= att1Off + att1Bytes + size_t(n) * Width * sizeof(float);
                     const bool localAtt1 = bidirAttImma || (att1Bytes <= (32ul << 20));
                     B *att1 = bidirAttImma ? reinterpret_cast<B *>(reinterpret_cast<Byte *>(r.out) + att1Off)
                                            : (localAtt1 ? r.out : att);
@@ -1199,6 +1431,10 @@ struct Engine::Impl {
                     }
                 }
             } else if (canExpandMlaLong) {
+                if (stagedPrefix) {
+                    GPU(cudaStreamWaitEvent(s, res.finished));
+                    c.cold = stagedPrefix;
+                }
                 B *gap0Base = q + size_t(n) * 32 * 256;
                 size_t off0 = 0;
                 auto *activeGroups0 = reinterpret_cast<int *>(gap0Base + off0);
@@ -1242,14 +1478,27 @@ struct Engine::Impl {
                         stateAcc1 = reinterpret_cast<float *>(r.mid + stateTop1 - stateMS1Elems - stateAcc1Elems);
                     }
                     GPU(cudaSetDevice(r.device));
+                    if (shareHeads)
+                        GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
                     GPU(cudaMemcpyAsync(kvb1, l.tensors[1].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
                                         cudaMemcpyDeviceToDevice, r.stream));
-                    GPU(cudaMemcpyAsync(kvb3, l.tensors[3].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
-                                        cudaMemcpyDeviceToDevice, r.stream));
+                    if (!shareHeads)
+                        GPU(cudaMemcpyAsync(kvb3, l.tensors[3].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                            cudaMemcpyDeviceToDevice, r.stream));
                     GPU(cudaSetDevice(device));
                 }
                 GPU(cudaEventSynchronize(res.ready));
                 const int hNumActive = std::min(std::max(*hostActive, 0), maxGroups);
+                if (!hNumActive && shareHeads) {
+                    // Drain speculative uploads before the layer reuses the relay.
+                    for (int j = 1; j < 3; ++j) {
+                        auto &dst = *stripes.ranks[j];
+                        GPU(cudaSetDevice(dst.device));
+                        GPU(cudaEventRecord(dst.uploaded, dst.upload));
+                        GPU(cudaSetDevice(device));
+                        GPU(cudaStreamWaitEvent(s, dst.uploaded));
+                    }
+                }
                 if (hNumActive > 0) {
                     const int singleCap = nearPairKvb ? std::min(maxSeg0, singlePassMax1) : maxSeg0;
                     const bool singlePass = (hNumActive <= singleCap);
@@ -1264,33 +1513,25 @@ struct Engine::Impl {
                         peer.transientLimit = stateInOut1 ? stateOutGuardBytes : 0;
                         peer.partitions = 1;
                         const B *gate1 = localGate1 ? (r.mid + peerMidCap - gate1Elems) : gate;
-                        auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
-                        const size_t xqBytes = align256(size_t(n) * 8192);
-                        const size_t xsBytes = align256(size_t(n) * 64 * sizeof(float));
-                        const size_t att1Off = xqBytes + xsBytes;
-                        const size_t att1Bytes = size_t(n) * 16 * 256 * sizeof(B);
-                        const size_t oProjWork = att1Off + align256(size_t(l.tensors[0].out.n) * 8192) +
-                                                 align256(size_t(l.tensors[0].out.n) * 64 * sizeof(float));
-                        const bool bidirAttImma =
-                            nearMla && mm.imma && mm.transient && n >= 256 && mm.isImmaG128(l.tensors[0].out) &&
-                            att1Off + att1Bytes <= (33ul << 20) &&
-                            oProjWork <= mm.transientBytes() &&
-                            oProjWork <= size_t(r.mm.scratch - r.out) * sizeof(B) &&
-                            r.outBytes >= att1Off + att1Bytes + size_t(n) * Width * sizeof(float);
                         const bool localAtt1 = bidirAttImma || (att1Bytes <= (32ul << 20));
                         B *att1 = bidirAttImma ? reinterpret_cast<B *>(reinterpret_cast<Byte *>(r.out) + att1Off)
                                                : (localAtt1 ? r.out : att);
                         MatrixView mvKvb1{kvb1, nullptr, 8 * 448, 512};
                         MatrixView mvKvb3{kvb3, nullptr, 8 * 448, 512};
-                        auto local = mm;
+                        auto local = prefillMm;
                         local.partitions = 1;
+
+                        const int kvHeads = shareHeads ? 8 : 16;
+                        size_t cursor = 0;
+                        if (shareHeads)
+                            GPU(cudaStreamWaitEvent(res.side, res.ready));
 
                         // Alternate between two compact inputs when the tail of
                         // the existing workspace is large enough. The remote
                         // copy and the two attention kernels then overlap the
                         // next cold gather. No extra persistent allocation.
                         const size_t nextElems = size_t(segStep) * 4 * 576;
-                        const bool pipeline = !singlePass && c.cold && !stripes.coldPrefetched &&
+                        const bool pipeline = !stagedPrefix && !singlePass && c.cold && !stripes.coldPrefetched &&
                             off0 + size_t(segStep) * 4 * 16 * 448 + 2 * nextElems +
                                 (sparseBlocksBytes(n, segStep) + sizeof(B) - 1) / sizeof(B) <= gap0Elems;
                         B *staged = gap0Base + gap0Elems;
@@ -1301,7 +1542,7 @@ struct Engine::Impl {
                             const int segTokens = segCnt * 4;
                             const bool isFirst = (segStart == 0);
                             const bool isLast = (segStart + segCnt >= hNumActive);
-                            const size_t sKvElems = align128(size_t(segTokens) * 16 * 448);
+                            const size_t sKvElems = align128(size_t(segTokens) * kvHeads * 448);
                             const size_t sLatElems = align128(size_t(segTokens) * 512);
                             const size_t sPeElems = align128(size_t(segTokens) * 64);
                             const size_t sOrigElems = align128(size_t(segCnt) * 2);
@@ -1314,52 +1555,90 @@ struct Engine::Impl {
                             void *sparseWork0 = pipeline ? kvChunk0 + sKvElems : compactPe0 + sPeElems;
 
                             B *kvChunk1 = r.mid;
-                            B *compactLat1 = kvChunk1 + sKvElems;
+                            B *compactLat1 = shareHeads
+                                ? kvChunk1 + size_t(segStep) * 4 * 8 * 448 + slot * packetElems(segStep)
+                                : kvChunk1 + sKvElems;
                             B *compactPe1 = compactLat1 + sLatElems;
                             auto *segOrig1 = reinterpret_cast<int *>(compactPe1 + sPeElems);
                             void *sparseWork1 = static_cast<void *>(compactPe1 + sPeElems + sOrigElems);
 
-                            if (!isFirst)
-                                GPU(cudaStreamWaitEvent(s, r.ready));
-                            if (!pipeline || isFirst)
-                                launchGatherCompactKvPe(s, activeGroups0 + segStart, segCnt, length, c,
+                            if (shareHeads) {
+                                // Make each packet once, at a disjoint offset. The copies run
+                                // on independent streams while the previous tile is in flight.
+                                const size_t bytes = packetElems(segCnt) * sizeof(B);
+                                B *src = segBuf0 + size_t(segStep) * 4 * 8 * 448 + cursor;
+                                B *host = stripes.relay.output + cursor;
+                                compactLat0 = src;
+                                compactPe0 = src + sLatElems;
+                                B *orig = compactPe0 + sPeElems;
+                                sparseWork0 = orig + sOrigElems;
+                                launchGatherCompactKvPe(res.side, activeGroups0 + segStart, segCnt, length, c,
                                                         seq().highWater, compactLat0, compactPe0);
-                            else
-                                GPU(cudaStreamWaitEvent(s, res.finished));
-                            launchBuildSparseBlocksSeg(s, input, chosen, n, maxGroups, groupToCompact0, segStart,
-                                                       segCnt, sparseWork0);
-                            GPU(cudaEventRecord(stripes.signal, s));
-                            if (pipeline && !isLast) {
-                                int start = segStart + segCnt;
-                                int count = std::min(segStep, hNumActive - start);
-                                B *next = staged + (1 - slot) * nextElems;
-                                GPU(cudaStreamWaitEvent(res.side, stripes.signal));
-                                launchGatherCompactKvPe(res.side, activeGroups0 + start, count, length, c,
-                                                        seq().highWater, next, next + size_t(count) * 4 * 512);
-                                GPU(cudaEventRecord(res.finished, res.side));
-                            }
+                                GPU(cudaMemcpyAsync(orig, activeGroups0 + segStart, segCnt * sizeof(int),
+                                                    cudaMemcpyDeviceToDevice, res.side));
+                                launchBuildSparseBlocksSeg(res.side, input, chosen, n, maxGroups, groupToCompact0,
+                                                           segStart, segCnt, sparseWork0);
+                                GPU(cudaEventRecord(stripes.signal, res.side));
+                                GPU(cudaStreamWaitEvent(s, stripes.signal));
+                                GPU(cudaStreamWaitEvent(stripes.upload, stripes.signal));
+                                far.distribute(stripes, src, host, cursor, bytes, peerMidCap, n, sLatElems,
+                                               sLatElems + sPeElems, sLatElems + sPeElems + sOrigElems,
+                                               segCnt, isFirst, isLast);
+                                cursor += bytes / sizeof(B);
+                                GPU(cudaSetDevice(r.device));
+                                GPU(cudaStreamWaitEvent(r.upload, stripes.signal));
+                                if (segStart >= 2 * segStep)
+                                    GPU(cudaStreamWaitEvent(r.upload, r.ready));
+                                GPU(cudaMemcpyAsync(compactLat1, src, bytes, cudaMemcpyDeviceToDevice, r.upload));
+                                GPU(cudaEventRecord(r.uploaded, r.upload));
+                                // When staging i+2, wait for compute to release i's slot.
+                                GPU(cudaEventRecord(r.ready, r.stream));
+                                GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
+                            } else {
+                                if (!isFirst)
+                                    GPU(cudaStreamWaitEvent(s, r.ready));
+                                if (!pipeline || isFirst)
+                                    launchGatherCompactKvPe(s, activeGroups0 + segStart, segCnt, length, c,
+                                                            seq().highWater, compactLat0, compactPe0);
+                                else
+                                    GPU(cudaStreamWaitEvent(s, res.finished));
+                                launchBuildSparseBlocksSeg(s, input, chosen, n, maxGroups, groupToCompact0, segStart,
+                                                           segCnt, sparseWork0);
+                                GPU(cudaEventRecord(stripes.signal, s));
+                                if (pipeline && !isLast) {
+                                    int start = segStart + segCnt;
+                                    int count = std::min(segStep, hNumActive - start);
+                                    B *next = staged + (1 - slot) * nextElems;
+                                    GPU(cudaStreamWaitEvent(res.side, stripes.signal));
+                                    launchGatherCompactKvPe(res.side, activeGroups0 + start, count, length, c,
+                                                            seq().highWater, next, next + size_t(count) * 4 * 512);
+                                    GPU(cudaEventRecord(res.finished, res.side));
+                                }
 
-                            GPU(cudaSetDevice(r.device));
-                            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
-                            GPU(cudaMemcpyAsync(compactLat1, compactLat0, size_t(segTokens) * 512 * sizeof(B),
-                                                cudaMemcpyDeviceToDevice, r.stream));
-                            GPU(cudaMemcpyAsync(compactPe1, compactPe0, size_t(segTokens) * 64 * sizeof(B),
-                                                cudaMemcpyDeviceToDevice, r.stream));
-                            GPU(cudaMemcpyAsync(segOrig1, activeGroups0 + segStart, size_t(segCnt) * sizeof(int),
-                                                cudaMemcpyDeviceToDevice, r.stream));
-                            GPU(cudaMemcpyAsync(sparseWork1, sparseWork0, sSpBytes,
-                                                cudaMemcpyDeviceToDevice, r.stream));
-                            if (!isLast)
-                                GPU(cudaEventRecord(r.ready, r.stream)); // GPU 1 finished reading seg inputs from GPU 0.
-                            bool halfKv1 = peer.expandKvb(mvKvb1, compactLat1, segTokens, kvChunk1, 16 * 448, false,
+                                GPU(cudaSetDevice(r.device));
+                                GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                                GPU(cudaMemcpyAsync(compactLat1, compactLat0, size_t(segTokens) * 512 * sizeof(B),
+                                                    cudaMemcpyDeviceToDevice, r.stream));
+                                GPU(cudaMemcpyAsync(compactPe1, compactPe0, size_t(segTokens) * 64 * sizeof(B),
+                                                    cudaMemcpyDeviceToDevice, r.stream));
+                                GPU(cudaMemcpyAsync(segOrig1, activeGroups0 + segStart, size_t(segCnt) * sizeof(int),
+                                                    cudaMemcpyDeviceToDevice, r.stream));
+                                GPU(cudaMemcpyAsync(sparseWork1, sparseWork0, sSpBytes,
+                                                    cudaMemcpyDeviceToDevice, r.stream));
+                                if (!isLast)
+                                    GPU(cudaEventRecord(r.ready, r.stream)); // GPU 1 finished reading seg inputs from GPU 0.
+                            }
+                            bool halfKv1 = peer.expandKvb(mvKvb1, compactLat1, segTokens, kvChunk1, kvHeads * 448, false,
                                                           true);
-                            peer.expandKvb(mvKvb3, compactLat1, segTokens, kvChunk1 + 8 * 448, 16 * 448, true, halfKv1);
+                            if (!shareHeads)
+                                peer.expandKvb(mvKvb3, compactLat1, segTokens, kvChunk1 + 8 * 448, 16 * 448, true, halfKv1);
                             if (isLast && bidirAttImma)
                                 GPU(cudaEventRecord(r.ready, r.stream));
-                            launchGlobalFlashSeg(r.stream, input, q, gate1, a.sink, n, att1, kvChunk1, compactPe1,
-                                                 8, true, segCnt, segTokens, segOrig1, sparseWork1,
+                            launchGlobalFlashSeg(r.stream, input, peerQuery ? peerQuery : q, gate1, a.sink, n,
+                                                 att1, kvChunk1, compactPe1, 8, true, segCnt, segTokens,
+                                                 segOrig1, sparseWork1,
                                                  singlePass ? nullptr : stateAcc1, singlePass ? nullptr : stateMS1,
-                                                 isFirst, isLast, localGate1, localAtt1, halfKv1);
+                                                 isFirst, isLast, localGate1, localAtt1, halfKv1, peerQuery != nullptr, kvHeads);
                             if (isLast && !bidirAttImma) {
                                 if (localAtt1)
                                     scatterGlobalAtt<<<(n * 16 * 32 + 255) / 256, 256, 0, r.stream>>>(att1, att, n);
@@ -1368,15 +1647,16 @@ struct Engine::Impl {
 
                             GPU(cudaSetDevice(device));
                             bool halfKv0 = local.expandKvb(l.tensors[0].kvb, compactLat0, segTokens, kvChunk0,
-                                                           16 * 448, false, true);
-                            local.expandKvb(l.tensors[2].kvb, compactLat0, segTokens, kvChunk0 + 8 * 448,
-                                            16 * 448, true, halfKv0);
+                                                           kvHeads * 448, false, true);
+                            if (!shareHeads)
+                                local.expandKvb(l.tensors[2].kvb, compactLat0, segTokens, kvChunk0 + 8 * 448,
+                                                16 * 448, true, halfKv0);
                             if (isLast && bidirAttImma)
                                 GPU(cudaEventRecord(res.ready, s));
                             launchGlobalFlashSeg(s, input, q, gate, a.sink, n, att, kvChunk0, compactPe0,
                                                  0, true, segCnt, segTokens, activeGroups0 + segStart, sparseWork0,
                                                  singlePass ? nullptr : stateAcc0a, singlePass ? nullptr : stateMS0a,
-                                                 isFirst, isLast, false, false, halfKv0);
+                                                 isFirst, isLast, false, false, halfKv0, false, kvHeads);
                         }
 
                         if (bidirAttImma) {
@@ -1385,12 +1665,25 @@ struct Engine::Impl {
                             auto *xq1 = reinterpret_cast<int8_t *>(r.out);
                             auto *xs1 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(r.out) + xqBytes);
                             GPU(cudaStreamWaitEvent(s, r.ready));
-                            quantizeGlobalAttHalf<0><<<(n * 32 + 15) / 16, 256, 0, s>>>(att, n, xq0, xs0, xq1, xs1);
+                            if (shareHeads) {
+                                quantizeGlobalAttHalf<0, true><<<n, 256, 0, s>>>(att, n, xq0, xs0, xq1, xs1);
+                                GPU(cudaStreamWaitEvent(s, stripes.ranks[1]->ready));
+                                mergeMlaHeads<<<(n * 132 + 255) / 256, 256, 0, s>>>(
+                                    reinterpret_cast<int8_t *>(stripes.relay.input), n, 2, xq0, xs0, xq1, xs1);
+                            } else {
+                                quantizeGlobalAttHalf<0><<<(n * 32 + 15) / 16, 256, 0, s>>>(att, n, xq0, xs0, xq1, xs1);
+                            }
                             GPU(cudaEventRecord(stripes.signal, s));
                             GPU(cudaSetDevice(r.device));
                             GPU(cudaStreamWaitEvent(r.stream, res.ready));
-                            quantizeGlobalAttHalf<1><<<(n * 32 + 15) / 16, 256, 0, r.stream>>>(att1, n, xq0, xs0, xq1,
-                                                                                               xs1);
+                            if (shareHeads) {
+                                quantizeGlobalAttHalf<1, true><<<n, 256, 0, r.stream>>>(att1, n, xq0, xs0, xq1, xs1);
+                                GPU(cudaStreamWaitEvent(r.stream, stripes.ranks[2]->ready));
+                                mergeMlaHeads<<<(n * 132 + 255) / 256, 256, 0, r.stream>>>(
+                                    reinterpret_cast<int8_t *>(stripes.relay.input + far.params), n, 3, xq0, xs0, xq1, xs1);
+                            } else {
+                                quantizeGlobalAttHalf<1><<<(n * 32 + 15) / 16, 256, 0, r.stream>>>(att1, n, xq0, xs0, xq1, xs1);
+                            }
                             GPU(cudaEventRecord(r.ready, r.stream));
                             GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
                             peer.transientLimit = 0;

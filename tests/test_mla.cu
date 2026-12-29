@@ -52,6 +52,46 @@ void checkValueStripes(int parts, int n, const float *partials, const Placement 
         require(std::equal(ref.ptr, ref.ptr + total, copies.ptr + j * total), "TP MLA stripe mismatch");
 }
 
+// A peer keeps heads 8..15 and 24..31 packed across sparse segments.
+// Check the split RoPE and the coordinator's wrapped KV stores bit for bit.
+void checkSegmentedQueries() {
+    constexpr int n = 35, pitch = 32 * 256, offset = 8191, hot = 64;
+    Buffer<B> q(n * pitch), root(n * pitch), peer(n * pitch / 2), k(n * 512), kva(n * 576);
+    Buffer<B> kv(hot * 512), kv0(hot * 512), pe((offset + n) * 64), pe0((offset + n) * 64);
+    Buffer<int> base(1);
+    base[0] = offset;
+    std::mt19937 rng(444);
+    auto value = [&] { return encodeB((int(rng() % 511) - 255) / 27.f); };
+    auto split = [&](int i) -> B & {
+        int h = (i / 256) % 32;
+        return (h & 8) ? peer[(i / pitch * 16 + h % 8 + h / 16 * 8) * 256 + i % 256] : root[i];
+    };
+    for (int i = 0; i < n * pitch; ++i)
+        split(i) = q[i] = value();
+    std::generate_n(k.ptr, n * 512, value);
+    std::generate_n(kva.ptr, n * 576, value);
+    Cache a{}, z{};
+    a.hot = z.hot = hot;
+    a.capacity = z.capacity = offset + n;
+    a.units = z.units = LatentBF16;
+    a.kv = kv.ptr;
+    z.kv = kv0.ptr;
+    a.pe = pe.ptr;
+    z.pe = pe0.ptr;
+    packLatentFast<><<<n, 256>>>(a, k.ptr, kva.ptr, q.ptr, base.ptr);
+    packLatentFast<0><<<n, 256>>>(z, k.ptr, kva.ptr, root.ptr, base.ptr);
+    packLatentFast<8><<<n, 256>>>({}, nullptr, nullptr, peer.ptr, base.ptr);
+    GPU(cudaDeviceSynchronize());
+    for (int i = 0; i < n * pitch; ++i)
+        require(split(i) == q[i], "Segmented query changed");
+    for (int i = 0; i < n * 512; ++i) {
+        int j = (offset * 512 + i) % (hot * 512);
+        require(kv[j] == kv0[j], "Segmented latent changed");
+    }
+    require(std::equal(pe.ptr + offset * 64, pe.ptr + (offset + n) * 64, pe0.ptr + offset * 64),
+            "Segmented rotary key changed");
+}
+
 // Compare the fused MMA and split-KV paths against independent full-softmax
 // attention on a discontiguous batch straddling the sparse-selection boundary.
 void checkMla(bool fp8) {
@@ -192,6 +232,7 @@ void checkMla(bool fp8) {
 } // namespace
 
 void testMla() {
+    checkSegmentedQueries();
     checkMla(false);
     checkMla(true);
     int device;

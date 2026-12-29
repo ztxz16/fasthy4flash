@@ -160,6 +160,39 @@ void checkPairs(Stripes &tp, cudaStream_t stream, int rows, int columns) {
 }
 // Group 2 straddles the cold/ring boundary. Rewind by one token,
 // then gather out of order, including an incomplete final group.
+// The final projection consumes G128 activations. Splitting 16 heads into
+// two groups of eight must preserve every byte and the group-major scales.
+void checkMlaStripes(cudaStream_t stream) {
+    constexpr int n = 67, width = 8192;
+    Buffer<B> input(n * width), local(n * 4096), stripe(n * 2048);
+    Buffer<int8_t> ref(n * width), tmp(n * width), packet(n * 2112), a(n * width), b(n * width);
+    Buffer<float> refS(n * 64), tmpS(n * 64), sa(n * 64), sb(n * 64);
+    std::mt19937 gen(19);
+    for (int i = 0; i < n * width; ++i)
+        input[i] = encodeB(i / 128 % 13 == 0 ? 0.f : (int(gen() % 8193) - 4096) * 0.003f);
+    for (int row = 0; row < n; ++row)
+        for (int part : {0, 1})
+            std::copy_n(input.ptr + row * width + (2 * part + 1) * 2048, 2048,
+                        local.ptr + row * 4096 + part * 2048);
+    quantizeGlobalAttHalf<0><<<n * 2, 256, 0, stream>>>(input.ptr, n, ref.ptr, refS.ptr, tmp.ptr, tmpS.ptr);
+    quantizeGlobalAttHalf<1><<<n * 2, 256, 0, stream>>>(local.ptr, n, ref.ptr, refS.ptr, tmp.ptr, tmpS.ptr);
+    quantizeGlobalAttHalf<0, true><<<n, 256, 0, stream>>>(input.ptr, n, a.ptr, sa.ptr, b.ptr, sb.ptr);
+    quantizeGlobalAttHalf<1, true><<<n, 256, 0, stream>>>(local.ptr, n, a.ptr, sa.ptr, b.ptr, sb.ptr);
+    for (int part : {2, 3}) {
+        GPU(cudaMemcpy2DAsync(stripe.ptr, 2048 * sizeof(B), input.ptr + part * 2048, width * sizeof(B),
+                              2048 * sizeof(B), n, cudaMemcpyDeviceToDevice, stream));
+        auto scales = reinterpret_cast<float *>(packet.ptr + n * 2048);
+        quantizeGlobalAttHalf<2, true><<<n, 256, 0, stream>>>(stripe.ptr, n, packet.ptr, scales, nullptr, nullptr);
+        mergeMlaHeads<<<(n * 132 + 255) / 256, 256, 0, stream>>>(packet.ptr, n, part, a.ptr, sa.ptr, b.ptr, sb.ptr);
+    }
+    GPU(cudaStreamSynchronize(stream));
+    for (int i = 0; i < n * width; ++i)
+        require(a[i] == ref[i] && b[i] == ref[i], "MLA head byte mismatch");
+    for (int i = 0; i < n * 64; ++i)
+        require(sa[i] == refS[i] && sb[i] == refS[i], "MLA group scale mismatch");
+}
+
+
 void checkCompactKv(cudaStream_t stream) {
     constexpr int hot = 7, high = 18, length = 17;
     constexpr int order[] = {4, 0, 2, 3};
@@ -357,6 +390,7 @@ int main() {
         checkPairs(tp, stream, 255, Width);
         tp.imma = false;
         checkQuantizedRelay(stream);
+        checkMlaStripes(stream);
         checkCompactKv(stream);
         checkRoutes(stream);
         checkOutput(tp, stream);

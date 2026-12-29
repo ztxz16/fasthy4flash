@@ -211,26 +211,27 @@ __global__ void compactActiveGroups(int maxGroups, int *groupToCompact, int *act
 
 __global__ void gatherCompactKvPe(const int *segOrigGroups, int segCnt, int length,
                                   Cache cache, int high, B *compactLatent, B *compactPe) {
-    const int gIdx = blockIdx.x;
-    if (gIdx >= segCnt)
-        return;
-    const int origG = segOrigGroups[gIdx];
-    const int tid = threadIdx.x;
-    // 256 threads copy 4 tokens x 512 BF16 (64 Vec each) = 256 Vec of latent in 1 coalesced step.
-    const int tokOff = tid / 64;
-    const int vecIdx = tid & 63;
-    const int origPos = min(origG * 4 + tokOff, length - 1);
-    const int dstTok = gIdx * 4 + tokOff;
-    *reinterpret_cast<Vec *>(compactLatent + size_t(dstTok) * 512 + vecIdx * 8) =
-        vec(cache.read(origPos, 32, high) + vecIdx * 8);
-    // First 32 threads copy 4 tokens x 64 BF16 (8 Vec each) = 32 Vec of PE.
-    if (tid < 32) {
-        const int peTokOff = tid / 8;
-        const int peVec = tid & 7;
-        const int peOrigPos = min(origG * 4 + peTokOff, length - 1);
-        const int peDstTok = gIdx * 4 + peTokOff;
-        *reinterpret_cast<Vec *>(compactPe + size_t(peDstTok) * 64 + peVec * 8) =
-            vec(cache.pe + size_t(peOrigPos) * 64 + peVec * 8);
+    // Share SMs with the projection on the compute stream. A grid covering
+    // every cold page at once otherwise queues the GEMM behind PCIe reads.
+    for (int gIdx = blockIdx.x; gIdx < segCnt; gIdx += gridDim.x) {
+        const int origG = segOrigGroups[gIdx];
+        const int tid = threadIdx.x;
+        // 256 threads copy 4 tokens x 512 BF16 (64 Vec each) = 256 Vec of latent in 1 coalesced step.
+        const int tokOff = tid / 64;
+        const int vecIdx = tid & 63;
+        const int origPos = min(origG * 4 + tokOff, length - 1);
+        const int dstTok = gIdx * 4 + tokOff;
+        *reinterpret_cast<Vec *>(compactLatent + size_t(dstTok) * 512 + vecIdx * 8) =
+            vec(cache.read(origPos, 32, high) + vecIdx * 8);
+        // First 32 threads copy 4 tokens x 64 BF16 (8 Vec each) = 32 Vec of PE.
+        if (tid < 32) {
+            const int peTokOff = tid / 8;
+            const int peVec = tid & 7;
+            const int peOrigPos = min(origG * 4 + peTokOff, length - 1);
+            const int peDstTok = gIdx * 4 + peTokOff;
+            *reinterpret_cast<Vec *>(compactPe + size_t(peDstTok) * 64 + peVec * 8) =
+                vec(cache.pe + size_t(peOrigPos) * 64 + peVec * 8);
+        }
     }
 }
 
@@ -1145,7 +1146,7 @@ flashSparseBr32Seg(const int *base, const B *q, const B *gate, const float *sink
                    B *output, const B *kvChunk, const B *peChunk, int kvHeads, int headOffset,
                    bool interleave8, const int *blockCount, const uint16_t *blockGroups,
                    const uint32_t *blockMask, int segCnt, int segTokens, const int *segOrigGroups,
-                   float *stateAcc, float2 *stateMS, bool isFirst, bool isLast) {
+                   float *stateAcc, float2 *stateMS, bool isFirst, bool isLast, bool localQuery) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int Br = 32, Bc = 64;
     constexpr float KVBaseShift = DirectHalfKV ? 1.f : 64.f;
@@ -1212,7 +1213,8 @@ flashSparseBr32Seg(const int *base, const B *q, const B *gate, const float *sink
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int r = warpId * 4 + i, qRow = min(first + r, n - 1);
-            Vec v = vec(q + (size_t(qRow) * QHeads + qHead) * 256 + lane * 8);
+            size_t rowHead = localQuery ? size_t(qRow) * Heads + localHead : size_t(qRow) * QHeads + qHead;
+            Vec v = vec(q + rowHead * 256 + lane * 8);
             float peak = 0.f;
 #pragma unroll
             for (int k = 0; k < 8; ++k)
@@ -1363,6 +1365,10 @@ flashSparseBr32Seg(const int *base, const B *q, const B *gate, const float *sink
                                                   fmaxf(sm.smMax[r0][2], sm.smMax[r0][3])));
             float newMax1 = fmaxf(prevMax1, fmaxf(fmaxf(sm.smMax[r1][0], sm.smMax[r1][1]),
                                                   fmaxf(sm.smMax[r1][2], sm.smMax[r1][3])));
+            auto value = [&](int row) {
+                return vec(kvChunk + (size_t(sm.sKeyPos[row]) * kvHeads + localHead) * 448 + 192 + vVec * 8);
+            };
+            Vec v0 = value(vRow0), v1 = value(vRow0 + 8);
             float alpha0 = exp2f(prevMax0 - newMax0), alpha1 = exp2f(prevMax1 - newMax1);
             float tSum0 = 0.f, tSum1 = 0.f;
 #pragma unroll
@@ -1398,12 +1404,16 @@ flashSparseBr32Seg(const int *base, const B *q, const B *gate, const float *sink
             prevMax0 = newMax0;
             prevMax1 = newMax1;
 
+#pragma unroll
             for (int vh = 0; vh < 4; ++vh) {
                 int kBase = vh * 16;
                 if (kBase >= tileValid)
                     break;
-                Vec rv0 = vec(kvChunk + (size_t(sm.sKeyPos[kBase + vRow0]) * kvHeads + localHead) * 448 + 192 + vVec * 8);
-                Vec rv1 = vec(kvChunk + (size_t(sm.sKeyPos[kBase + vRow0 + 8]) * kvHeads + localHead) * 448 + 192 + vVec * 8);
+                Vec rv0 = v0, rv1 = v1;
+                if (vh < 3) {
+                    v0 = value(kBase + 16 + vRow0);
+                    v1 = value(kBase + 24 + vRow0);
+                }
                 if constexpr (DirectHalfKV) {
                     *reinterpret_cast<Vec *>(sm.sKV.v[vRow0] + (vVec ^ (vRow0 & 7)) * 8) = rv0;
                     *reinterpret_cast<Vec *>(sm.sKV.v[vRow0 + 8] + (vVec ^ ((vRow0 + 8) & 7)) * 8) = rv1;
@@ -1523,13 +1533,13 @@ inline void launchFlashSparseBr32Seg(cudaStream_t stream, const int *base, const
                                      const int *blockCount, const uint16_t *blockGroups,
                                      const uint32_t *blockMask, int segCnt, int segTokens,
                                      const int *segOrigGroups, float *stateAcc, float2 *stateMS,
-                                     bool isFirst, bool isLast) {
+                                     bool isFirst, bool isLast, bool localQuery = false) {
     constexpr auto k = flashSparseBr32Seg<Heads, QHeads, OutHeads, GateHeads, DirectHalfKV>;
     configureKernel<k, cudaFuncAttributePreferredSharedMemoryCarveout, 100>();
-    k<<<dim3((n + 31) / 32, Heads), 256, FaSmem32Bytes, stream>>>(
+    k<<<dim3((n + 31) / 32, kvHeads), 256, FaSmem32Bytes, stream>>>(
         base, q, gate, sinks, n, output, kvChunk, peChunk, kvHeads, headOffset, interleave8,
         blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
-        isFirst, isLast);
+        isFirst, isLast, localQuery);
 }
 
 } // namespace fa75

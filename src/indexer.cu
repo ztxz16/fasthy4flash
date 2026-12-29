@@ -13,6 +13,22 @@ void selectSharedIndex(cudaStream_t stream, const int *base, int n, int past, in
     launchSelect(stream, probes, base, scores, groups, anchors, nullptr, nullptr, 0, block);
     expandIndexAnchors<<<n, 256, 0, stream>>>(base, block, anchors, chosen);
 }
+void selectTiledIndex(cudaStream_t stream, const int *base, int n, int past, int offset,
+                      const B *queries, const B *weights, const B *keys, float *scores, int groups,
+                      B *scratch, int *chosen, int scoreRows) {
+    auto scaled = reinterpret_cast<float *>(scratch + size_t(n) * 2048);
+    packIndexQueries<<<n, 256, 0, stream>>>(queries, weights, scratch, scaled);
+    for (int first = 0; first < n; first += scoreRows) {
+        int rows = std::min(scoreRows, n - first);
+        int last = past + offset + first + rows - 1;
+        if (last < 2048)
+            continue;
+        dim3 grid((last / 4 + 63) / 64, (rows + 31) / 32);
+        indexMmaSm75<<<grid, 128, 0, stream>>>(base, scratch + size_t(first) * 2048, weights + first * 16,
+                                                keys, scores, rows, groups, offset + first, scaled + first * 16);
+        launchSelect(stream, rows, base, scores, groups, chosen + first * 512, nullptr, nullptr, offset + first);
+    }
+}
 void selectIndex(cudaStream_t stream, Cache c, const int *base, int n, int past, bool fast, const B *queries,
                  const B *weights, float *scores, int groups, B *scratch, int *chosen, int scoreRows) {
     int device = 0;
@@ -23,18 +39,8 @@ void selectIndex(cudaStream_t stream, Cache c, const int *base, int n, int past,
         // Only enabled for non-batched SM75 prefill. Keep the same 32-row
         // MMA tiles, score precision and stable top-k order as the full pass.
         require(fast && !c.rows && scoreRows >= 32, "Invalid MLA score tile");
-        auto scaled = reinterpret_cast<float *>(scratch + size_t(n) * 2048);
-        packIndexQueries<<<n, 256, 0, stream>>>(queries, weights, scratch, scaled);
-        for (int first = 0; first < n; first += scoreRows) {
-            int rows = std::min(scoreRows, n - first);
-            int last = past + first + rows - 1;
-            if (last < 2048)
-                continue;
-            dim3 grid((last / 4 + 63) / 64, (rows + 31) / 32);
-            indexMmaSm75<<<grid, 128, 0, stream>>>(base, scratch + size_t(first) * 2048, weights + first * 16,
-                                                    c.groups, scores, rows, groups, first, scaled + first * 16);
-            launchSelect(stream, rows, base, scores, groups, chosen + first * 512, nullptr, nullptr, first);
-        }
+        selectTiledIndex(stream, base, n, past, 0, queries, weights, c.groups, scores, groups, scratch, chosen,
+                         scoreRows);
         return;
     }
     GroupList *lists = nullptr;

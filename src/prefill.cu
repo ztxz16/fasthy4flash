@@ -108,8 +108,8 @@ void launchCollectActiveGroups(cudaStream_t stream, const int *base, const int *
 void launchGatherCompactKvPe(cudaStream_t stream, const int *segOrigGroups, int segCnt, int length,
                              Cache cache, int high, B *compactLatent, B *compactPe) {
     if (segCnt > 0)
-        fa75::gatherCompactKvPe<<<segCnt, 256, 0, stream>>>(segOrigGroups, segCnt, length, cache, high, compactLatent,
-                                                            compactPe);
+        fa75::gatherCompactKvPe<<<std::min(segCnt, 96), 256, 0, stream>>>(
+            segOrigGroups, segCnt, length, cache, high, compactLatent, compactPe);
 }
 void launchBuildSparseBlocksSeg(cudaStream_t stream, const int *base, const int *chosen, int n,
                                 int maxGroups, const int *groupToCompact, int segStart, int segCnt,
@@ -126,33 +126,38 @@ void launchGlobalFlashSeg(cudaStream_t stream, const int *base, const B *q, cons
                           int headOffset, bool interleave8, int segCnt, int segTokens,
                           const int *segOrigGroups, const void *sparseWork,
                           float *stateAcc, float2 *stateMS, bool isFirst, bool isLast,
-                          bool localGate, bool localOut, bool halfKv) {
+                          bool localGate, bool localOut, bool halfKv, bool localQuery, int kvHeads) {
     int *blockCount = nullptr;
     uint16_t *blockGroups = nullptr;
     uint32_t *blockMask = nullptr;
     fa75::sparseWorkPtrs(const_cast<void *>(sparseWork), n, segCnt, blockCount, blockGroups, blockMask);
     auto dispatch = [&](auto halfTag) {
         constexpr bool Half = decltype(halfTag)::value;
-        if (localGate && localOut)
-            fa75::launchFlashSparseBr32Seg<16, 32, 16, 16, Half>(
-                stream, base, q, gate, sink, n, att, kvChunk, peChunk, 16, headOffset, interleave8,
+        if (kvHeads == 8 && !interleave8)
+            fa75::launchFlashSparseBr32Seg<8, 8, 8, 8, Half>(
+                stream, base, q, gate, sink, n, att, kvChunk, peChunk, 8, headOffset, false,
                 blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
-                isFirst, isLast);
+                isFirst, isLast, true);
+        else if (localGate && localOut)
+            fa75::launchFlashSparseBr32Seg<16, 32, 16, 16, Half>(
+                stream, base, q, gate, sink, n, att, kvChunk, peChunk, kvHeads, headOffset, interleave8,
+                blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
+                isFirst, isLast, localQuery);
         else if (localGate)
             fa75::launchFlashSparseBr32Seg<16, 32, 32, 16, Half>(
-                stream, base, q, gate, sink, n, att, kvChunk, peChunk, 16, headOffset, interleave8,
+                stream, base, q, gate, sink, n, att, kvChunk, peChunk, kvHeads, headOffset, interleave8,
                 blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
-                isFirst, isLast);
+                isFirst, isLast, localQuery);
         else if (localOut)
             fa75::launchFlashSparseBr32Seg<16, 32, 16, 32, Half>(
-                stream, base, q, gate, sink, n, att, kvChunk, peChunk, 16, headOffset, interleave8,
+                stream, base, q, gate, sink, n, att, kvChunk, peChunk, kvHeads, headOffset, interleave8,
                 blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
-                isFirst, isLast);
+                isFirst, isLast, localQuery);
         else
             fa75::launchFlashSparseBr32Seg<16, 32, 32, 32, Half>(
-                stream, base, q, gate, sink, n, att, kvChunk, peChunk, 16, headOffset, interleave8,
+                stream, base, q, gate, sink, n, att, kvChunk, peChunk, kvHeads, headOffset, interleave8,
                 blockCount, blockGroups, blockMask, segCnt, segTokens, segOrigGroups, stateAcc, stateMS,
-                isFirst, isLast);
+                isFirst, isLast, localQuery);
     };
     if (halfKv)
         dispatch(std::true_type{});

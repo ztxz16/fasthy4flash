@@ -388,22 +388,28 @@ __global__ void packCompactTasks(const Task *tasks, CompactTask *dst, int n) {
 }
 // Quantize 16 local Global MLA heads directly into G128 (xq, xs) on BOTH local and peer GPU.
 // Rank 0 reads heads 0..7, 16..23 from 32-head att; Rank 1 reads heads 0..15 from 16-head att1
-// and maps them to global heads 8..15, 24..31. Bit-exact with scatterGlobalAtt + quantizeActG128.
-template <int Rank>
+// and maps them to global heads 8..15, 24..31. Stripe mode takes only the
+// first eight heads. Rank 2 represents either remote sender: it returns a
+// compact panel of 16 G128 groups with the same FP32 scales as the local path.
+template <int Rank, bool Stripe = false>
 __global__ void quantizeGlobalAttHalf(const B *__restrict__ src, int n,
                                       int8_t *__restrict__ dstQ0, float *__restrict__ dstS0,
                                       int8_t *__restrict__ dstQ1, float *__restrict__ dstS1) {
+    static_assert(Rank < 2 || (Rank == 2 && Stripe));
+    constexpr int groups = Stripe ? 16 : 32;
     const int halfWarp = (blockIdx.x * blockDim.x + threadIdx.x) / 16;
     const int hLane = threadIdx.x & 15;
-    if (halfWarp >= n * 32)
+    if (halfWarp >= n * groups)
         return;
-    const int row = halfWarp / 32;
-    const int lg = halfWarp % 32;
+    const int row = halfWarp / groups;
+    const int lg = halfWarp % groups;
     const int half = lg >> 4;
     const int inHalf = lg & 15;
     const int g = (half * 2 + Rank) * 16 + inHalf;
     size_t srcOff = (Rank == 0) ? (size_t(row) * 8192 + size_t(g) * 128 + hLane * 8)
                                 : (size_t(row) * 4096 + size_t(lg) * 128 + hLane * 8);
+    if constexpr (Rank == 2)
+        srcOff = size_t(halfWarp) * 128 + hLane * 8;
     Vec a = vec(src + srcOff);
     float v[8], peak = 0.f;
 #pragma unroll
@@ -415,6 +421,12 @@ __global__ void quantizeGlobalAttHalf(const B *__restrict__ src, int n,
     float invS = peak > 0.f ? (127.f / peak) : 0.f;
     float outS = peak > 0.f ? (peak * (1.f / 127.f)) : 0.f;
     uint2 q{packS8x4Comm(v[0], v[1], v[2], v[3], invS), packS8x4Comm(v[4], v[5], v[6], v[7], invS)};
+    if constexpr (Rank == 2) {
+        *reinterpret_cast<uint2 *>(dstQ0 + srcOff) = q;
+        if (!hLane)
+            dstS0[size_t(lg) * n + row] = outS;
+        return;
+    }
     size_t dstOff = size_t(row) * 8192 + size_t(g) * 128 + hLane * 8;
     *reinterpret_cast<uint2 *>(dstQ0 + dstOff) = q;
     *reinterpret_cast<uint2 *>(dstQ1 + dstOff) = q;
@@ -423,6 +435,22 @@ __global__ void quantizeGlobalAttHalf(const B *__restrict__ src, int n,
         dstS1[size_t(g) * n + row] = outS;
     }
 }
+__global__ void mergeMlaHeads(const int8_t *buf, int n, int part, int8_t *q0, float *s0,
+                              int8_t *q1, float *s1) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n * 128) {
+        int dest = (i >> 7) * 512 + part * 128 + (i & 127);
+        uint4 v = reinterpret_cast<const uint4 *>(buf)[i];
+        reinterpret_cast<uint4 *>(q0)[dest] = v;
+        reinterpret_cast<uint4 *>(q1)[dest] = v;
+    } else if (i < n * 132) {
+        int off = i - n * 128;
+        uint4 v = reinterpret_cast<const uint4 *>(buf + n * 2048)[off];
+        reinterpret_cast<uint4 *>(s0)[part * n * 4 + off] = v;
+        reinterpret_cast<uint4 *>(s1)[part * n * 4 + off] = v;
+    }
+}
+
 void partialOutput(Matmul mm, MatrixView w, const B *input, int pitch, int rows, float *result);
 __global__ void windowDot(MatrixView w, const B *input, float *result) {
     int row = blockIdx.x * 8 + threadIdx.x / 32;
