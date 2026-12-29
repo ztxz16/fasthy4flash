@@ -9,6 +9,7 @@
 using namespace hy;
 int main() {
     Options opt;
+    require(opt.mlaQueryBlock == 1, "MLA index sharing must be opt-in");
     require(useImmaPrefill(opt, Format::Int4, true), "Missing SM75 INT4 default");
     for (auto format : {Format::BF16, Format::GGUF, Format::NVFP4})
         require(!useImmaPrefill(opt, format, true), "Unexpected IMMA default");

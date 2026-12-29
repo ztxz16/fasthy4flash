@@ -34,6 +34,51 @@ void checkLongSelection() {
         }
     }
 }
+void checkIndexAnchors() {
+    if (!turingAttention(0))
+        return;
+    // Unaligned start, two complete anchor blocks and a partial one.
+    constexpr int n = 523, stride = 1249;
+    Buffer<int> base(1), chosen(n * 512), anchors(n * 512);
+    Buffer<B> q(n * 2048), keys(stride * 128), weights(n * 16), packed(n * 2048);
+    Buffer<float> scores(n * stride), original(n * stride), scaled(n * 16);
+    base[0] = 4163;
+    std::mt19937 gen(197);
+    for (auto buf : {std::make_pair(q.ptr, n * 2048), std::make_pair(keys.ptr, stride * 128),
+                     std::make_pair(weights.ptr, n * 16)})
+        for (int i = 0; i < buf.second; ++i)
+            buf.first[i] = encodeB((int(gen() % 2047) - 1023) / 333.f);
+    indexMmaSm75<<<dim3((stride + 63) / 64, (n + 31) / 32), 128>>>(
+        base.ptr, q.ptr, weights.ptr, keys.ptr, original.ptr, n, stride);
+    GPU(cudaDeviceSynchronize());
+    for (int step : {1, 32, 64, 128, 256}) {
+        int probes = (n + step - 1) / step;
+        packIndexQueries<<<probes, 256>>>(q.ptr, weights.ptr, packed.ptr, scaled.ptr, step);
+        indexMmaSm75<<<dim3((stride + 63) / 64, (probes + 31) / 32), 128>>>(
+            base.ptr, packed.ptr, weights.ptr, keys.ptr, scores.ptr, probes, stride, 0, scaled.ptr, step);
+        launchSelect(nullptr, probes, base.ptr, scores.ptr, stride, anchors.ptr, nullptr, nullptr, 0, step);
+        expandIndexAnchors<<<n, 256>>>(base.ptr, step, anchors.ptr, chosen.ptr);
+        GPU(cudaDeviceSynchronize());
+        for (int a = 0; a < probes; ++a) {
+            int first = a * step, group = (base[0] + first) / 4;
+            auto p = original.ptr + first * stride;
+            require(std::equal(p, p + group, scores.ptr + a * stride), "Packed index score mismatch");
+            std::vector<int> order(group);
+            for (int j = 0; j < group; ++j)
+                order[j] = j;
+            std::partial_sort(order.begin(), order.begin() + 511, order.end(), [&](int i, int j) {
+                return p[i] == p[j] ? i < j : p[i] > p[j];
+            });
+            for (int r = first; r < std::min(first + step, n); ++r) {
+                int own = (base[0] + r) / 4, keep = 511 - (own - group);
+                auto dst = chosen.ptr + r * 512;
+                require(std::equal(order.begin(), order.begin() + keep, dst), "Anchor ranking mismatch");
+                for (int j = keep; j < 512; ++j)
+                    require(dst[j] == own + j - 511, "Anchor local history mismatch");
+            }
+        }
+    }
+}
 void checkGroups() {
     // Cross the selection boundary, including incomplete key tiles.
     constexpr int n = 61, columns = 527;
@@ -143,6 +188,7 @@ void checkIndexFilter() {
 
 void testIndex() {
     checkLongSelection();
+    checkIndexAnchors();
     checkGroups();
     checkIndexFilter();
 }

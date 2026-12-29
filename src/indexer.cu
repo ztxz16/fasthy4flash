@@ -2,6 +2,17 @@
 #include "indexer.cuh"
 
 namespace hy {
+void selectSharedIndex(cudaStream_t stream, const int *base, int n, int past, int block, const B *q,
+                       const B *weights, const B *keys, float *scores, int groups, B *scratch, int *chosen) {
+    int probes = (n + block - 1) / block;
+    auto scaled = reinterpret_cast<float *>(scratch + size_t(probes) * 2048);
+    auto anchors = reinterpret_cast<int *>(scaled + probes * 16);
+    packIndexQueries<<<probes, 256, 0, stream>>>(q, weights, scratch, scaled, block);
+    dim3 grid(((past + n - 1) / 4 + 63) / 64, (probes + 31) / 32);
+    indexMmaSm75<<<grid, 128, 0, stream>>>(base, scratch, weights, keys, scores, probes, groups, 0, scaled, block);
+    launchSelect(stream, probes, base, scores, groups, anchors, nullptr, nullptr, 0, block);
+    expandIndexAnchors<<<n, 256, 0, stream>>>(base, block, anchors, chosen);
+}
 void selectIndex(cudaStream_t stream, Cache c, const int *base, int n, int past, bool fast, const B *queries,
                  const B *weights, float *scores, int groups, B *scratch, int *chosen, int scoreRows) {
     int device = 0;

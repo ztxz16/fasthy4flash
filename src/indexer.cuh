@@ -281,6 +281,17 @@ indexMmaSm75(const int *base, const B *q, const B *weights, const B *keys, float
 #endif
 }
 
+// Only the first query of a block can influence earlier history. Slots
+// freed from the low-score tail cover every group from that anchor up to
+// the current position, including the incomplete current group in slot 511.
+__global__ void expandIndexAnchors(const int *base, int step, const int *anchors, int *chosen) {
+    int r = blockIdx.x, first = r / step;
+    int anchor = (*base + first * step) / 4, own = (*base + r) / 4;
+    int count = 511 - (own - anchor);
+    for (int i = threadIdx.x; i < 512; i += blockDim.x)
+        chosen[r * 512 + i] = i < count ? anchors[first * 512 + i] : anchor + i - count;
+}
+
 inline GroupList *scorePrefill(cudaStream_t stream, const int *base, int n, int past, const B *queries,
                                const B *weights, const B *keys, float *scores, int stride, B *att) {
     int count = (past + n - 1) / 4;

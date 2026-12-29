@@ -31,6 +31,7 @@ struct Options {
     bool compactSliding = false;
     Mla mla = Mla::Off;
     int compactRewind = 512;
+    int mlaQueryBlock = 1; // Opt-in causal index sharing for long SM75 prefill only.
     std::string draftModel; // Optional GGUF DFly2.1 companion file
 };
 struct Image {

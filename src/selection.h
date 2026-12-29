@@ -44,4 +44,6 @@ void launchFilter(cudaStream_t stream, int n, const int *base, const B *q, const
                   const float *scores, int stride, const unsigned *maximum, GroupList *lists);
 void launchSelect(cudaStream_t stream, int n, const int *base, const float *scores, int stride, int *chosen,
                   const Placement *rows = nullptr, const GroupList *list = nullptr, int offset = 0, int step = 1);
+void selectSharedIndex(cudaStream_t stream, const int *base, int n, int past, int block, const B *q,
+                       const B *weights, const B *keys, float *scores, int groups, B *scratch, int *chosen);
 } // namespace hy

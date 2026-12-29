@@ -304,6 +304,9 @@ struct Engine::Impl {
         for (int rank = 0; allSm75 && rank < std::max(opts.tp, opts.pp); ++rank)
             allSm75 = turingAttention(rank);
         packWindows = rewindRows < opts.chunk && allSm75;
+        require(o.mlaQueryBlock == 1 ||
+                    (o.mlaQueryBlock >= 32 && o.mlaQueryBlock <= 256 && !(o.mlaQueryBlock & (o.mlaQueryBlock - 1))),
+                "mla-query-block must be 1, 32, 64, 128 or 256");
         require(o.kvmem >= 0 && o.kvmem <= o.context && (!o.kvmem || o.kvmem >= opts.chunk),
                 "kvmem must fit chunk and not exceed context");
         if (o.vision) {
@@ -1011,6 +1014,11 @@ struct Engine::Impl {
         }
         if (scoreInline)
             launchSelect(s, n, input, mla.split, groups, chosen);
+        else if (c.groups && indexQueries && opts.mlaQueryBlock > 1 && canExpandMlaLong &&
+                 !batching && !c.image && seq().used >= 4096 && n >= 256 &&
+                 (n + opts.mlaQueryBlock - 1) / opts.mlaQueryBlock <= scoreRows)
+            selectSharedIndex(s, input, n, seq().used, opts.mlaQueryBlock, queries, weights,
+                              c.groups, groupScores, groups, att, chosen);
         else if (c.groups && indexQueries)
             selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
                         earlyKey ? mla.split : groupScores, groups, att, chosen, scoreRows);

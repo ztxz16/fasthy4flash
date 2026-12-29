@@ -84,6 +84,7 @@ M=/models/Hy4.1-flash-INT4
 | `--draft-model FILE` | 为 GGUF 指定 DFly2.1 草稿文件，需同时传 `--dfly 1` 至 `--dfly 7` |
 | `--confidence auto\|F` | 默认 0。固定值 0 至 1 按置信度截取连续候选。`auto` 结合逐位置置信度、历史接受情况和实测轮时动态选择验证长度。连续未接受时缩短草稿或暂时转为普通解码。可配合 `--dfly 7` 使用 |
 | `--prefill-imma` / `--no-prefill-imma` | 全部参与设备为 SM75 且加载原生 INT4 时默认启用。对至少 256 行的预填充分块使用 INT8 投影、专家计算及适用的跨卡通信。量化可能改变路由和输出。用 `--no-prefill-imma` 单独关闭，保留其他快速路径 |
+| `--mla-query-block N` | 默认 1，逐行选择历史。32、64、128、256 显式开启近似检索，数值越大，越多查询共享首行选出的历史。仅在 SM75 分段 MLA 的长文本预填充中使用，可能降低长文召回。 |
 | `--no-fast-prefill` | 关闭 IMMA、跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照 |
 | `--no-graph` / `--cuda-profile` | 禁用图回放，或为命令行请求标出 CUDA Profiler 采集范围 |
 

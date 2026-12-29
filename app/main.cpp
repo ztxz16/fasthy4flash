@@ -24,6 +24,7 @@ void help() {
   --layers N --spread --exchange auto|off|N --host-mb MiB --device-mb MiB
   --gpu | --disk [--ssd-cache GiB] --no-graph --no-fast-prefill --cuda-profile --tokenize --port N
   --prefill-imma | --no-prefill-imma (default on for native INT4 on SM75, chunks >= 256 rows)
+  --mla-query-block N (1: exact, 32/64/128/256: approximate shared SM75 prefill index)
   --mla off|native|flashinfer (native: BF16 or FP8 latent, flashinfer: BF16)
   --dfly N (0..7) --draft-model FILE --confidence auto|F (0..1) --model-name ID
 )";
@@ -208,6 +209,8 @@ int run(int argc, char **argv) {
             opt.fastPrefill = false;
         else if (arg == "--prefill-imma" || arg == "--no-prefill-imma")
             opt.immaPrefill = arg == "--prefill-imma";
+        else if (arg == "--mla-query-block")
+            opt.mlaQueryBlock = number();
         else if (arg == "--no-graph")
             opt.graph = false;
         else if (arg == "--think")
