@@ -3,6 +3,7 @@
 #include "quant_blocks.h"
 #include <algorithm>
 #include <atomic>
+#include <cuda/atomic>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -85,6 +86,7 @@ class EngramReader {
     unsigned epoch = 0;
     bool stop = false;
     int remaining[4]{};
+    int *published = nullptr;
     std::atomic<int> cursor[4]{};
     const Model *model = nullptr;
     const int *ids = nullptr;
@@ -125,6 +127,14 @@ class EngramReader {
                 try {
                     for (;;) {
                         int i = cursor[j].fetch_add(1, std::memory_order_relaxed);
+                        if (rows <= 8) {
+                            if (i >= rows * 16)
+                                break;
+                            int h = i % 16, t = i / 16;
+                            gather(model->layers[layer].mem, layer, ids + t,
+                                   output + (j * rows + t) * Width, true, h, h + 1);
+                            continue;
+                        }
                         if (i >= rows)
                             break;
                         auto src = source[i];
@@ -138,8 +148,17 @@ class EngramReader {
                         failure = std::current_exception();
                 }
                 lock.lock();
-                if (!--remaining[j])
+                if (!--remaining[j]) {
+                    // A captured consumer must always be released. On error
+                    // it sees finite data and the caller discards the step.
+                    if (published) {
+                        if (failure)
+                            std::memset(output + j * rows * Width, 0, rows * Width * sizeof(B));
+                        cuda::atomic_ref<int, cuda::thread_scope_system>(published[j])
+                            .store(1, cuda::memory_order_release);
+                    }
                     done.notify_all();
+                }
             }
         }
     }
@@ -164,13 +183,21 @@ class EngramReader {
         }
     }
     ~EngramReader() { finish(); }
-    void begin(const Model &m, const int *tokens, int count, B *dst) {
+    void begin(const Model &m, const int *tokens, int count, B *dst, int *ready = nullptr) {
         std::lock_guard lock(mutex);
         model = &m;
         ids = tokens;
         output = dst;
         rows = count;
-        plan();
+        published = ready;
+        if (published) {
+            require(rows <= 8, "Only decode rows can publish Engram tables");
+            for (int j = 0; j < 4; ++j)
+                cuda::atomic_ref<int, cuda::thread_scope_system>(published[j])
+                    .store(0, cuda::memory_order_relaxed);
+        }
+        if (rows > 8)
+            plan();
         failure = nullptr;
         for (auto &left : remaining)
             left = workers.size();
@@ -190,6 +217,8 @@ class EngramReader {
             if (failure)
                 std::rethrow_exception(failure);
         }
+        if (rows <= 8)
+            return;
         B *table = output + j * rows * Width;
         for (int i = 0; i < rows; ++i) {
             auto src = source[i];
@@ -204,6 +233,13 @@ class EngramReader {
     }
 };
 
+// One system acquire per table. The following kernel reads its disjoint
+// pinned rows only after the last disk worker has published them.
+__global__ void waitEngram(int *ready) {
+    cuda::atomic_ref<int, cuda::thread_scope_system> signal(*ready);
+    while (!signal.load(cuda::memory_order_acquire))
+        __nanosleep(100);
+}
 __global__ void memoryNorm(Memory mem, const B *table, B *out) {
     int t = threadIdx.x, p = blockIdx.y * Width + blockIdx.x * 96 + t;
     int source = p;

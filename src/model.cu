@@ -184,6 +184,8 @@ struct Engine::Impl {
     std::unique_ptr<DecodeService> service;
     std::unique_ptr<EngramReader> reader;
     bool reading = false;
+    int *engramReady = nullptr;
+    bool captureTables = false;
     cudaStream_t s;
     Matmul mm;
     Grouped group;
@@ -568,6 +570,8 @@ struct Engine::Impl {
         }
         if (o.engram == Engram::Disk && o.pp == 1 && !prefix && n >= 512 && o.fastPrefill)
             reader = std::make_unique<EngramReader>(std::min(o.threads, 32), int(n));
+        if (reader && !team && mapped && o.graph)
+            engramReady = res.allocate<int>(4, true);
         if (device + 1 < o.pp) {
             next = std::make_unique<Impl>(path, o, device + 1, this);
             GPU(cudaSetDevice(device));
@@ -579,7 +583,10 @@ struct Engine::Impl {
             GPU(cudaMemcpyAsync(memInput + id * n * Width, memStage + id * n * Width, n * Width * sizeof(B),
                                 cudaMemcpyHostToDevice, s));
         }
-        memoryNorm<<<dim3(16, n), 128, 0, s>>>(e, memInput + id * n * Width, memX);
+        if (captureTables)
+            waitEngram<<<1, 1, 0, s>>>(engramReady + id);
+        const B *src = captureTables ? memStage : memInput;
+        memoryNorm<<<dim3(16, n), 128, 0, s>>>(e, src + id * n * Width, memX);
         auto proj = [&](int i) { return Op{e.proj[i], memX, memProj + i * n * Hidden}; };
         mm.run(n, proj(0), proj(1), proj(2), proj(3), proj(4));
         memoryGates<<<dim3(4, n), 768, 0, s>>>(e, memProj, n, h, post);
@@ -1466,7 +1473,7 @@ struct Engine::Impl {
         GPU(cudaMemcpyAsync(input - 2, control - 2, (n + 3) * sizeof(int), cudaMemcpyHostToDevice, s));
         if (batching)
             GPU(cudaMemcpyAsync(layout, layoutHost, n * sizeof(Placement), cudaMemcpyHostToDevice, s));
-        if (!reading)
+        if (!reading && !captureTables)
             GPU(cudaMemcpyAsync(memInput, memStage, n * 4 * Width * sizeof(B), cudaMemcpyHostToDevice, s));
         if (!previous)
             embed<<<dim3(Hidden / 256, n), 256, 0, s>>>(m.embed, input + 1, h, span, encoder.output);
@@ -1664,6 +1671,7 @@ struct Engine::Impl {
                 capture(res.draft[opts.dfly], [&] { propose(opts.dfly); });
             }
             capturingDecode = signals != nullptr;
+            captureTables = engramReady != nullptr;
             for (int phase = 0; phase <= (opts.context > 2048); ++phase) {
                 indexQueries = phase != 0;
                 for (int n = 1; n <= opts.dfly + 1; ++n) {
@@ -1675,7 +1683,7 @@ struct Engine::Impl {
                 }
             }
             verifying = false;
-            capturingDecode = false;
+            capturingDecode = captureTables = false;
             if (opts.batch > 1) {
                 batching = mm.verify = true;
                 for (int phase = 0; phase <= (opts.context > 2048); ++phase) {
@@ -1772,6 +1780,12 @@ struct Engine::Impl {
         auto &z = sequences[slot];
         auto begin = z.history.data() + z.used + 2;
         std::copy_n(ids, n, begin);
+        // Small eager steps still need all four tables before the bulk copy.
+        if (reader && !team && n <= MaxVerifyRows && !batching) {
+            reader->begin(store->model, begin, n, memStage);
+            reader->wait(3);
+            return;
+        }
         if (reader && n >= 512) {
             reader->begin(store->model, begin, n, memStage);
             reading = true;
@@ -1813,6 +1827,8 @@ struct Engine::Impl {
         indexQueries = !batching && seq().used + n > 2048;
         mm.verify = verifying || batching;
         control[-2] = control[-1] = control[0] = 0;
+        const bool replay = (batching || (!current && (n == 1 || verifying))) && emit && opts.graph;
+        const bool asyncTables = engramReady && replay && !batching;
         if (batching) {
             for (int t = 0; t < n; ++t) {
                 auto &z = sequences[slots[t]];
@@ -1825,9 +1841,9 @@ struct Engine::Impl {
             control[-2] = z.highWater;
             control[-1] = z.highWater = std::max(z.highWater, z.used + n);
             control[0] = z.used;
-            prepare(current, 0, n, ids, n);
+            if (!asyncTables)
+                prepare(current, 0, n, ids, n);
         }
-        const bool replay = (batching || (!current && (n == 1 || verifying))) && emit && opts.graph;
         // A mapped graph waits for both owners at each MoE layer.
         // Other paths need the entire exchange before launching.
         if (exchanging) {
@@ -1841,7 +1857,14 @@ struct Engine::Impl {
         if (replay) {
             int phase = indexQueries ? 9 : 0;
             auto &exec = batching ? res.batch[phase + n] : res.verify[phase + (verifying ? n : 0)];
-            if (service && !batching)
+            if (asyncTables) {
+                auto begin = seq().history.data() + seq().used + 2;
+                std::copy_n(ids, n, begin);
+                reader->begin(store->model, begin, n, memStage, engramReady);
+                auto launch = cudaGraphLaunch(exec, s);
+                reader->drain();
+                GPU(launch);
+            } else if (service && !batching)
                 service->run(exec, s);
             else
                 GPU(cudaGraphLaunch(exec, s));
@@ -1869,6 +1892,8 @@ struct Engine::Impl {
                     GPU(cudaMemcpyAsync(batchLogits[t], logits + t * Vocab, sizeof(float) * Vocab,
                                         cudaMemcpyDeviceToHost, s));
         GPU(cudaStreamSynchronize(s));
+        if (asyncTables)
+            reader->wait(3);
         if (opts.exchange && !verifying)
             updateExperts(n);
         if (batching || verifying || (n == 1 && seq().used > 0))

@@ -888,21 +888,33 @@ void checkReadAhead() {
         m.embedding = table.data();
     }
     EngramReader reader(4, n);
-    reader.begin(model, ids.data() + 2, n, out.data());
-    bool failed = false;
-    try {
-        reader.wait(3);
-    } catch (const std::runtime_error &) {
-        failed = true;
+    int ready[4]{};
+    for (int rows : {n, 8}) {
+        std::fill(out.begin(), out.end(), B(1));
+        reader.begin(model, ids.data() + 2, rows, out.data(), rows <= 8 ? ready : nullptr);
+        bool failed = false;
+        try {
+            reader.wait(3);
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
+        reader.drain();
+        require(failed, "Bad Engram descriptor was ignored");
+        if (rows <= 8) {
+            for (int flag : ready)
+                require(flag == 1, "Failed Engram lookup left a waiting consumer");
+            require(std::all_of(out.begin(), out.begin() + rows * 4 * Width, [](B v) { return !v; }),
+                    "Failed Engram lookup published stale data");
+        }
     }
-    reader.drain();
-    require(failed, "Bad Engram descriptor was ignored");
     for (int j = 0; j < 4; ++j)
         model.layers[1 + 10 * j].mem.mode = Engram::Mmap;
-    for (int rows : {n, n - 11}) {
-        reader.begin(model, ids.data() + 2, rows, out.data());
+    for (int rows : {n, 8, 1, n - 11}) {
+        reader.begin(model, ids.data() + 2, rows, out.data(), rows <= 8 ? ready : nullptr);
         for (int j = 0; j < 4; ++j) {
             reader.wait(j);
+            if (rows <= 8)
+                require(ready[j] == 1, "Engram table was not published");
             for (int i = 0; i < rows; ++i) {
                 B gold[Width];
                 int layer = 1 + 10 * j;
@@ -933,6 +945,25 @@ void checkEngram() {
         }
     }
     memoryNorm<<<dim3(16, n), 128>>>(mem, expanded.ptr, a.ptr);
+    GPU(cudaDeviceSynchronize());
+    int mapped = 0;
+    GPU(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, 0));
+    if (mapped) {
+        int *ready;
+        B *stage;
+        GPU(cudaMallocHost(&ready, sizeof(int)));
+        GPU(cudaMallocHost(&stage, n * Width * sizeof(B)));
+        cuda::atomic_ref<int, cuda::thread_scope_system> published(*ready);
+        published.store(0, cuda::memory_order_relaxed);
+        std::copy_n(expanded.ptr, n * Width, stage);
+        published.store(1, cuda::memory_order_release);
+        waitEngram<<<1, 1>>>(ready);
+        memoryNorm<<<dim3(16, n), 128>>>(mem, stage, z.ptr);
+        GPU(cudaDeviceSynchronize());
+        require(std::equal(a.ptr, a.ptr + n * Width, z.ptr), "Mapped Engram table mismatch");
+        GPU(cudaFreeHost(ready));
+        GPU(cudaFreeHost(stage));
+    }
     mem.mode = Engram::Cuda;
     memoryNorm<<<dim3(16, n), 128>>>(mem, ids.ptr, z.ptr);
     GPU(cudaDeviceSynchronize());
