@@ -21,6 +21,16 @@ cmake -DBIN="$BIN" -DMODEL="$M" -DCACHE=44 -DTHREADS=96 \
 
 ## 双卡和四卡混推与交换
 
+无需加载权重即可检查 TP 通信。构建 `relay_test` 后，选择可直连、不可直连和混合拓扑的卡组各运行一次。测试连续和带步长的输入，检查多次 CUDA Graph 回放输出及相邻区域是否正确。以下示例假设 0、1 和 2、3 分别直连，两组之间没有 P2P。
+
+```bash
+cmake --build build --target relay_test
+CUDA_VISIBLE_DEVICES=0,1 build/relay_test
+CUDA_VISIBLE_DEVICES=0,2 build/relay_test
+CUDA_VISIBLE_DEVICES=0,1,2,3 build/relay_test
+CUDA_VISIBLE_DEVICES=0,2,1,3 build/relay_test
+```
+
 启用 `BUILD_TESTING` 并构建 `exchange_test` 后，下面第一条命令使用第 2 号层，分别检查单卡、TP 条带与 EP 整专家。可用官方 INT4、BF16、RadixArk NVFP4 或受支持的 GGUF 检查点。在两卡采用不同预算，连续触发四轮交换。每轮核对 GPU 和 CPU 各槽的权重字节、量化缩放和分片覆盖范围。该测试依赖两张卡和检查点，单独运行。
 
 ```bash
