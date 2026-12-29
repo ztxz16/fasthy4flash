@@ -75,7 +75,7 @@ template <bool FP8> __global__ void project(Op a, Op b1, Op c, Op d, Op e) {
 // Reuse a weight row across a small verification block. Reductions stay
 // independent and follow the same warp order as single-token GEMV.
 template <int N, bool FP8, int Unroll = 2>
-__device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (&sum)[N]) {
+__device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (&sum)[N], int pitch = 0) {
     int lane = threadIdx.x % 32;
     if constexpr (FP8) {
         auto p = static_cast<const Byte *>(w.w) + size_t(row) * w.k;
@@ -88,7 +88,7 @@ __device__ inline void dotRows(MatrixView w, int row, const B *x, int n, float (
             float sc = f(scale[i / 128]);
 #pragma unroll
             for (int t = 0; t < N; ++t) {
-                uint2 z = *reinterpret_cast<const uint2 *>(x + (N == 8 ? min(t, n - 1) : t) * w.k + i);
+                uint2 z = *reinterpret_cast<const uint2 *>(x + (N == 8 ? min(t, n - 1) : t) * (pitch ? pitch : w.k) + i);
                 float acc = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
@@ -120,6 +120,82 @@ template <class Fn> void forRows(int n, Fn launch) {
     case 5: return launch(std::integral_constant<int, 5>{});
     default: return launch(std::integral_constant<int, 8>{});
     }
+}
+// Reuse each activation across adjacent output rows, without changing
+// the four-element FP8 partials, scale order or warp reduction.
+template <bool FP8, bool Packed = false, int Rows = 2, int N = 8, int Unroll = 1>
+__device__ __forceinline__ void panelRows(MatrixView a, const B *x, int row, int n, float (&s)[Rows][N],
+                                            int pitch = 0) {
+    int lane = threadIdx.x % 32;
+    constexpr int Step = FP8 ? 4 : 8;
+#pragma unroll Unroll
+    for (int i = lane * Step; i < a.k; i += 32 * Step) {
+        Vec av[Rows];
+        float d[Rows][4];
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            int idx = (row + j) * a.k + i;
+            if constexpr (FP8)
+                unpack4(__ldcs(reinterpret_cast<const unsigned *>(static_cast<const Byte *>(a.w) + idx)), d[j]);
+            else
+                av[j] = Packed ? restore(a, idx) : vec(static_cast<const B *>(a.w) + idx);
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            if constexpr (FP8) {
+                auto z = *reinterpret_cast<const uint2 *>(x + min(t, n - 1) * (pitch ? pitch : a.k) + i);
+                float sc = f(a.scale[row / 128 * (a.k / 128) + i / 128]);
+#pragma unroll
+                for (int j = 0; j < Rows; ++j) {
+                    float acc = 0;
+#pragma unroll
+                    for (int h = 0; h < 4; ++h)
+                        acc = fmaf(d[j][h], f(B((h < 2 ? z.x : z.y) >> (16 * (h & 1)))), acc);
+                    s[j][t] = fmaf(acc, sc, s[j][t]);
+                }
+            } else {
+                auto v = vec(x + min(t, n - 1) * (pitch ? pitch : a.k) + i);
+#pragma unroll
+                for (int j = 0; j < Rows; ++j)
+                    s[j][t] = dot8(av[j], v, s[j][t]);
+            }
+        }
+    }
+}
+// Query heads are kept at the full window pitch on each rank.
+// Share each FP8 block across the verification rows before reducing.
+template <int N>
+__global__ void windowRowsOut(MatrixView w, const B *x, float *out, int n) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    float sum[N]{};
+    dotRows<N, true>(w, row, x, n, sum, 64 * 256);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < n; ++t)
+            out[t * Hidden + row] = sum[t];
+}
+template <int Rows, int N>
+__global__ void windowPanel(MatrixView w, const B *x, float *out, int n) {
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * Rows;
+    float sum[Rows][N]{};
+    panelRows<true, false, Rows, N, 2>(w, x, row, n, sum, 64 * 256);
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            float v = warp(sum[j][t]);
+            if (threadIdx.x % 32 == 0 && t < n)
+                out[t * Hidden + row + j] = v;
+        }
+    }
+}
+void projectWindowRows(cudaStream_t s, MatrixView w, const B *x, float *out, int n) {
+    if (w.k == 4096 && n >= 6 && n <= 8)
+        return windowPanel<4, 8><<<Hidden / 16, 128, 0, s>>>(w, x, out, n);
+    if (w.k == 4096 && n == 4)
+        return windowPanel<2, 4><<<Hidden / 8, 128, 0, s>>>(w, x, out, n);
+    forRows(n, [&](auto rows) {
+        windowRowsOut<decltype(rows)::value><<<Hidden / 4, 128, 0, s>>>(w, x, out, n);
+    });
 }
 // Pair adjacent warps for gate/up. Keep the BF16 rounding of both
 // projections before applying SiLU, without staging either in global memory.
@@ -315,8 +391,7 @@ void projectWindow(cudaStream_t s, int n, Cache cache, const int *base, const B 
         windowRows<decltype(rows)::value><<<blocks, 256, 0, s>>>(n, cache, base, kva, q, gate, kv, key, ready);
     });
 }
-template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op c, Op d, Op e, bool gather) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+__device__ inline Op projectionOp(int &row, Op a, Op b1, Op c, Op d, Op e) {
     Op o = a;
     if (row >= o.mat.n) {
         row -= o.mat.n;
@@ -334,6 +409,28 @@ template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op 
         row -= o.mat.n;
         o = e;
     }
+    return o;
+}
+__global__ void verifyPairs(int n, Op a, Op b1, Op c, Op d, Op e) {
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * 2;
+    Op o = projectionOp(row, a, b1, c, d, e);
+    float y[2][8]{};
+    if (o.mat.scale)
+        panelRows<true>(o.mat, o.x, row, n, y);
+    else if (o.mat.tails)
+        panelRows<false, true>(o.mat, o.x, row, n, y);
+    else
+        panelRows<false>(o.mat, o.x, row, n, y);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        auto val = bits(b(warp(y[0][t])), b(warp(y[1][t])));
+        if (t < n && !(threadIdx.x % 32))
+            *reinterpret_cast<unsigned *>(o.y + t * o.outputStride() + row) = val;
+    }
+}
+template <int N, bool FP8> __global__ void verifyProject(int n, Op a, Op b1, Op c, Op d, Op e, bool gather) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    Op o = projectionOp(row, a, b1, c, d, e);
     if (row >= o.mat.n)
         return;
     float y[N] = {};
@@ -440,9 +537,22 @@ void projectHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits)
 }
 void Matmul::run(int n, Op a, Op b, Op c, Op d, Op e) {
     if (n > 3 && !verify) {
+        const B *lastX = nullptr;
+        int lastK = 0, lastMode = -1;
         for (Op o : {a, b, c, d, e})
-            if (o.mat.n)
-                gemm(o, n);
+            if (o.mat.n) {
+                int mode = lastMode;
+                bool reuse = imma && lastMode >= 0 && o.x == lastX && o.mat.k == lastK;
+                if (gemm(o, n, reuse, &mode)) {
+                    lastX = o.x;
+                    lastK = o.mat.k;
+                    lastMode = mode;
+                } else {
+                    lastX = nullptr;
+                    lastK = 0;
+                    lastMode = -1;
+                }
+            }
         return;
     }
     int count = a.mat.n + b.mat.n + c.mat.n + d.mat.n + e.mat.n;
@@ -465,6 +575,13 @@ void Matmul::run(int n, Op a, Op b, Op c, Op d, Op e) {
             int parts = (n + 1) / 2;
             verifyStripe<2><<<count * parts / 8, 256, 0, stream>>>(a, n, parts);
         }
+        return;
+    }
+    if (imma && n >= 6 && n <= 8 && count >= 1536 &&
+        !((a.mat.n | b.mat.n | c.mat.n | d.mat.n | e.mat.n) & 7) &&
+        !((a.stride | b.stride | c.stride | d.stride | e.stride) & 1) &&
+        !((uintptr_t(a.y) | uintptr_t(b.y) | uintptr_t(c.y) | uintptr_t(d.y) | uintptr_t(e.y)) & 3)) {
+        verifyPairs<<<count / 8, 128, 0, stream>>>(n, a, b, c, d, e);
         return;
     }
     if (n > 1) {

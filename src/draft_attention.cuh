@@ -1,5 +1,6 @@
 #pragma once
 #include "attention.cuh"
+#include "attention_mma.cuh"
 #include "matmul.h"
 
 namespace hy {
@@ -34,6 +35,128 @@ __global__ void draftRows(Cache c, const int *base, const int *chosen, const B *
     }
 }
 
+// Pack the draft-only scratch into the native m16n8k8 layouts. A
+// 16x16 tile holds eight 128-bit row chunks per quad, shared by all
+// heads. Also write the transposed tile for the value projection.
+constexpr int DraftKeyBlocks = (2048 + 15 + 7) / 16 * 9;
+__global__ void packDraftKeys(const int *base, const B *rows, const B *pe, uint4 *keys, uint4 *values,
+                              const B *absorbed, const B *q, B *queries, int n) {
+    // Pack Q once, in the same launch. Previously every key tile
+    // converted the same 576 BF16 query elements independently.
+    if (blockIdx.x >= DraftKeyBlocks) {
+        int v = (blockIdx.x - DraftKeyBlocks) * blockDim.x + threadIdx.x;
+        int r = v / 72, col = v % 72 * 8;
+        if (r < n * 32) {
+            Vec x = vec(col < 512 ? absorbed + r * 512 + col : q + r * 256 + col - 320);
+#pragma unroll
+            for (auto &b : x.x)
+                b = __half_as_ushort(__float2half_rn(f(b)));
+            reinterpret_cast<Vec *>(queries)[v] = x;
+        }
+        return;
+    }
+    int tile = blockIdx.x * 4 + threadIdx.x / 32;
+    int lane = threadIdx.x % 32, row = tile / 36 * 16, col = tile % 36 * 16;
+    int count = visibleKeys(*base - 1) + n;
+    if (row >= count)
+        return;
+    int i = row + lane / 2;
+    Vec v{};
+    if (i < count)
+        v = vec((col < 512 ? rows + i * 512 + col : pe + i * 64 + col - 512) + lane % 2 * 8);
+#pragma unroll
+    for (auto &x : v.x)
+        x = __half_as_ushort(__float2half_rn(f(x)));
+    __shared__ __align__(16) B sm[4][16][24];
+    auto &p = sm[threadIdx.x / 32];
+    *reinterpret_cast<Vec *>(&p[lane / 2][lane % 2 * 8]) = v;
+    __syncwarp();
+    int a = lane / 4, b1 = lane % 4 * 2;
+    keys[tile * 32 + lane] = make_uint4(pairB(p[a] + b1), pairB(p[a+8] + b1),
+                                       pairB(p[a] + b1 + 8), pairB(p[a+8] + b1 + 8));
+    if (col < 512) {
+        auto tr = [&](int r, int c) { return bits(p[r][c], p[r + 1][c]); };
+        values[(col / 16 * (DraftStride / 16) + row / 16) * 32 + lane] =
+            make_uint4(tr(b1, a), tr(b1, a + 8), tr(b1 + 8, a), tr(b1 + 8, a + 8));
+    }
+}
+// Reuse each loaded K/V fragment across adjacent heads. Each head
+// retains its own FP32 accumulator and the original reduction order.
+constexpr int DraftStrip = 2;
+__global__ void draftQK(const int *base, const uint4 *keys, const B *queries, float *scores, int n) {
+    int lane = threadIdx.x % 32, head = blockIdx.x * DraftStrip;
+    int first = (blockIdx.y * 4 + threadIdx.x / 32) * 16;
+    int count = visibleKeys(*base - 1) + n;
+    if (first >= count)
+        return;
+    int row = min(lane / 4, n - 1) * 32 + head;
+    int t = lane % 4 * 2;
+    Acc a[DraftStrip]{};
+#pragma unroll 4
+    for (int k = 0; k < 576; k += 16) {
+        uint4 v = keys[(first / 16 * 36 + k / 16) * 32 + lane];
+#pragma unroll
+        for (int j = 0; j < DraftStrip; ++j) {
+            auto p = queries + (row + j) * 576 + k + t;
+            attentionMma<true>(a[j], v.x, v.y, v.z, v.w, pairB(p), pairB(p + 8));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < DraftStrip; ++j) {
+        auto write = [&](int r, int i, float val) {
+            if (r < n)
+                scores[(r * 32 + head + j) * DraftStride + i] = val * .0625f;
+        };
+        int i = first + lane / 4;
+        write(t, i, a[j].x);
+        write(t + 1, i, a[j].y);
+        write(t, i + 8, a[j].z);
+        write(t + 1, i + 8, a[j].w);
+    }
+}
+__global__ void draftPV(const int *base, const uint4 *values, const float *scores, B *output, int n) {
+    int lane = threadIdx.x % 32, w = threadIdx.x / 32;
+    int count = visibleKeys(*base - 1) + n;
+    int col = blockIdx.y * 16 + lane / 4;
+    int t = lane % 4 * 2, head = blockIdx.x * DraftStrip;
+    int row = min(lane / 4, n - 1) * 32 + head;
+    Acc a[DraftStrip]{};
+#pragma unroll 4
+    for (int i = w * 16; i < count; i += 64) {
+        uint4 v = values[(blockIdx.y * (DraftStride / 16) + i / 16) * 32 + lane];
+#pragma unroll
+        for (int j = 0; j < DraftStrip; ++j) {
+            auto p = reinterpret_cast<const B *>(scores + (row + j) * DraftStride) + i + t;
+            attentionMma<true>(a[j], v.x, v.y, v.z, v.w, pairB(p), pairB(p + 8));
+        }
+    }
+    __shared__ float4 tmp[DraftStrip][4][32];
+#pragma unroll
+    for (int j = 0; j < DraftStrip; ++j)
+        tmp[j][w][lane] = make_float4(a[j].x, a[j].y, a[j].z, a[j].w);
+    __syncthreads();
+    if (w)
+        return;
+#pragma unroll
+    for (int j = 0; j < DraftStrip; ++j) {
+#pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            float4 v = tmp[j][i][lane];
+            a[j].x += v.x;
+            a[j].y += v.y;
+            a[j].z += v.z;
+            a[j].w += v.w;
+        }
+        auto store = [&](int r, int k, float val) {
+            if (r < n)
+                output[(r * 32 + head + j) * 512 + k] = b(val / ProbabilityShift);
+        };
+        store(t, col, a[j].x);
+        store(t + 1, col, a[j].y);
+        store(t, col + 8, a[j].z);
+        store(t + 1, col + 8, a[j].w);
+    }
+}
 template <int N>
 __global__ void draftScores(const int *base, const B *rows, const B *pe, const B *absorbed, const B *q,
                             float *scores, int n) {
@@ -66,7 +189,7 @@ __global__ void draftScores(const int *base, const B *rows, const B *pe, const B
         }
     }
 }
-__global__ void draftSoftmax(const int *base, const float *sinks, float *scores) {
+__global__ void draftSoftmax(const int *base, const float *sinks, float *scores, bool packed) {
     int row = blockIdx.x;
     int count = visibleKeys(*base - 1) + row / 32 + 1;
     int t = threadIdx.x;
@@ -87,9 +210,17 @@ __global__ void draftSoftmax(const int *base, const float *sinks, float *scores)
     }
     float inv = 1.f / (reduce(sum) + __expf(sinks[row % 32] - mx));
 #pragma unroll
-    for (int j = 0; j < 9; ++j)
-        if (t + 256 * j < DraftStride)
-            scores[t + 256 * j] = roundB(v[j] * inv);
+    for (int j = 0; j < 9; ++j) {
+        int i = t + 256 * j;
+        if (i < DraftStride) {
+            // The reductions have consumed this entire row. Reuse its
+            // first half for the exact operands previously formed in PV.
+            if (packed)
+                reinterpret_cast<B *>(scores)[i] = attentionProb<true>(v[j] * inv);
+            else
+                scores[i] = roundB(v[j] * inv);
+        }
+    }
 }
 template <int N>
 __global__ void draftValues(const int *base, const B *rows, const float *scores, B *output, int n) {
@@ -139,7 +270,7 @@ inline void attendDraft(const Matmul &mm, const int *base, Cache history, Attn a
     // The two 512-wide matrices, visible rows and probabilities are
     // temporary. Both strided projections use the draft's own BF16 weights.
     constexpr size_t heads = 8 * 32;
-    static_assert(DraftStride * (576 + heads * sizeof(float) / sizeof(B)) + heads * 1024 <=
+    static_assert(DraftStride * (576 + 576 + 512 + heads * sizeof(float) / sizeof(B)) + heads * (1024 + 576) <=
                   Matmul::ScratchElements);
     B *rows = mm.scratch, *pe = rows + DraftStride * 512;
     B *absorbed = pe + DraftStride * 64, *latent = absorbed + heads * 512;
@@ -148,12 +279,23 @@ inline void attendDraft(const Matmul &mm, const int *base, Cache history, Attn a
     draftRows<<<2048 + n, 64, 0, stream>>>(history, base, selected, k, kva, q, rows, pe, n);
     auto w = static_cast<const B *>(a.kvb.w);
     mm.multiply(CUBLAS_OP_N, 512, n, 192, w, 512, q, 32 * 256, absorbed, 32 * 512, 32, 448 * 512, 256, 512);
-    if (n <= 4)
+    constexpr size_t keyWords = DraftStride * 576 / 8;
+    auto keys = reinterpret_cast<uint4 *>(scores + heads * DraftStride);
+    auto values = keys + keyWords;
+    bool packed = mm.imma && n >= 5;
+    if (packed) {
+        auto queries = reinterpret_cast<B *>(values + DraftStride * 512 / 8);
+        packDraftKeys<<<DraftKeyBlocks + n * 18, 128, 0, stream>>>(
+            base, rows, pe, keys, values, absorbed, q, queries, n);
+        draftQK<<<dim3(32 / DraftStrip, 33), 128, 0, stream>>>(base, keys, queries, scores, n);
+    } else if (n <= 4)
         draftScores<4><<<dim3(32, 32), 256, 0, stream>>>(base, rows, pe, absorbed, q, scores, n);
     else
         draftScores<8><<<dim3(32, 32), 256, 0, stream>>>(base, rows, pe, absorbed, q, scores, n);
-    draftSoftmax<<<n * 32, 256, 0, stream>>>(base, a.sink, scores);
-    if (n <= 4)
+    draftSoftmax<<<n * 32, 256, 0, stream>>>(base, a.sink, scores, packed);
+    if (packed)
+        draftPV<<<dim3(32 / DraftStrip, 32), 128, 0, stream>>>(base, values, scores, latent, n);
+    else if (n <= 4)
         draftValues<4><<<dim3(8, 32), 256, 0, stream>>>(base, rows, scores, latent, n);
     else
         draftValues<8><<<dim3(8, 32), 256, 0, stream>>>(base, rows, scores, latent, n);

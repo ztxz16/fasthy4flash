@@ -8,6 +8,7 @@
 #include "staging.cuh"
 #include "draft.cuh"
 #include "draft_attention.cuh"
+#include "draft_mma.cuh"
 #include "engram.cuh"
 #include "draft_window.h"
 #include <algorithm>
@@ -1616,22 +1617,37 @@ struct Engine::Impl {
             draftNorm<<<n, 256, 0, s>>>(draftH, l.input, x, j ? shared : y, nullptr, j ? DraftFusion{} : fusion);
             mm.run(n, {a.qa, x, qa}, {a.kva, x, kva});
             normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
-            mm.run(n, {a.qb, qa, q}, {a.gate, x, gate});
+            draftProject(mm, n, {a.qb, qa, q}, {a.gate, x, gate});
             attendDraft(mm, input, provider.cache, a, provider.selected, k, kva, q, gate, att, n);
-            mm.run(n, {a.out, att, y});
+            draftProject(mm, n, {a.out, att, y});
             draftNorm<<<n, 256, 0, s>>>(draftH, l.post, x, y, l.after);
-            projectDraftGate(s, n, l.gate, l.up, x, gu);
-            mm.run(n, {l.down, gu, shared});
+            if (mm.imma && n >= 5 && l.gate.scale) {
+                draftProject(mm, n, {l.gate, x, gu}, {l.up, x, up});
+                draftActivate<<<n * l.gate.n / 256, 256, 0, s>>>(gu, up);
+            } else
+                projectDraftGate(s, n, l.gate, l.up, x, gu);
+            draftProject(mm, n, {l.down, gu, shared});
         }
         draftNorm<<<n, 256, 0, s>>>(draftH, d.finalNorm, x, shared);
         mm.verify = false;
         if (!m.vocab.empty() && d.head.w == m.head.w)
             stripes.vocabulary(mm, m, x, n, logits);
+        else if (mm.imma && n >= 5 && d.head.scale)
+            draftProject(mm, n, {d.head, x, nullptr}, {}, logits);
         else
             projectHead(s, d.head, x, n, logits);
         for (int t = 0; t < n; ++t) {
-            previousToken<<<1, 256, 0, s>>>(t ? result + t - 1 : input + 1, m.embed, x + t * Hidden,
+            previousToken<<<2, 256, 0, s>>>(t ? result + t - 1 : input + 1, m.embed, x + t * Hidden,
                                             d.hiddenNorm, d.prevNorm, memProj);
+            if (d.packed && mm.imma) {
+                auto best = reinterpret_cast<DraftCandidate *>(mm.scratch);
+                correctGate<true><<<Hidden / 8, 256, 0, s>>>(d.gate, d.up, memProj, gu);
+                correctLow<true><<<16, 256, 0, s>>>(d.down, gu, d.slot + t, low);
+                scoreDraft<<<Vocab / 128 + 1, 256, 0, s>>>(d.out, low, logits + t * Vocab, best,
+                                                           d.confidence, d.bias, x + t * Hidden, confidenceOut + t);
+                pickDraft<<<1, 256, 0, s>>>(best, result + t);
+                continue;
+            }
             if (d.packed)
                 correct<true>(d, t);
             else

@@ -7,6 +7,15 @@ namespace hy {
 // and only use the packed path when all operands round-trip exactly.
 // The FP32 accumulator and softmax reduction order are unchanged.
 inline bool turingAttention(int device) {
+#ifdef __CUDA_ARCH_LIST__
+    // A compute_70 image can run on Turing but has no SM75 kernel bodies.
+    constexpr int targets[] = {__CUDA_ARCH_LIST__};
+    bool built = false;
+    for (int target : targets)
+        built |= target == 750;
+    if (!built)
+        return false;
+#endif
     int major, minor;
     GPU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     GPU(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));

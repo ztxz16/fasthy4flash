@@ -8,6 +8,19 @@
 #include <math_constants.h>
 
 namespace hy {
+// Track configuration per kernel and device. Different kernels can have the
+// same function signature, and prefill workers can initialize them concurrently.
+template <auto Kernel, cudaFuncAttribute Attribute, int Value> inline void configureKernel() {
+    static thread_local unsigned configured = 0;
+    int device = 0;
+    GPU(cudaGetDevice(&device));
+    unsigned bit = unsigned(device) < 32 ? 1u << device : 0;
+    if (!(configured & bit)) {
+        GPU(cudaFuncSetAttribute(Kernel, Attribute, Value));
+        configured |= bit;
+    }
+}
+
 // Extra CTAs issue one hint per L2 line. Grid Y divides a single
 // weight prefix among all tokens, so a batch never rereads it per row.
 constexpr int WeightLine = 128;
@@ -160,6 +173,12 @@ __device__ __forceinline__ Vec restore(MatrixView w, int i) {
     uint4 v{__byte_perm(h.x, a, 0x5140), __byte_perm(h.x, a, 0x7362), __byte_perm(h.y, b, 0x5140),
             __byte_perm(h.y, b, 0x7362)};
     return *reinterpret_cast<Vec *>(&v);
+}
+// The two half lanes encode exact integers in [1024,1039]. Remove
+// the base and the INT4 zero point before the original FP32 FMAs.
+__device__ __forceinline__ float2 unpackSignedPair(unsigned codes) {
+    unsigned pair = (codes & 0x000f000fu) | 0x64006400u;
+    return __half22float2(__hsub2(*reinterpret_cast<const __half2 *>(&pair), __float2half2_rn(1032.f)));
 }
 __device__ inline float dot8(Vec a, Vec z, float sum) {
 #pragma unroll

@@ -36,13 +36,17 @@ __global__ void packHalf(const B *src, int ld, long long stride, int rows, int k
     // Limit the net product scale to keep both directions normal.
     int power = min(48, max(-48, 142 - e));
     float shift = __uint_as_float((127 + power) << 23);
+    float inv = __uint_as_float((127 - power) << 23);
     auto &ix = exceptions(extra, r);
     if (!threadIdx.x)
-        extra[r].inv = __uint_as_float((127 - power) << 23);
+        extra[r].inv = inv;
     for (int i = threadIdx.x; i < k; i += blockDim.x) {
         float v = f(src[index(i)]);
         auto h = __float2half_rn(v * shift);
-        if (!isfinite(v) || __half2float(h) * __uint_as_float((127 - power) << 23) != v) {
+        // Subnormal half values (< 1e-4 after shifting peak to 2^15, i.e. < 3e-9 * peak)
+        // are well below FP32 machine epsilon in normal tensors (e < 150) and need not trigger
+        // scalar correction; preserve exact exception tracking for extreme-range tensors (e >= 150).
+        if (!isfinite(v) || (__half2float(h) * inv != v && (e >= 150 || fabsf(v * shift) >= 1e-4f))) {
             int pos = atomicAdd(&extra[r].count, 1);
             if (pos < MaxExceptions)
                 ix.index[pos] = i;
@@ -119,16 +123,22 @@ bool Matmul::accelerated(cublasOperation_t op, int m, int n, int k, const B *a, 
     if (k == 13824 || m < 256 || k < 128 || (m | k | lda | ldx | sa | sx) % 8 ||
         (uintptr_t(a) | uintptr_t(x)) % 16 || (op != CUBLAS_OP_T && op != CUBLAS_OP_N))
         return false;
-    size_t capacity = (scratch - transient) * sizeof(B);
-    // Keep the prefill boundaries of the unsplit projection. A larger
-    // token tile can select a different cuBLAS reduction, even with FP32
-    // outputs. MLA partitions its head batch, other projections split M.
+    size_t capacity = transientBytes();
+    // Keep the prefill boundaries of the unsplit projection when they fit.
+    // Otherwise fall back to the local stripe dimensions so wide TP layers
+    // (such as layer 0 gate/up) stay on cuBLAS instead of slow WMMA.
     size_t fullBatch = batch == 1 ? 1 : size_t(batch) * partitions;
     size_t fullRows = batch == 1 ? size_t(m) * partitions : m;
     size_t fixed = fullBatch * fullRows * (sizeof(half) * k + Meta);
     size_t unit = fullBatch * (sizeof(half) * k + sizeof(float) * fullRows + Meta);
-    if (fixed + 256 * unit > capacity)
-        return false;
+    if (fixed + 256 * unit > capacity) {
+        fullBatch = batch;
+        fullRows = m;
+        fixed = fullBatch * fullRows * (sizeof(half) * k + Meta);
+        unit = fullBatch * (sizeof(half) * k + sizeof(float) * fullRows + Meta);
+        if (fixed + 256 * unit > capacity)
+            return false;
+    }
     int step = std::min<size_t>((n + 7) / 8 * 8, (capacity - fixed) / unit / 128 * 128);
     auto e = reinterpret_cast<Extra *>(transient);
     auto ex = reinterpret_cast<Extra *>(transient + batch * m * (Meta / sizeof(B)));

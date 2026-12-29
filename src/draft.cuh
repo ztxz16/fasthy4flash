@@ -69,12 +69,10 @@ __global__ void draftNorm(B *h, const B *gamma, B *out, const B *residual = null
 }
 __global__ void previousToken(const int *ids, MatrixView embed, const B *hidden, const B *hn, const B *en,
                               B *both) {
-    const B *e = static_cast<const B *>(embed.w) + *ids * Hidden;
-    float a = rms(hidden, Hidden), c = rms(e, Hidden);
-    for (int i = threadIdx.x; i < Hidden; i += 256) {
-        both[i] = norm(hidden[i], a, hn[i]);
-        both[i + Hidden] = norm(e[i], c, en[i]);
-    }
+    const B *src = blockIdx.x ? static_cast<const B *>(embed.w) + *ids * Hidden : hidden;
+    float scale = rms(src, Hidden);
+    for (int i = threadIdx.x; i < Hidden; i += 256)
+        both[blockIdx.x * Hidden + i] = norm(src[i], scale, (blockIdx.x ? en : hn)[i]);
 }
 template <bool Packed> __device__ inline float deltaDot(MatrixView w, const B *x, int row) {
     if constexpr (!Packed)
@@ -105,6 +103,88 @@ template <bool Packed> __global__ void correctLow(MatrixView w, const B *mid, co
     if (threadIdx.x % 32 == 0)
         out[row] = b(roundB(v) * f(*slot));
 }
+__device__ inline void draftConfidence(const B *low, const B *w, const B *bias, const B *hidden, float *out) {
+    float dot = 0;
+    for (int i = threadIdx.x; i < 3200; i += 256)
+        dot = fmaf(f(w[i]), i < Hidden ? f(hidden[i]) : f(low[i - Hidden]), dot);
+    dot = reduce(dot);
+    if (!threadIdx.x)
+        *out = sig(dot + f(*bias));
+}
+// Fuse the packed 128-wide correction and the first stage of argmax.
+// Keep the same 32-lane FP32 reduction and tie-break on token ID.
+struct DraftCandidate {
+    float logit;
+    int id;
+    __device__ void add(float value, int index) {
+        if (value > logit || (value == logit && index < id)) {
+            logit = value;
+            id = index;
+        }
+    }
+    __device__ void merge() {
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            add(__shfl_xor_sync(0xffffffff, logit, d), __shfl_xor_sync(0xffffffff, id, d));
+    }
+};
+__global__ void scoreDraft(MatrixView proj, const B *low, const float *logits, DraftCandidate *best,
+                           const B *w, const B *bias, const B *hidden, float *out) {
+    static_assert(Vocab % 128 == 0);
+    if (blockIdx.x == Vocab / 128)
+        return draftConfidence(low, w, bias, hidden, out);
+    int lane = threadIdx.x % 32;
+    __shared__ float values[128];
+    auto *codes = static_cast<const B *>(proj.w);
+#pragma unroll 4
+    for (int i = threadIdx.x / 32; i < 64; i += 8) {
+        int row = blockIdx.x * 128 + i;
+        unsigned pair = bits(codes[row * 32 + lane], codes[(row + 64) * 32 + lane]);
+        float2 v{};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 weight = unpackSignedPair(pair >> (j * 4));
+            float x = f(low[lane * 4 + j]);
+            v.x = fmaf(weight.x, x, v.x);
+            v.y = fmaf(weight.y, x, v.y);
+        }
+        float a = warp(v.x * f(proj.scale[row]));
+        float b = warp(v.y * f(proj.scale[row + 64]));
+        if (!lane) {
+            values[i] = roundB(a);
+            values[i + 64] = roundB(b);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        DraftCandidate top{-CUDART_INF_F, Vocab};
+#pragma unroll
+        for (int i = lane; i < 128; i += 32) {
+            int row = blockIdx.x * 128 + i;
+            top.add(logits[row] + values[i], row);
+        }
+        top.merge();
+        if (!lane)
+            best[blockIdx.x] = top;
+    }
+}
+__global__ void pickDraft(const DraftCandidate *best, int *token) {
+    DraftCandidate top{-CUDART_INF_F, Vocab};
+    int lane = threadIdx.x % 32;
+    for (int i = threadIdx.x; i < Vocab / 128; i += 256)
+        top.add(best[i].logit, best[i].id);
+    top.merge();
+    __shared__ DraftCandidate partial[8];
+    if (!lane)
+        partial[threadIdx.x / 32] = top;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        top = partial[lane % 8];
+        top.merge();
+        if (!lane)
+            *token = top.id;
+    }
+}
 // Confidence only needs the low-rank features, so it can run alongside
 // the vocabulary correction in a separate CTA with the same reduction.
 template <bool Packed>
@@ -117,11 +197,6 @@ __global__ void correctLogits(MatrixView proj, const B *low, float *logits, cons
             logits[row] += roundB(v);
         return;
     }
-    float dot = 0;
-    for (int i = threadIdx.x; i < 3200; i += 256)
-        dot = fmaf(f(w[i]), i < Hidden ? f(hidden[i]) : f(low[i - Hidden]), dot);
-    dot = reduce(dot);
-    if (!threadIdx.x)
-        *out = sig(dot + f(*bias));
+    draftConfidence(low, w, bias, hidden, out);
 }
 } // namespace hy

@@ -19,7 +19,13 @@ struct Matmul {
     bool fusedW8 = false;
     bool splitKV = false;
     bool legacy = false;
+    bool imma = false;
     B *transient = nullptr;
+    size_t transientLimit = 0;
+    size_t transientBytes() const {
+        size_t cap = (scratch - transient) * sizeof(B);
+        return transientLimit && transientLimit < cap ? transientLimit : cap;
+    }
     int partitions = 1;
     static constexpr size_t BlasBytes = 32ul << 20;
     Byte *workspace = nullptr;
@@ -35,10 +41,18 @@ struct Matmul {
     bool accelerated(cublasOperation_t op, int m, int n, int k, const B *a, int lda, const B *x, int ldx,
                      Out *y, int ldy, int batch, long long sa, long long sx, long long sy, float scale) const;
     const void *dense(MatrixView w);
-    void gemm(Op o, int n);
+    bool gemm(Op o, int n, bool reuseAct = false, int *usedMode = nullptr);
+    bool isImmaG128(MatrixView w) const;
+    void quantizePerRow(const B *x, int n, int k, void *dst) const;
+    size_t prepareAct(MatrixView w, const B *x, int n, int &mode) const;
+    bool expandKvb(MatrixView kvb, const B *latent, int length, B *dst, int ldy, bool reuseAct = false,
+                   bool preferHalf = false) const;
+    void runRouterIn(MatrixView router, MatrixView in, const B *x, int n, float *scores, B *taskX,
+                     int taskStride);
     void run(int n, Op a, Op b = {}, Op c = {}, Op d = {}, Op e = {});
 };
 void projectHead(cudaStream_t s, MatrixView w, const B *x, int n, float *logits);
+void projectWindowRows(cudaStream_t s, MatrixView w, const B *x, float *out, int n);
 void projectDraftGate(cudaStream_t s, int n, MatrixView gate, MatrixView up, const B *x, B *out);
 struct Cache;
 void projectPeer(cudaStream_t s, int n, Op op, StripeBarrier ready);

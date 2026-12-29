@@ -1,17 +1,133 @@
 #include "draft_attention.cuh"
 #include "draft.cuh"
+#include "draft_mma.cuh"
 #include "prefill.cuh"
 #include "staging.cuh"
+#include "matmul.h"
 #include "kernel_support.cuh"
 
 namespace {
+void checkImmaReuse() {
+    if (!turingAttention(0))
+        return;
+    // Same activation pointer and K, different scale layouts. Include a
+    // partial row tile and use exactly representable one-hot dot products.
+    constexpr int n = 257, k = Width, pitch = Hidden + 8;
+    Buffer<B> x(n * k), w(Hidden * k), out(n * pitch), work(4 << 20);
+    std::fill_n(x.ptr, n * k, B{});
+    std::fill_n(w.ptr, Hidden * k, B{});
+    for (int i = 0; i < n; ++i)
+        x[i * k + (i * 127) % k] = encodeB(i & 1 ? 2.f : -1.f);
+    for (int i = 0; i < Hidden; ++i)
+        w[i * k + i % k] = encodeB(1.f);
+    Matmul mm{};
+    mm.imma = true;
+    mm.transient = work.ptr;
+    mm.scratch = work.ptr + (4 << 20);
+    int mode = -1;
+    for (int m : {128, Hidden, Hidden, 128}) {
+        MatrixView mat{w.ptr, nullptr, m, k};
+        GPU(cudaMemset(out.ptr, 0, n * pitch * sizeof(B)));
+        require(mm.gemm({mat, x.ptr, out.ptr, pitch}, n, true, &mode), "Expected IMMA projection");
+        require(mode == (m == Hidden), "Incorrect IMMA scale layout");
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < pitch; ++j)
+                require(readB(out[i * pitch + j]) == (j < m ? readB(x[i * k + j % k]) : 0.f),
+                        "IMMA activation reuse or output stride mismatch");
+    }
+}
+
+__global__ void windowReference(MatrixView w, const B *x, float *out) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32;
+    float v = dotRow<true>(w, x + blockIdx.y * (64 * 256), row);
+    if (threadIdx.x % 32 == 0)
+        out[blockIdx.y * Hidden + row] = v;
+}
+void checkWindowOutputRows() {
+    constexpr int k = 4096, pitch = 64 * 256, rows = 8;
+    Buffer<Byte> w(Hidden * k);
+    Buffer<B> scale(Hidden * k / 16384), x(rows * pitch);
+    Buffer<float> y(rows * Hidden), ref(rows * Hidden);
+    std::mt19937 g(619);
+    for (int i = 0; i < Hidden * k; ++i)
+        w[i] = Byte(g() & 0xfe);
+    for (int i = 0; i < Hidden * k / 16384; ++i)
+        scale[i] = encodeB(.003f * (1 + g() % 6));
+    for (int i = 0; i < rows * pitch; ++i)
+        x[i] = encodeB((int(g() % 2001) - 1000) * .001f);
+    MatrixView m{w.ptr, scale.ptr, Hidden, k};
+    windowReference<<<dim3(Hidden / 4, rows), 128>>>(m, x.ptr, ref.ptr);
+    GPU(cudaDeviceSynchronize());
+    for (int n : {4, 6, 7, 8}) {
+        std::fill_n(y.ptr, rows * Hidden, -1e10f);
+        projectWindowRows(nullptr, m, x.ptr, y.ptr, n);
+        GPU(cudaDeviceSynchronize());
+        for (int i = 0; i < rows * Hidden; ++i)
+            require(y[i] == (i < n * Hidden ? ref[i] : -1e10f), "Window projection mismatch");
+    }
+}
+void checkDraftCorrection() {
+    Buffer<B> codes(Vocab * 32), scale(Vocab), x(128);
+    Buffer<float> logits(Vocab);
+    Buffer<DraftCandidate> best(Vocab / 128);
+    std::mt19937 gen(711);
+    for (int i = 0; i < Vocab * 32; ++i)
+        codes[i] = B(gen());
+    for (int i = 0; i < Vocab; ++i) {
+        scale[i] = encodeB((1 + gen() % 17) * .001f);
+        logits[i] = float(int(gen() % 11) - 5) * .01f;
+    }
+    for (int i = 0; i < 128; ++i)
+        x[i] = encodeB((int(gen() % 2001) - 1000) * .001f);
+    MatrixView proj{codes.ptr, scale.ptr, Vocab, 128};
+    // Omit the separate confidence CTA in both grids.
+    scoreDraft<<<Vocab / 128, 256>>>(proj, x.ptr, logits.ptr, best.ptr, nullptr, nullptr, nullptr, nullptr);
+    correctLogits<true><<<Vocab / 8, 256>>>(proj, x.ptr, logits.ptr, nullptr, nullptr, nullptr, nullptr);
+    GPU(cudaDeviceSynchronize());
+    for (int i = 0; i < Vocab; i += 128) {
+        float *top = std::max_element(logits.ptr + i, logits.ptr + i + 128);
+        require(best[i / 128].id == top - logits.ptr && best[i / 128].logit == *top,
+                "DFly corrected candidate mismatch");
+    }
+}
+void checkDraftProjection() {
+    if (!turingAttention(0))
+        return;
+    constexpr int rows = 256, k = 1536;
+    Buffer<Byte> w(rows * k);
+    Buffer<B> scale(rows * k / 16384), x(k * 7), ref(rows * 7), y(rows * 7), scratch(16 * k);
+    std::mt19937 g(94);
+    for (int i = 0; i < rows * k; ++i)
+        w[i] = Byte((g() & 128) | (g() % 113)); // finite E4M3, both signs
+    for (int i = 0; i < rows * k / 16384; ++i)
+        scale[i] = encodeB(.003f * (1 + g() % 6));
+    for (int i = 0; i < k * 7; ++i)
+        x[i] = encodeB(.001f * (int(g() % 2020) - 1010));
+    Matmul mm{nullptr, nullptr, scratch.ptr};
+    mm.imma = mm.verify = true;
+    MatrixView weight{w.ptr, scale.ptr, rows, k};
+    for (int n : {5, 6, 7}) {
+        mm.run(n, {weight, x.ptr, ref.ptr});
+        draftProject(mm, n, {weight, x.ptr, y.ptr});
+        GPU(cudaDeviceSynchronize());
+        double err = 0, energy = 0;
+        for (int j = 0; j < rows * n; ++j) {
+            double v = readB(ref[j]), diff = readB(y[j]) - v;
+            err += diff * diff;
+            energy += v * v;
+        }
+        require(std::sqrt(err / energy) < .001, "Draft FP8 projection mismatch");
+    }
+}
+
 // Compare against a separately expanded BF16 provider, including a
 // partially accepted tail, sparse selection, hot-ring wrap and rewind.
 void checkDraftAttention() {
     constexpr int cap = 2112, hot = 512, entry = 32 * 448, row = 32 * 256;
     Buffer<B> source((cap + 7) * 512), live(hot * 512), pe(cap * 64), kva(7 * 576), q(7 * row), gate(7 * row);
     Buffer<B> w(entry * 512), expanded((cap + 8) * entry), suffix(7 * entry), refPe(cap * 64);
-    Buffer<B> expected(7 * row), actual(7 * row), refQ(7 * row), scratch(3 << 20);
+    Buffer<B> expected(7 * row), actual(7 * row), refQ(7 * row), scratch(5 << 20);
     Buffer<float> sink(32);
     Buffer<int> positions(3), selected(8 * 512), chosen(8 * 512);
     std::mt19937 rng(554);
@@ -30,6 +146,7 @@ void checkDraftAttention() {
     GPU(cublasCreate(&handle));
     Matmul mm{nullptr, handle, scratch.ptr};
     mm.configure(0, false, false);
+    mm.imma = turingAttention(0);
     Attn a{};
     a.kvb = {w.ptr, nullptr, entry, 512};
     a.sink = sink.ptr;
@@ -654,6 +771,10 @@ template <int Heads, int Length> void checkAttention(int first) {
 } // namespace
 
 void testAttention() {
+    checkImmaReuse();
+    checkWindowOutputRows();
+    checkDraftCorrection();
+    checkDraftProjection();
     checkDraftAttention();
     checkLatentSpill();
     checkKV();
