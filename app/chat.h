@@ -1,5 +1,6 @@
 #pragma once
 #include "structured.h"
+#include <string_view>
 
 namespace hy {
 using std::string;
@@ -136,17 +137,18 @@ inline Request parse(const meta::Value &doc, Request r) {
         if (r.k == -1)
             r.k = 0;
     }
-    for (auto name : {"temperature", "top_p", "frequency_penalty", "presence_penalty"}) {
+    for (auto name : {"temperature", "top_p", "frequency_penalty", "presence_penalty", "repetition_penalty"}) {
         if (!doc.HasMember(name) || doc[name].IsNull())
             continue;
         require(doc[name].IsNumber(), "Expected numeric sampling value");
         double v = doc[name].GetDouble();
-        if (string(name) == "temperature")
+        const std::string_view key(name);
+        if (key == "temperature")
             r.temperature = v;
-        else if (string(name) == "top_p")
+        else if (key == "top_p")
             r.p = v;
         else
-            require(v == 0, "Unsupported penalty");
+            require(v == (key == "repetition_penalty" ? 1 : 0), "Unsupported penalty");
     }
     if (doc.HasMember("stop") && !doc["stop"].IsNull()) {
         auto addStop = [&](const Value &s) {
