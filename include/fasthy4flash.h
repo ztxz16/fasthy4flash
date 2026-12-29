@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +24,8 @@ struct Options {
     double ssdCache = 0; // GiB of hot CPU experts backed by mapped checkpoint shards
     double cache = -1;   // GiB per device for routed experts and draft, negative means automatic
     bool vision = false, history = false, fastPrefill = true, gpu = false, graph = true, disk = false;
+    // Default to IMMA only for native INT4 on SM75. False keeps standard prefill precision.
+    std::optional<bool> immaPrefill;
     // Bound nonzero rewind in compact mode. Keep at least 32 rows for
     // small forward passes, and never more than a full chunk.
     bool compactSliding = false;

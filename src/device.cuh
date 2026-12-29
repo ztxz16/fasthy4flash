@@ -133,22 +133,218 @@ __global__ void residualNorm(HC hc, B *streams, const B *y, const B *shared, con
                              ProjectionReady ready = {}) {
     int t = threadIdx.x;
     ready.wait();
-    float sum = 0, val[4];
+    int tok = blockIdx.x;
+    uint2 yv = reinterpret_cast<const uint2 *>(y + tok * Hidden)[t];
+    uint2 sv = shared ? reinterpret_cast<const uint2 *>(shared + tok * Hidden)[t] : uint2{};
+    float val[4], sum = 0;
+    const B *yp = reinterpret_cast<const B *>(&yv), *sp = reinterpret_cast<const B *>(&sv);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        int p = blockIdx.x * Hidden + t + i * 768;
-        val[i] = shared ? roundB(f(y[p]) + f(shared[p])) : f(y[p]);
+        val[i] = shared ? roundB(f(yp[i]) + f(sp[i])) : f(yp[i]);
         sum = fmaf(val[i], val[i], sum);
     }
     float r = rsqrtf(reduce(sum) / Hidden + 1e-5f);
+    uint2 pw = reinterpret_cast<const uint2 *>(hc.post)[t];
+    const B *pp = reinterpret_cast<const B *>(&pw);
+    float v[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int col = t + i * 768;
-        float v = roundB(roundB(val[i] * r) * f(hc.post[col]));
+    for (int i = 0; i < 4; ++i)
+        v[i] = roundB(roundB(val[i] * r) * f(pp[i]));
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int p = (blockIdx.x * 4 + j) * Hidden + col;
-            streams[p] = b(fmaf(v, post[blockIdx.x * 4 + j], f(streams[p])));
+    for (int j = 0; j < 4; ++j) {
+        float g = post[tok * 4 + j];
+        auto *ptr = reinterpret_cast<uint2 *>(streams + (tok * 4 + j) * Hidden) + t;
+        uint2 ho = *ptr;
+        B hp[4];
+        *reinterpret_cast<uint2 *>(hp) = ho;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            hp[i] = b(fmaf(v[i], g, f(hp[i])));
+        *ptr = *reinterpret_cast<uint2 *>(hp);
+    }
+}
+// Single-pass fused post-residual norm + 4-stream update + next iHC dot/mix + pre-norm.
+// Processes 4 tokens per CTA (768 threads, 4 consecutive channels/thread) so the
+// 384 KiB hc.fn table is reused 4x from L2 and the 48 MiB residual tensor h is read
+// and written exactly once instead of four times.
+template <int Rows = 8>
+__global__ void __launch_bounds__(768, 1)
+fusedResidualHyperMixNorm(HC hcPrev, HC hcNext, B *streams, const B *y, const B *shared, B *xOut,
+                          float *post, int n) {
+    constexpr int T = 4;
+    const int tid = threadIdx.x, lane = tid % 32, warpId = tid / 32;
+    const int base = blockIdx.x * T;
+    const int valid = min(T, n - base);
+    __shared__ __align__(16) B sVal[T][Hidden]; // Keep normalized rows in shared memory across reductions.
+    __shared__ float sm[36][24];
+    __shared__ float postOld[T][4], invY[T], sqInv[T], gates[T][4], invX[T];
+    if (tid < T * 4) {
+        int t = tid / 4, j = tid % 4;
+        postOld[t][j] = t < valid ? post[(base + t) * 4 + j] : 0.f;
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float sum = 0;
+        if (t < valid) {
+            uint2 yv = __ldcs(reinterpret_cast<const uint2 *>(y + (base + t) * Hidden) + tid);
+            uint2 sv = shared ? __ldcs(reinterpret_cast<const uint2 *>(shared + (base + t) * Hidden) + tid) : uint2{};
+            const B *yp = reinterpret_cast<const B *>(&yv), *sp = reinterpret_cast<const B *>(&sv);
+            B vp[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = shared ? roundB(f(yp[k]) + f(sp[k])) : f(yp[k]);
+                vp[k] = b(v);
+                sum = fmaf(v, v, sum);
+            }
+            reinterpret_cast<uint2 *>(sVal[t])[tid] = *reinterpret_cast<uint2 *>(vp);
+        }
+        sum = warp(sum);
+        if (!lane)
+            sm[t][warpId] = sum;
+    }
+    __syncthreads();
+    if (warpId < T) {
+        float tot = warp(lane < 24 ? sm[warpId][lane] : 0.f);
+        if (!lane)
+            invY[warpId] = rsqrtf(tot / Hidden + 1e-5f);
+    }
+    __syncthreads();
+    uint2 pw = __ldg(reinterpret_cast<const uint2 *>(hcPrev.post) + tid);
+    const B *pp = reinterpret_cast<const B *>(&pw);
+    float postW[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        postW[k] = f(pp[k]);
+    uint2 hv[T][4];
+    float sq[T]{};
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (t < valid) {
+            uint2 vv = reinterpret_cast<const uint2 *>(sVal[t])[tid];
+            const B *vp = reinterpret_cast<const B *>(&vv);
+            float v[4];
+            float r = invY[t];
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                v[k] = roundB(roundB(f(vp[k]) * r) * postW[k]);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                float g = postOld[t][s];
+                auto *ptr = reinterpret_cast<uint2 *>(streams + ((base + t) * 4 + s) * Hidden) + tid;
+                uint2 ho = __ldcs(ptr);
+                B hp[4];
+                *reinterpret_cast<uint2 *>(hp) = ho;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    B nb = b(fmaf(v[k], g, f(hp[k])));
+                    hp[k] = nb;
+                    float fv = f(nb);
+                    sq[t] = fmaf(fv, fv, sq[t]);
+                }
+                uint2 packed = *reinterpret_cast<uint2 *>(hp);
+                __stcs(ptr, packed);
+                hv[t][s] = packed;
+            }
+        }
+        float sTot = warp(sq[t]);
+        if (!lane)
+            sm[t][warpId] = sTot;
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float dot[T]{};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float4 w = __ldg(reinterpret_cast<const float4 *>(hcNext.fn + r * (4 * Hidden) + s * Hidden) + tid);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if (t < valid) {
+                    B hp[4];
+                    *reinterpret_cast<uint2 *>(hp) = hv[t][s];
+                    dot[t] = fmaf(f(hp[0]), w.x, dot[t]);
+                    dot[t] = fmaf(f(hp[1]), w.y, dot[t]);
+                    dot[t] = fmaf(f(hp[2]), w.z, dot[t]);
+                    dot[t] = fmaf(f(hp[3]), w.w, dot[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float dt = warp(dot[t]);
+            if (!lane)
+                sm[4 + r * T + t][warpId] = dt;
+        }
+    }
+    __syncthreads();
+    if (warpId < T) {
+        float tot = warp(lane < 24 ? sm[warpId][lane] : 0.f);
+        if (!lane)
+            sqInv[warpId] = rsqrtf(tot / (Hidden * 4) + 1e-5f);
+    }
+    __syncthreads();
+    for (int idx = warpId; idx < Rows * T; idx += 24) {
+        int r = idx / T, t = idx % T;
+        float dt = warp(lane < 24 ? sm[4 + idx][lane] : 0.f);
+        if (!lane && t < valid) {
+            float a = sig(dt * sqInv[t] * hcNext.scale[r / 4] + hcNext.base[r]);
+            if (r < 4)
+                gates[t][r] = a + 1e-6f;
+            else
+                post[(base + t) * 4 + (r - 4)] = 2.f * a + 1e-6f;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float msq = 0;
+        if (t < valid) {
+            float g0 = gates[t][0], g1 = gates[t][1], g2 = gates[t][2], g3 = gates[t][3];
+            B h0[4], h1[4], h2[4], h3[4], vp[4];
+            *reinterpret_cast<uint2 *>(h0) = hv[t][0];
+            *reinterpret_cast<uint2 *>(h1) = hv[t][1];
+            *reinterpret_cast<uint2 *>(h2) = hv[t][2];
+            *reinterpret_cast<uint2 *>(h3) = hv[t][3];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float acc = fmaf(g0, f(h0[k]), 0.f);
+                acc = fmaf(g1, f(h1[k]), acc);
+                acc = fmaf(g2, f(h2[k]), acc);
+                acc = fmaf(g3, f(h3[k]), acc);
+                float v = roundB(acc);
+                vp[k] = b(v);
+                msq = fmaf(v, v, msq);
+            }
+            reinterpret_cast<uint2 *>(sVal[t])[tid] = *reinterpret_cast<uint2 *>(vp);
+        }
+        msq = warp(msq);
+        if (!lane)
+            sm[t][warpId] = msq;
+    }
+    __syncthreads();
+    if (warpId < T) {
+        float tot = warp(lane < 24 ? sm[warpId][lane] : 0.f);
+        if (!lane)
+            invX[warpId] = rsqrtf(tot / Hidden + 1e-5f);
+    }
+    __syncthreads();
+    uint2 gw = __ldg(reinterpret_cast<const uint2 *>(hcNext.gamma) + tid);
+    const B *gp = reinterpret_cast<const B *>(&gw);
+    float gamma[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        gamma[k] = f(gp[k]);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (t < valid) {
+            uint2 vv = reinterpret_cast<const uint2 *>(sVal[t])[tid];
+            const B *vp = reinterpret_cast<const B *>(&vv);
+            float r = invX[t];
+            B out[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                out[k] = b(roundB(f(vp[k]) * r) * gamma[k]);
+            __stcs(reinterpret_cast<uint2 *>(xOut + (base + t) * Hidden) + tid,
+                   *reinterpret_cast<uint2 *>(out));
         }
     }
 }

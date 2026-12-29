@@ -577,7 +577,7 @@ struct Store::Allocations {
 };
 Store::~Store() = default;
 Store::Store(const string &dir, const Options &o, int first, int end,
-             const std::function<bool(bool)> &prepareRanks)
+             const std::function<RankLayout(bool)> &prepareRanks)
     : mem(std::make_unique<Allocations>(dir)) {
     auto cfg = load(Path(dir) / "config.json");
     auto &c = field(cfg, "text_config");
@@ -670,7 +670,8 @@ Store::Store(const string &dir, const Options &o, int first, int end,
     const int parts = model.format == Format::Int4 && tensorParallel(o) ? o.tp : 1;
     // Account for rank scratch and sliding rings before computing the
     // automatic expert budget. The callback also checks duplex transfers.
-    const bool streamExperts = prepareRanks && prepareRanks(parts > 1);
+    const auto layout = prepareRanks ? prepareRanks(parts > 1) : RankLayout{};
+    const bool streamExperts = layout.streamExperts;
     auto upload = [&](int rank, const Tensor &t) -> const void * {
         if (rank <= 0)
             return device(t);
@@ -688,7 +689,7 @@ Store::Store(const string &dir, const Options &o, int first, int end,
     // scratch path may opt in. Embeddings and absorbed MLA use direct
     // weight pointers. Draft sizes stay independent of the cache split.
     auto linear = [&](const string &key, int n, int k, bool allowFP8 = false, bool compact = false,
-                      int rank = -1) {
+                      int rank = -1, int owner = -1) {
         const string w = key + ".weight";
         const bool f8 = files.tensors.count(w + "_scale");
         require(!f8 || allowFP8, "Unsupported FP8 projection " + key);
@@ -705,19 +706,21 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             return t;
         };
         auto t = slice(files.get(w, f8 ? "F8_E4M3" : "BF16", {rows, k}));
+        if (owner < 0)
+            owner = rank;
         if (quant && compact && !f8 && k % 256 == 0) {
             DenseEncoder pack(t.bytes);
             transfers.encode(pack, t);
             if (pack.size() < t.bytes) {
                 Tensor blob{pack.data(), "U8", {}, pack.size()};
-                return pack.view(upload(rank, blob), n, k);
+                return pack.view(upload(owner, blob), n, k);
             }
         }
-        MatrixView out{upload(rank, t), nullptr, n, k};
+        MatrixView out{upload(owner, t), nullptr, n, k};
         if (f8) {
             require(n % 128 == 0 && k % 128 == 0, "Non-block FP8 " + key);
             auto scales = slice(files.get(w + "_scale", "BF16", {rows / 128, k / 128}));
-            out.scale = static_cast<const B *>(upload(rank, scales));
+            out.scale = static_cast<const B *>(upload(owner, scales));
             for (size_t i = 0; i < scales.bytes; i += sizeof(B)) {
                 B bits;
                 std::memcpy(&bits, scales.data + i, sizeof(bits));
@@ -725,6 +728,31 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             }
         }
         return out;
+    };
+    // Each sliding attention owner consumes only its own heads. Split
+    // the input columns of O and the corresponding FP8 scale columns at
+    // load time. No second layout or all-gather is needed for decode.
+    auto splitOutput = [&](Layer &l, const string &key) {
+        constexpr int cols = 64 * 256;
+        bool fp8 = files.tensors.count(key + "_scale");
+        auto scatter = [&](const Tensor &t, int rows, bool scales) {
+            size_t pitch = t.bytes / rows, stripe = pitch / parts;
+            std::vector<Byte> panel(rows * stripe);
+            for (int r = 0; r < parts; ++r) {
+                for (int i = 0; i < rows; ++i)
+                    std::memcpy(panel.data() + i * stripe, t.data + i * pitch + r * stripe, stripe);
+                auto ptr = upload(r, {panel.data(), t.type, {}, panel.size()});
+                auto &out = l.tensors[r].out;
+                if (scales)
+                    out.scale = static_cast<const B *>(ptr);
+                else
+                    out = {ptr, nullptr, Hidden, cols / parts};
+            }
+        };
+        scatter(files.get(key, fp8 ? "F8_E4M3" : "BF16", {Hidden, cols}), Hidden, false);
+        if (fp8)
+            scatter(files.get(key + "_scale", "BF16", {Hidden / 128, cols / 128}), Hidden / 128, true);
+        return l.tensors.front().out;
     };
     auto hc = [&](string p, string gamma, string after, bool last = false) {
         return HC{fp(p + "fn", last ? 4 : 8, 4 * Hidden), fp(p + "base", last ? 4 : 8),
@@ -772,10 +800,20 @@ Store::Store(const string &dir, const Options &o, int first, int end,
                 l.tensors[r].*field = linear(key, n, k, fp8, pack, r);
             return l.tensors.front().*field;
         };
-        l.a.qb = project(&TensorShard::qb, a + "q_b_proj", heads * 256, 1024, true, false);
-        l.a.kvb = project(&TensorShard::kvb, a + "kv_b_proj", heads * 448, 512, false, heads == 64);
-        l.a.gate = project(&TensorShard::gate, a + "linear_gate", heads * 256, Hidden, true, false);
-        l.a.out = project(&TensorShard::out, a + "o_proj", Hidden, heads * 256, true, false);
+        bool near = heads == 32 && layout.pairs && o.fastPrefill && o.mla != Mla::Off &&
+                    (!i || (files.tensors.count(a + "linear_gate.weight_scale") &&
+                            files.tensors.count(a + "q_b_proj.weight_scale") &&
+                            files.tensors.count(a + "o_proj.weight_scale")));
+        if (!near)
+            l.a.qb = project(&TensorShard::qb, a + "q_b_proj", heads * 256, 1024, true, false);
+        if (parts == 1 || heads == 64 || o.mla == Mla::Off || !layout.relay)
+            l.a.kvb = project(&TensorShard::kvb, a + "kv_b_proj", heads * 448, 512, false, heads == 64);
+        if (!near)
+            l.a.gate = project(&TensorShard::gate, a + "linear_gate", heads * 256, Hidden, true, false);
+        if (heads == 64 && layout.pairs && o.fastPrefill)
+            l.a.out = splitOutput(l, a + "o_proj.weight");
+        else if (!near)
+            l.a.out = project(&TensorShard::out, a + "o_proj", Hidden, heads * 256, true, false);
         require(bool(l.a.qb.scale) == bool(l.a.gate.scale), "Mismatched Q/gate formats");
         l.a.qnorm = bf(a + "q_a_layernorm.weight", 1024);
         l.a.knorm = bf(a + "kv_a_layernorm.weight", 512);
@@ -805,32 +843,66 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             };
             l.gate = copy("gate_proj", ptr);
             l.up = copy("up_proj", ptr + bytes);
-        } else if (parts > 1 && i) {
-            // Rank zero produces the router packet. Assign its shared
-            // stripe to rank one. Keep the stripes contiguous so cuBLAS
-            // can still process each original panel separately.
-            auto distribute = [&](MatrixView TensorShard::*field, const string &name) {
-                auto t = files.get(dense + name + ".weight", "BF16", {Width, Hidden});
-                size_t stripe = t.bytes / parts;
-                for (int r = 1; r < parts; ++r) {
-                    int count = r == 1 ? 2 : 1;
-                    t.bytes = stripe * count;
-                    l.tensors[r].*field = {upload(r, t), nullptr, count * (Width / parts), Hidden};
-                    t.data += t.bytes;
-                }
-            };
-            distribute(&TensorShard::gateProj, "gate_proj");
-            distribute(&TensorShard::upProj, "up_proj");
-        } else {
-            l.gate = project(&TensorShard::gateProj, dense + "gate_proj", width, Hidden);
-            l.up = project(&TensorShard::upProj, dense + "up_proj", width, Hidden);
+        } else if (parts == 1 || !i) {
+            if (parts == 4 && !i && layout.pairs && o.fastPrefill) {
+                // Align each shard to 256 columns for 12-bit down-projection packing.
+                // Give the remote pair smaller shards to limit its memory use.
+                static constexpr int cols[4] = {3584, 3584, 3328, 3328};
+                auto splitRows = [&](MatrixView TensorShard::*field, const string &name) {
+                    auto t = files.get(dense + name + ".weight", "BF16", {width, Hidden});
+                    size_t off = 0;
+                    for (int r = 0; r < 4; ++r) {
+                        size_t bytes = size_t(cols[r]) * Hidden * sizeof(B);
+                        Tensor sub{t.data + off, t.type, {cols[r], Hidden}, bytes, t.file};
+                        off += bytes;
+                        DenseEncoder pack(bytes);
+                        transfers.encode(pack, sub);
+                        if (pack.size() < bytes) {
+                            Tensor blob{pack.data(), "U8", {}, pack.size()};
+                            l.tensors[r].*field = pack.view(upload(r, blob), cols[r], Hidden);
+                        } else
+                            l.tensors[r].*field = {upload(r, sub), nullptr, cols[r], Hidden};
+                    }
+                    return l.tensors.front().*field;
+                };
+                l.gate = splitRows(&TensorShard::gateProj, "gate_proj");
+                l.up = splitRows(&TensorShard::upProj, "up_proj");
+            } else {
+                l.gate = project(&TensorShard::gateProj, dense + "gate_proj", width, Hidden);
+                l.up = project(&TensorShard::upProj, dense + "up_proj", width, Hidden);
+            }
         }
-        l.down = project(&TensorShard::downProj, dense + "down_proj", Hidden, width);
+        if (parts == 1 || !i) {
+            if (parts == 4 && !i && layout.pairs && o.fastPrefill) {
+                static constexpr int cols[4] = {3584, 3584, 3328, 3328};
+                auto t = files.get(dense + "down_proj.weight", "BF16", {Hidden, width});
+                size_t pitch = t.bytes / Hidden, colOff = 0;
+                for (int r = 0; r < 4; ++r) {
+                    size_t stripe = size_t(cols[r]) * sizeof(B);
+                    std::vector<Byte> panel(Hidden * stripe);
+                    for (int row = 0; row < Hidden; ++row)
+                        std::memcpy(panel.data() + row * stripe, t.data + row * pitch + colOff, stripe);
+                    colOff += stripe;
+                    Tensor sub{panel.data(), t.type, {Hidden, cols[r]}, panel.size()};
+                    DenseEncoder pack(panel.size());
+                    pack.append(panel.data(), 0, panel.size());
+                    if (pack.size() < panel.size()) {
+                        Tensor blob{pack.data(), "U8", {}, pack.size()};
+                        l.tensors[r].downProj = pack.view(upload(r, blob), Hidden, cols[r]);
+                    } else
+                        l.tensors[r].downProj = {upload(r, sub), nullptr, Hidden, cols[r]};
+                }
+                l.down = l.tensors.front().downProj;
+                l.localDown = true;
+            } else
+                l.down = project(&TensorShard::downProj, dense + "down_proj", Hidden, width);
+        }
         if (i) {
             l.router = linear(m + "gate", Experts, Hidden, false, true);
             l.bias = fp(m + "gate.e_score_correction_bias", Experts);
             l.in = linear(m + "routed_expert_down_proj", Width, Hidden, false, true);
-            l.out = project(&TensorShard::routed, m + "routed_expert_up_proj", Hidden, Width);
+            if (parts == 1)
+                l.out = linear(m + "routed_expert_up_proj", Hidden, Width, false, true);
         }
         if (memoryLayer(i)) {
             auto &e = l.mem;
@@ -972,9 +1044,104 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             static_cast<const B *>(device(files.get(root + "confidence_head.proj.weight", "BF16", {1, 3200})));
         d.bias = bf(root + "confidence_head.proj.bias", 1);
     }
+    size_t draftBytes = stats.deviceBytes - targetBytes;
     size_t free = 0, total = 0;
-    GPU(cudaMemGetInfo(&free, &total));
     constexpr size_t GiB = 1ul << 30;
+    // Decide after the attention, embedding and draft allocations. Preserve
+    // explicit per-rank expert limits and leave room for graph capture.
+    if (parts > 1) {
+        bool paired = parts == 4 && layout.relay && o.fastPrefill && !o.spread && !o.exchange && !o.gpu;
+        int begin = std::max(1, first);
+        size_t latentBytes = 0, pairBytes = 0;
+        for (int i = first; i < end; ++i) {
+            if (!model.layers[i].a.kvb.n)
+                latentBytes += 32 * 448 * 512 * sizeof(B);
+            if (!model.layers[i].a.qb.n) {
+                size_t elems = 32ul * 256 * (1024 + 2 * Hidden);
+                if (!i)
+                    pairBytes += (elems * 3 / 2 + (16ul << 20)) / 2; // Layer 0 BF16 12-bit packed (~42 MiB/GPU)
+                else
+                    pairBytes += (elems + elems / (128 * 128) * sizeof(B)) / 2;
+            }
+        }
+        for (int r = 0; paired && r < 2; ++r) {
+            GPU(cudaSetDevice(r));
+            if (r)
+                paired = tryPeerAccess(1, 0);
+            size_t avail = 0;
+            GPU(cudaMemGetInfo(&avail, &total));
+            GPU(cudaSetDevice(0));
+            double limit = o.deviceCache.empty() ? o.cache : o.deviceCache[r];
+            size_t reserved = limit < 0 ? GiB : size_t(limit * GiB);
+            if (!r && limit >= 0)
+                reserved -= std::min(reserved, draftBytes);
+            size_t panels = size_t(end - begin) * Width * Hidden * sizeof(B) * (r ? 3 : 1);
+            paired &= avail >= panels + (r ? 0 : latentBytes) + pairBytes + reserved + (128u << 20);
+        }
+        for (int i = first; i < end; ++i) {
+            auto &l = model.layers[i];
+            if (!l.a.kvb.n) {
+                string name = "model.layers." + to_string(i) + ".self_attn.kv_b_proj";
+                for (int r = 0; r < parts; ++r)
+                    l.tensors[r].kvb = linear(name, 32 * 448, 512, false, false, r, paired ? 0 : r);
+                l.a.kvb = l.tensors.front().kvb;
+                l.nearKvb = paired;
+            }
+            if (!l.a.qb.n) {
+                auto name = "model.layers." + to_string(i) + ".self_attn.";
+                bool pack0 = !i;
+                for (int r = 0; r < parts; ++r) {
+                    int owner = paired ? r % 2 : r;
+                    auto &w = l.tensors[r];
+                    w.qb = linear(name + "q_b_proj", 8192, 1024, true, pack0, r, owner);
+                    w.gate = linear(name + "linear_gate", 8192, Hidden, true, pack0, r, owner);
+                    w.out = linear(name + "o_proj", Hidden, 8192, true, pack0, r, owner);
+                }
+                l.a.qb = l.tensors[0].qb;
+                l.a.gate = l.tensors[0].gate;
+                l.a.out = l.tensors[0].out;
+                l.nearMla = paired;
+            }
+            if (!i)
+                continue;
+            l.pairedFFN = paired;
+            string m = "model.layers." + to_string(i) + ".mlp.", dense = m + "shared_experts.";
+            if (paired) {
+                // Keep shared FFN and routed up-projection as single contiguous
+                // matrices on their owning near-pair rank instead of 3-4 stripes.
+                l.gate = linear(dense + "gate_proj", Width, Hidden, false, false, -1, 1);
+                l.up = linear(dense + "up_proj", Width, Hidden, false, false, -1, 1);
+                l.down = linear(dense + "down_proj", Hidden, Width, false, true, -1, 1);
+                l.out = linear(m + "routed_expert_up_proj", Hidden, Width, false, true, -1, 0);
+            } else {
+                // Rank one also owns rank zero's gate/up panels in striped mode.
+                auto distribute = [&](MatrixView TensorShard::*field, const string &name) {
+                    auto t = files.get(dense + name + ".weight", "BF16", {Width, Hidden});
+                    size_t stripe = t.bytes / parts;
+                    for (int r = 1; r < parts; ++r) {
+                        int count = r == 1 ? 2 : 1;
+                        t.bytes = stripe * count;
+                        auto ptr = upload(r, t);
+                        l.tensors[r].*field = {ptr, nullptr, count * (Width / parts), Hidden};
+                        t.data += t.bytes;
+                    }
+                };
+                distribute(&TensorShard::gateProj, "gate_proj");
+                distribute(&TensorShard::upProj, "up_proj");
+                for (int r = 0; r < parts; ++r) {
+                    auto &w = l.tensors[r];
+                    w.downProj = linear(dense + "down_proj", Hidden, Width, false, true, r, r);
+                    w.routed = linear(m + "routed_expert_up_proj", Hidden, Width, false, true, r, r);
+                }
+                l.down = l.tensors.front().downProj;
+                l.out = l.tensors.front().routed;
+            }
+        }
+        targetBytes = stats.deviceBytes - draftBytes;
+        if (paired)
+            fprintf(stderr, "TP shared FFN on rank 1, routed output on rank 0\n");
+    }
+    GPU(cudaMemGetInfo(&free, &total));
     const size_t fixedStride = gguf ? 0 : expertBytes(model.format);
     if (gguf) {
         std::vector<uint32_t>().swap(gguf->temp);
@@ -983,7 +1150,6 @@ Store::Store(const string &dir, const Options &o, int first, int end,
         for (auto &[_, m] : files.files)
             madvise(const_cast<Byte *>(m.data), m.bytes, MADV_DONTNEED);
     }
-    size_t draftBytes = stats.deviceBytes - targetBytes;
     auto allowance = [&](double limit, size_t avail, size_t draft) {
         if (limit < 0)
             return avail > GiB ? avail - GiB : size_t(0);
@@ -1013,6 +1179,9 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             size_t bytes = allowance(request, avail, rank ? 0 : draftBytes);
             if (o.gpu)
                 bytes = allExperts / o.tp;
+            if (std::min(bytes, allExperts) > avail)
+                fprintf(stderr, "RANK %d avail=%.4f GiB need=%.4f GiB\n", rank, double(avail) / GiB,
+                        double(std::min(bytes, allExperts)) / GiB);
             require(std::min(bytes, allExperts) <= avail, "Expert budget exceeds rank memory");
             plan.free[rank] = std::min(bytes, allExperts);
             budget += plan.free[rank];
@@ -1023,6 +1192,44 @@ Store::Store(const string &dir, const Options &o, int first, int end,
     int lastDense = Layers - o.layers;
     require(budget >= expertBudget(std::min(end, lastDense)), "Expert budget cannot hold GPU-only layers");
     const bool spread = o.spread || o.exchange;
+    auto allocateRank = [&](int r, size_t bytes) {
+        GPU(cudaSetDevice(r));
+        auto &buf = mem->remote.emplace_back(r, nullptr).second;
+        auto rc = cudaMalloc(&buf, bytes);
+        GPU(cudaSetDevice(0));
+        GPU(rc);
+        return static_cast<Byte *>(buf);
+    };
+    Transfers::Destinations next{};
+    if (parts > 1 && layout.relay && !spread && o.fastPrefill) {
+        // Keep both projections on the owner. On twoPairs topologies also
+        // place the partially resident tail layer as whole local experts so
+        // prefill avoids TP W1/W2 PCIe gather and can stream cold experts on all 4 GPUs.
+        PlacementPlan local = plan;
+        if (layout.pairs && model.format == Format::Int4) {
+            local.ep = true;
+            for (int i = firstExpert; i < end; ++i) {
+                auto &layer = model.layers[i];
+                int got = local.split(Experts, layer.ranks);
+                if (!got)
+                    break;
+                layer.localExperts = true;
+            }
+        } else {
+            int whole = local.reserveStripes(end - firstExpert);
+            for (int i = firstExpert; i < firstExpert + whole; ++i) {
+                auto &layer = model.layers[i];
+                require(local.split(Experts, layer.ranks) == Experts, "Incomplete local expert layer");
+                layer.localExperts = true;
+            }
+        }
+        for (int r = 0; r < o.tp; ++r) {
+            plan.free[r] -= local.used[r];
+            plan.used[r] += local.used[r];
+            if (local.used[r])
+                next[r] = allocateRank(r, local.used[r]);
+        }
+    }
     require(o.tp > 1 || std::min(budget, allExperts) <= free, "Expert budget exceeds free VRAM");
     // Pin directly after first touch so the kernel cannot swap out the
     // first layers while the rest of the checkpoint is still being read.
@@ -1035,6 +1242,9 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             pinLimit = size_t(pages) * page / 8 * 7;
         direct = allExperts - budget <= pinLimit;
     }
+    bool pinCold = !direct && layout.pairs && !o.disk && o.fastPrefill && model.format == Format::Int4 &&
+                   budget < allExperts && allExperts - budget <= (2ull << 30);
+    coldPinned = pinCold;
     // Spread by expert count. Equal byte quotas would leave fewer
     // resident experts in layers whose GGUF blocks are larger.
     size_t remaining = allExperts / Experts;
@@ -1045,7 +1255,12 @@ Store::Store(const string &dir, const Options &o, int first, int end,
         remaining -= stride;
         if (o.tp > 1) {
             plan.stride = stride;
-            keep = plan.split(keep, layer.ranks);
+            if (layer.localExperts) {
+                keep = 0;
+                for (const auto &s : layer.ranks)
+                    keep = std::max(keep, s.part.end);
+            } else
+                keep = plan.split(keep, layer.ranks);
         }
         require(keep == Experts || (!o.gpu && i >= lastDense),
                 "Not enough aligned slices to hold GPU-only layers");
@@ -1073,11 +1288,9 @@ Store::Store(const string &dir, const Options &o, int first, int end,
                 if (p.begin == p.end)
                     continue;
                 size_t bytes = rowBytes * p.width * planes * (p.end - p.begin);
-                GPU(cudaSetDevice(r));
-                auto &buf = mem->remote.emplace_back(r, nullptr).second;
-                auto rc = cudaMalloc(&buf, bytes);
-                GPU(cudaSetDevice(0));
-                GPU(rc);
+                void *buf = layer.localExperts ? next[r] : allocateRank(r, bytes);
+                if (layer.localExperts)
+                    next[r] += bytes;
                 destinations[r] = static_cast<Byte *>(buf);
                 if (scale)
                     (planes == 1 ? w.downScale : w.guScale) = static_cast<const B *>(buf);
@@ -1102,6 +1315,9 @@ Store::Store(const string &dir, const Options &o, int first, int end,
                                !mem->host.back()->pin())) {
                     mem->unpin();
                     direct = false;
+                } else if (coldPinned && !mem->host.back()->pin()) {
+                    mem->unpin();
+                    coldPinned = false;
                 }
                 if (n == Width) {
                     if (scale)

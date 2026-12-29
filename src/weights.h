@@ -24,6 +24,9 @@ constexpr int HostTile = 64;
 static_assert(Width % HostTile == 0 && HostTile * sizeof(B) % 64 == 0);
 constexpr size_t Matrix = size_t(Width) * Width;
 enum class Format { BF16, Int4, NVFP4, GGUF };
+inline bool useImmaPrefill(const Options &o, Format format, bool allSm75) {
+    return allSm75 && o.fastPrefill && o.immaPrefill.value_or(format == Format::Int4);
+}
 // Per projection: packed E2M1, E4M3 scales per 16 columns and one FP32
 // multiplier. Padding keeps the next matrix aligned for vector loads.
 constexpr size_t NvMatrix = Matrix / 2 + Matrix / 16 + 128;
@@ -95,8 +98,8 @@ struct Attn {
     const float *sink;
     Index index{};
 };
-// Complete output rows, including whole FP8 scale tiles. Rank zero uses
-// the same views as its peers, with no unsplit copy of these weights.
+// Complete output rows, except for split-K sliding O on paired links.
+// Each view owns whole FP8 scale tiles, with no unsplit copy.
 struct TensorShard {
     MatrixView qb, kvb, gate, out;
     MatrixView gateProj, upProj, downProj, routed;
@@ -111,6 +114,11 @@ struct Layer {
     const float *bias = nullptr;
     Expert experts{}, cold{};
     std::vector<Shard> ranks;
+    bool localExperts = false;
+    bool pairedFFN = false;
+    bool localDown = false;
+    bool nearKvb = false;
+    bool nearMla = false;
     std::vector<TensorShard> tensors;
     // The shared expert assigns the coordinator's rows to rank one.
     // Prefill and decode both write panels in the original row order.
@@ -180,13 +188,19 @@ struct Promotions {
     int counts[Experts], map[Experts], hot[Experts], cold[Experts];
     int recent[Experts], moved;
 };
+struct RankLayout {
+    bool streamExperts;
+    bool relay;
+    bool pairs = false;
+};
 struct Store {
     Model model{};
     Stats stats;
     bool projectionScalesFit = true;
     bool direct = false; // All host INT4 planes are DMA-ready and UVA mapped.
+    bool coldPinned = false; // Cold host INT4 experts are pinned for multi-GPU DMA streaming.
     Store(const std::string &, const Options &, int first, int end,
-          const std::function<bool(bool)> &prepareRanks = {});
+          const std::function<RankLayout(bool)> &prepareRanks = {});
     ~Store();
     int exchangeWindow() const;
     Promotions *decodePlan = nullptr; // Mapped per-layer storage owned by the engine.

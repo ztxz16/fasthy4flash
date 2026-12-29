@@ -23,6 +23,7 @@ void help() {
   --context N --chunk N --batch N --history --kv bf16|fp8|fp4 --kvmem N --threads N --load-threads N --pp N --tp N --ep N --dp N --cache GiB[,GiB...] --engram cpu|mmap|disk|cuda
   --layers N --spread --exchange auto|off|N --host-mb MiB --device-mb MiB
   --gpu | --disk [--ssd-cache GiB] --no-graph --no-fast-prefill --cuda-profile --tokenize --port N
+  --prefill-imma | --no-prefill-imma (default on for native INT4 on SM75, chunks >= 256 rows)
   --mla off|native|flashinfer (native: BF16 or FP8 latent, flashinfer: BF16)
   --dfly N (0..7) --draft-model FILE --confidence auto|F (0..1) --model-name ID
 )";
@@ -205,6 +206,8 @@ int run(int argc, char **argv) {
             opt.disk = true;
         } else if (arg == "--no-fast-prefill")
             opt.fastPrefill = false;
+        else if (arg == "--prefill-imma" || arg == "--no-prefill-imma")
+            opt.immaPrefill = arg == "--prefill-imma";
         else if (arg == "--no-graph")
             opt.graph = false;
         else if (arg == "--think")

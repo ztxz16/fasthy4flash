@@ -17,6 +17,21 @@
 
 namespace hy {
 namespace {
+struct MlaPanels {
+    const B *w[4];
+};
+// Co-located K panels are separate allocations. Parallelize over
+// tokens and heads without altering the sequential K reduction.
+__global__ void absorbPanels(MlaPanels panels, const B *x, B *out) {
+    int head = blockIdx.y, pos = blockIdx.z * 32 + head;
+    const B *w = panels.w[head / 8] + head % 8 * 448 * 512;
+    int col = blockIdx.x * 128 + threadIdx.x;
+    float value = 0;
+#pragma unroll 8
+    for (int i = 0; i < 192; ++i)
+        value = fmaf(f(w[i * 512 + col]), f(x[pos * 256 + i]), value);
+    out[pos * 512 + col] = b(value);
+}
 // Independent CTA roles publish MLA and index data in one pass. Only
 // the rotary attention heads depend on completion of the TP projections.
 __global__ void publishLatent(Cache c, const int *base, const B *k, const B *kva, B *q,
@@ -58,29 +73,40 @@ __global__ void countRecent(const Task *t, int n, int *hist) {
 // For short verification blocks the router and the input projection
 // reuse the same BF16 weights across all queries. Preserve dotRow's
 // eight-element chunks, warp reduction and output rounding.
-template <int N>
+template <int N, int Rows = 1>
 __global__ void projectRoutes(MatrixView router, MatrixView in, const B *x, float *scores, Task *tasks, int n) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int i = ((blockIdx.x * blockDim.x + threadIdx.x) / 32) * Rows;
     bool score = i < Experts;
     auto w = score ? router : in;
     int row = score ? i : i - Experts;
-    float sum[N]{};
+    float sum[Rows][N]{};
 #pragma unroll 2
     for (int col = (threadIdx.x % 32) * 8; col < Hidden; col += 256) {
-        int index = row * Hidden + col;
-        Vec a = w.tails ? restore(w, index) : vec(static_cast<const B *>(w.w) + index);
+        Vec a[Rows];
 #pragma unroll
-        for (int t = 0; t < N; ++t)
-            sum[t] = dot8(a, vec(x + min(t, n - 1) * Hidden + col), sum[t]);
+        for (int j = 0; j < Rows; ++j) {
+            int index = (row + j) * Hidden + col;
+            a[j] = w.tails ? restore(w, index) : vec(static_cast<const B *>(w.w) + index);
+        }
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            Vec v = vec(x + min(t, n - 1) * Hidden + col);
+#pragma unroll
+            for (int j = 0; j < Rows; ++j)
+                sum[j][t] = dot8(a[j], v, sum[j][t]);
+        }
     }
 #pragma unroll
     for (int t = 0; t < N; ++t) {
-        float v = warp(sum[t]);
-        if (threadIdx.x % 32 == 0 && t < n) {
-            if (score)
-                scores[t * Experts + row] = sig(v);
-            else
-                tasks[t].x[row] = b(v);
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            float v = warp(sum[j][t]);
+            if (threadIdx.x % 32 == 0 && t < n) {
+                if (score)
+                    scores[t * Experts + row + j] = sig(v);
+                else
+                    tasks[t].x[row + j] = b(v);
+            }
         }
     }
 }
@@ -190,13 +216,15 @@ struct Engine::Impl {
     cudaStream_t s;
     Matmul mm;
     Grouped group;
-    int *counters, *input, *control, *result, *answer, *chosen;
+    int *counters, *input, *control, *result, *answer, *chosen, *hostActive;
     float *tmp, *post, *scores, *logits, *groupScores;
     unsigned *mixCounts;
     B *h, *x, *y, *qa, *kva, *k, *q, *kv, *gate, *att, *shared, *gu, *up, *mid, *gpuOut, *cpuOut, *routed;
     B *keys, *queries, *weights, *memInput, *memStage, *memProj, *memX;
     Byte *prefetch[2]{};
-    int window = 0;
+    int window = 0, window1 = 0;
+    bool windowLocalDownPreloaded = false;
+    bool promotePending = false;
     bool exchanging = false;
     Task *packets, *cpuPacket;
     // Live state across a suspended MoE. All transient GEMM and attention
@@ -287,10 +315,10 @@ struct Engine::Impl {
         // Only the official INT4 checkpoint splits non-expert projections.
         bool defer = tensorParallel(o);
         if (o.tp > 1 && !defer)
-            stripes.init(o.tp, n, o.deviceMB, false, o.batch);
+            stripes.init(o.tp, n, o.deviceMB, false, res);
         for (int rank = 1; rank < o.dp; ++rank) {
-            require(!stripes.staged() && tryPeerAccess(0, rank), "Attention DP needs bidirectional peer access");
             auto &worker = *stripes.ranks[rank - 1];
+            require(worker.direct && tryPeerAccess(0, rank), "Attention DP needs bidirectional peer access");
             GPU(cudaSetDevice(rank));
             worker.slots = worker.alloc<Placement>(o.batch);
             worker.pos = worker.alloc<int>(3) + 2;
@@ -372,6 +400,7 @@ struct Engine::Impl {
         result = res.allocate<int>(n);
         answer = res.allocate<int>(n, true);
         chosen = res.allocate<int>(n * 512);
+        hostActive = res.allocate<int>(1, true);
         tmp = res.allocate<float>(n * 216);
         mixCounts = res.allocate<unsigned>(2 * MaxVerifyRows);
         GPU(cudaMemsetAsync(mixCounts, 0, 2 * MaxVerifyRows * sizeof(unsigned), s));
@@ -453,15 +482,17 @@ struct Engine::Impl {
                        !o.disk && !o.ssdCache && opts.pp == 1 && opts.dp == 1;
             };
             if (!defer)
-                return streaming();
-            stripes.init(o.tp, n, o.deviceMB, tensor, o.batch);
+                return RankLayout{streaming(), stripes.relaying()};
+            bool split = tensor && cacheUnits(o, 64, false) == 448;
+            stripes.init(o.tp, n, o.deviceMB, tensor, res, split);
+            if (split && span && stripes.relaying())
+                stripes.relay.image = res.allocate<ImageSpan>(1, true);
             if (stripes.mesh && o.graph)
                 stripes.graphStorage(res.dev);
             // Smaller TP tiles can trigger split-K. Do not round partial
             // FP32 sums to BF16 before the final reduction.
             if (tensor)
                 GPU(cublasSetMathMode(res.handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
-            bool split = tensor && !stripes.staged() && cacheUnits(o, 64, false) == 448;
             int length = std::min(o.context, 512 + rewindRows);
             for (int i = first; i < end; ++i) {
                 if (sparse(i))
@@ -473,7 +504,7 @@ struct Engine::Impl {
                 if (split)
                     stripes.slidingCache(c, o.batch);
             }
-            return streaming();
+            return RankLayout{streaming(), stripes.relaying(), stripes.twoPairs()};
         };
         if (resident)
             prepareRanks(!resident->model.vocab.empty());
@@ -487,6 +518,10 @@ struct Engine::Impl {
                 GPU(cudaSetDevice(device));
             }
         mm.configure(device, opts.fastPrefill, store->projectionScalesFit);
+        mm.imma = useImmaPrefill(opts, store->model.format, allSm75);
+        stripes.imma = mm.imma;
+        if (!device && mm.imma)
+            fprintf(stderr, "PREFILL IMMA enabled (SM75, rows >= 256)\n");
         if (o.exchange && o.dfly && store->stats.hostLayers) {
             candidateRoutes = res.allocate<int>(Layers * MaxVerifyRows * Routes);
             for (int i = first; i < end; ++i)
@@ -574,6 +609,8 @@ struct Engine::Impl {
                 }
             }
         }
+        if (store->coldPinned && !res.upload)
+            res.enableUpload();
         if (overlap && store->model.layers[Layers - 1].resident == 0) {
             int cut = 1;
             while (store->model.layers[cut].resident == Experts)
@@ -605,12 +642,12 @@ struct Engine::Impl {
         memoryGates<<<dim3(4, n), 768, 0, s>>>(e, memProj, n, h, post);
         memoryAdd<<<n, 768, 0, s>>>(e, memProj + 4 * n * Hidden, h, post, input + 1);
     }
-    void hyper(HC hc, int n, int rows = 8) {
+    void hyper(HC hc, int n, int rows = 8, PeerRows peers = {}) {
         if (opts.fastPrefill && n >= 32 && rows == 8)
             hyperDotTile<<<dim3(24, (n + 7) / 8), 128, 0, s>>>(hc, h, tmp, n);
         else
             hyperDot<<<dim3(rows * 24, n), 128, 0, s>>>(hc, h, tmp, rows);
-        hyperMixNorm<<<n, 768, 0, s>>>(hc, h, tmp, x, post, rows);
+        hyperMixNorm<<<n, 768, 0, s>>>(hc, h, tmp, x, post, rows, peers);
     }
     // The last tile of each row can finish the mix while other rows
     // still reduce. A single row benefits from a separate launch.
@@ -635,11 +672,21 @@ struct Engine::Impl {
         int blocks = opts.tp == 4 ? stripes.prefetchBlocks(w, 768) : 0;
         hyperMixNorm<<<n + blocks, 768, 0, s>>>(hc, h, tmp, x, post, 8, peers, w.w, n);
     }
-    void attention(const Layer &l, int i, int n) {
+    void attention(const Layer &l, int i, int n, bool earlyGate) {
         auto &a = l.a;
         auto c = caches[i];
         int heads = sparse(i) ? 32 : 64;
         bool distributed = heads == 64 && !l.tensors.empty() && c.peer[0];
+        SlidingPlan sliding;
+        sliding.localOutput = distributed && a.out.n == Hidden;
+        sliding.earlyGate = earlyGate;
+        if (earlyGate)
+            stripes.startWindowGate(mm, l, n);
+        if (sliding.localOutput && n >= 256) {
+            bool perRowDirect = n > rewindRows && !c.image && stripes.twoPairs() && !stripes.ticket &&
+                                mm.imma && mm.transient;
+            stripes.publishHidden(s, x, n, y, perRowDirect);
+        }
         if (batching)
             c.rows = layout;
         else if (current)
@@ -650,14 +697,90 @@ struct Engine::Impl {
             ix.weight = {};
         }
         bool absorbed = heads == 32 && opts.mla != Mla::Off;
+        bool nearMla = absorbed && l.nearMla && stripes.twoPairs();
+        const int length = seq().used + n;
+        const int maxGroups = (length + 3) / 4;
+        const size_t kvExpElems = size_t(length) * 16 * 448;
+        const size_t sparseElems = indexQueries ? (sparseBlocksBytes(n, maxGroups) + sizeof(B) - 1) / sizeof(B) : 0;
+        const size_t latentElems = size_t(length) * 512;
+        const size_t peElems = size_t(length) * 64;
+        const size_t kvbElems = 16 * 448 * 512;
+        auto align128 = [](size_t v) { return (v + 127) & ~size_t(127); };
+        const size_t gap0Elems = size_t(opts.chunk) * (64 * 256 + 64 * 448) - size_t(n) * 32 * 256;
+        const size_t need0 = align128(kvExpElems) + align128(sparseElems);
+        const size_t need1 = align128(kvExpElems) + align128(latentElems) + align128(peElems) +
+                             kvbElems + align128(sparseElems);
+        const size_t peerMidCap = size_t(opts.chunk) * Routes * Width;
+        const bool nearPairKvb = l.nearKvb && stripes.twoPairs();
+        const bool baseExpandEligible =
+            absorbed && opts.fastPrefill && packWindows && mm.legacy && n >= 256 && !c.rows &&
+            c.units == LatentBF16 && !a.kvb.scale && !a.kvb.tails &&
+            (nearPairKvb || l.tensors.empty());
+        // Direct expansion needs a contiguous latent prefix. Once KVMem
+        // wraps, only the segmented gather can resolve logical positions.
+        const bool contiguous = !c.cold || seq().highWater <= c.hot;
+        const bool canExpandMla = baseExpandEligible && contiguous && maxGroups <= FlashMaxSparseGroups &&
+                                  need0 <= gap0Elems && (!nearPairKvb || need1 <= peerMidCap);
+        const size_t gate1Elems = size_t(n) * 16 * 256;
+        auto calcSegCap = [&](size_t availElems, bool needOrig) -> int {
+            auto segNeed = [&](int s) -> size_t {
+                size_t tok = size_t(s) * 4;
+                size_t sp = (sparseBlocksBytes(n, s) + sizeof(B) - 1) / sizeof(B);
+                return align128(tok * 16 * 448) + align128(tok * 512) + align128(tok * 64) +
+                       (needOrig ? align128(size_t(s) * 2) : 0) + align128(sp);
+            };
+            int lo = 0, hi = std::min(maxGroups, FlashMaxSparseGroups);
+            while (lo < hi) {
+                int mid = (lo + hi + 1) / 2;
+                if (segNeed(mid) <= availElems)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            return lo;
+        };
+        const size_t fixed0Long = 2 * align128(size_t(maxGroups) * 2) + 128 +
+                                  (l.tensors.empty() ? 2 : 1) * align128(size_t(n) * 64);
+        const int maxSeg0 = (baseExpandEligible && !canExpandMla && gap0Elems > fixed0Long)
+                                ? calcSegCap(gap0Elems - fixed0Long, false) : 0;
+        const size_t stateAcc1Elems = align128(size_t(n) * 16 * 256 * 2);
+        const size_t stateMS1Elems = align128(size_t(n) * 64);
+        const size_t state1Elems = stateAcc1Elems + stateMS1Elems;
+        constexpr size_t stateOutGuardBytes = 33ul << 20;
+        const bool stateInOut1 =
+            baseExpandEligible && !canExpandMla && nearPairKvb && !stripes.coldPrefetched &&
+            stripes.ranks.front()->outBytes >= stateOutGuardBytes + state1Elems * sizeof(B) &&
+            size_t(stripes.ranks.front()->mm.scratch - stripes.ranks.front()->out) * sizeof(B) >=
+                stateOutGuardBytes + state1Elems * sizeof(B);
+        const size_t stateMid1Elems = stateInOut1 ? 0 : state1Elems;
+        const bool gate1FitsInput = size_t(n) * (Hidden + 1024) + gate1Elems <= peerMidCap;
+        const int multiMax1Gate =
+            (baseExpandEligible && !canExpandMla && nearPairKvb && nearMla && gate1FitsInput &&
+             peerMidCap > gate1Elems + kvbElems + stateMid1Elems)
+                ? calcSegCap(peerMidCap - gate1Elems - kvbElems - stateMid1Elems, true) : 0;
+        const bool localGate1Long = multiMax1Gate >= 256;
+        const size_t usedTop1 = (localGate1Long ? gate1Elems : 0) + kvbElems;
+        const int singlePassMax1 = (baseExpandEligible && !canExpandMla && nearPairKvb && peerMidCap > usedTop1)
+                                       ? calcSegCap(peerMidCap - usedTop1, true) : 0;
+        const int multiPassMax1 =
+            (baseExpandEligible && !canExpandMla && nearPairKvb && peerMidCap > usedTop1 + stateMid1Elems)
+                ? calcSegCap(peerMidCap - usedTop1 - stateMid1Elems, true) : 0;
+        const bool canExpandMlaLong =
+            baseExpandEligible && !canExpandMla && maxSeg0 >= 64 && (!nearPairKvb || multiPassMax1 >= 64);
+        const bool localGate1 =
+            nearMla && gate1FitsInput &&
+            (canExpandMla ? (need1 + gate1Elems <= peerMidCap) : (canExpandMlaLong && localGate1Long));
         // The absorbed queries must survive sparse selection. In a TP
         // decode graph, index scores can use the native split-K buffer
         // until the attention kernel takes it over on the same stream.
         bool indexed = indexQueries && stripes.ticket && mla.split && !mm.legacy && !ix.query.scale &&
                        groups <= MlaWorkspace::SplitFloatsPerRow;
         bool decodeRows = n == 1 || (mm.verify && n <= MaxVerifyRows);
-        bool earlyKey = absorbed && !stripes.staged() && !l.tensors.empty() && (!indexQueries || indexed) && decodeRows;
+        bool earlyKey = absorbed && !l.tensors.empty() && !stripes.relaying() &&
+                        (!indexQueries || indexed) && decodeRows;
         bool gated = earlyKey && stripes.mesh && mla.split;
+        bool keepQuery = absorbed && !l.nearKvb && !l.tensors.empty() && stripes.relaying() &&
+                         opts.fastPrefill && n >= 32;
         // The worker's mid buffer holds the local gate beyond its Q
         // scratch. Leave room for all 32 output heads in front of the
         // local latent rows and gate factors.
@@ -687,7 +810,10 @@ struct Engine::Impl {
             indexNormalize<true><<<dim3(1, n), 128, 0, res.side>>>(input, ix, keys, queries, c);
             GPU(cudaEventRecord(res.finished, res.side));
         }
-        bool direct = !absorbed && n == 1 && !batching && !stripes.staged();
+        // Only the non-distributed one-row expansion writes directly
+        // into the coordinator's KV cache from its worker kernels.
+        bool direct = !absorbed && n == 1 && !batching &&
+                      (l.tensors.empty() || distributed || !stripes.relaying());
         if (publish) {
             int blocks = AttentionPeers::Blocks + stripes.prefetchBlocks(a.gate, 256, n, 3 << 20);
             if (projectWindowInput)
@@ -698,12 +824,15 @@ struct Engine::Impl {
                     input, c, a, qa, kva, k, heads, stripes.attentionPeers(x));
         } else if (direct)
             latentNormalize<<<2, 256, 0, s>>>(input, c, a, qa, kva, k, heads);
-        else
-            normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k);
+        else {
+            bool compactPe = distributed && sliding.localOutput && n > rewindRows && !c.image;
+            normQK<<<dim3(n, 2), 256, 0, s>>>(a, qa, kva, k, compactPe ? keys : nullptr);
+            sliding.compactPe = compactPe;
+            sliding.overlapInput = compactPe && n >= 256 && stripes.twoPairs();
+        }
         B *expanded = c.units == 448 ? nullptr : kv;
         // The attention producer and output projection must agree on where
         // the assembled heads live. Only consecutive rows can share a base.
-        SlidingPlan sliding;
         sliding.publish = n == 1 || batching || (publish && stripes.ticket && n <= rewindRows && !mm.legacy);
         sliding.projectRing = distributed && sliding.publish && !batching && n > 1 && c.units == 448 && a.qb.scale;
         // Waiting in every CTA is more expensive on the wider TP2 shard.
@@ -723,14 +852,21 @@ struct Engine::Impl {
                 w.gate = t.gate;
             }
             auto query = rank ? MatrixView{} : ix.query;
-            const B *latent = rank ? src + n * Hidden : qa;
+            const B *latent = (nearMla ? rank % 2 : rank) ? src + n * Hidden : qa;
             const B *key = rank ? latent + n * 1024 : k;
             if (distributed) {
+                auto dst = stripes.target(att, rank);
+                if (sliding.localOutput && rank)
+                    dst = stripes.ranks[rank - 1]->out;
+                const B *peSrc = sliding.compactPe ? keys : kva;
                 if (opts.tp == 2)
-                    return stripes.sliding<32>(local, rank, n, w, c, input, src, latent, key, kva, q, att,
+                    return stripes.sliding<32>(local, rank, n, w, c, input, src, latent, key, peSrc, q, dst,
                                                rewindRows, packWindows, opts.fastPrefill, current, sliding);
-                return stripes.sliding<16>(local, rank, n, w, c, input, src, latent, key, kva, q, att,
-                                           rewindRows, packWindows, opts.fastPrefill, current, sliding);
+                stripes.sliding<16>(local, rank, n, w, c, input, src, latent, key, peSrc, q, dst,
+                                    rewindRows, packWindows, opts.fastPrefill, current, sliding);
+                if (sliding.localOutput)
+                    stripes.windowOutput(local, l.tensors[rank].out, n, rank, att, q);
+                return;
             }
             if (earlyKey) {
                 B *part = rank ? stripes.ranks[rank - 1]->mid + n * (Hidden + 1024) : q;
@@ -762,33 +898,81 @@ struct Engine::Impl {
                     return Op{mat, in, dst + rank * mat.n, int(l.tensors.size()) * mat.n};
                 };
                 size_t plane = size_t(n) * heads * 256;
-                local.run(n, op(w.qb, latent, stripes.destination(rank, q)),
-                          op(w.gate, src, stripes.destination(rank, gate, plane)),
-                          absorbed ? Op{} : op(w.kvb, key, stripes.destination(rank, kv, 2 * plane)),
+                Op qb = keepQuery && rank ? Op{w.qb, latent, stripes.localQuery(rank, n)}
+                                          : op(w.qb, latent, stripes.target(q, rank));
+                if (nearMla)
+                    qb = op(w.qb, latent, q);
+                local.run(n, qb,
+                          op(w.gate, src, nearMla ? gate : stripes.target(gate, rank, plane)),
+                          absorbed ? Op{} : op(w.kvb, key, stripes.target(kv, rank, 2 * plane)),
                           {query, latent, queries});
+                if (keepQuery && rank)
+                    stripes.rotary(local.stream, n, rank, q);
             }
         };
         if (l.tensors.empty())
             expand(mm, 0, x);
-        else {
+        else if (nearMla) {
+            auto &r = *stripes.ranks.front();
+            auto peer = r.mm;
+            peer.verify = mm.verify;
+            peer.imma = mm.imma;
+            peer.transient = mm.transient ? r.out : nullptr;
+            peer.partitions = 4;
+            auto local = mm;
+            local.partitions = 4;
+            B *g1Buf = localGate1 ? (r.mid + peerMidCap - gate1Elems) : nullptr;
+            GPU(cudaEventRecord(stripes.signal, s));
+            GPU(cudaSetDevice(1));
+            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+            GPU(cudaMemcpyAsync(r.mid, x, size_t(n) * Hidden * sizeof(B), cudaMemcpyDeviceToDevice, r.stream));
+            GPU(cudaMemcpyAsync(r.mid + size_t(n) * Hidden, qa, size_t(n) * 1024 * sizeof(B),
+                                cudaMemcpyDeviceToDevice, r.stream));
+            const B *pQa = r.mid + size_t(n) * Hidden;
+            // Group projections by input so each rank quantizes qa and x once.
+            Op qb1{l.tensors[1].qb, pQa, q + l.tensors[1].qb.n, 32 * 256};
+            Op qb3{l.tensors[3].qb, pQa, q + 3 * l.tensors[3].qb.n, 32 * 256};
+            Op gt1 = localGate1 ? Op{l.tensors[1].gate, r.mid, g1Buf, 16 * 256}
+                                : Op{l.tensors[1].gate, r.mid, gate + l.tensors[1].gate.n, 32 * 256};
+            Op gt3 = localGate1 ? Op{l.tensors[3].gate, r.mid, g1Buf + 8 * 256, 16 * 256}
+                                : Op{l.tensors[3].gate, r.mid, gate + 3 * l.tensors[3].gate.n, 32 * 256};
+            peer.run(n, qb1, qb3, gt1, gt3);
+            GPU(cudaEventRecord(r.ready, r.stream));
+            GPU(cudaSetDevice(0));
+            Op qb0{l.tensors[0].qb, qa, q, 32 * 256};
+            Op qb2{l.tensors[2].qb, qa, q + 2 * l.tensors[2].qb.n, 32 * 256};
+            Op gt0{l.tensors[0].gate, x, gate, 32 * 256};
+            Op gt2{l.tensors[2].gate, x, gate + 2 * l.tensors[2].gate.n, 32 * 256};
+            local.run(n, qb0, qb2, {ix.query, qa, queries}, gt0, gt2);
+            GPU(cudaStreamWaitEvent(s, r.ready));
+        } else {
             Broadcast inputs{x, Hidden, qa, absorbed ? nullptr : k};
             if (publish)
                 inputs.source = Broadcast::Mid;
             if (distributed)
-                inputs.window = {input, a.sink, kva, 64 / opts.tp, c.rows};
+                inputs.window = {input, a.sink, sliding.compactPe ? keys : kva, 64 / opts.tp, c.rows,
+                                 sliding.compactPe, sliding.earlyGate};
             auto phase = sliding.inputTicket || latentTicket ? Stripes::Phase::Fused : Stripes::Phase::All;
+            if (sliding.localOutput)
+                phase = Stripes::Phase::PairReduce;
             stripes.parallel(mm, n, inputs, expand, distributed || fuseValues, phase, {&l, &TensorShard::gate});
-            if (stripes.staged()) {
-                int width = heads * 256;
-                size_t plane = size_t(n) * width;
-                stripes.collect(s, q, n, width, width / opts.tp);
-                stripes.collect(s, gate, n, width, width / opts.tp, plane);
+            if (keepQuery)
+                stripes.rotary(s, n, 0, q);
+            else if (!sliding.localOutput && (!distributed || !stripes.exchangeWindow(n, opts.fastPrefill)))
+                stripes.collect(s, distributed ? att : q, n, heads * 256);
+            if (!distributed) {
+                size_t plane = size_t(n) * heads * 256;
+                stripes.collect(s, gate, n, heads * 256, plane);
                 if (!absorbed)
-                    stripes.collect(s, kv, n, heads * 448, heads * 448 / opts.tp, 2 * plane);
+                    stripes.collect(s, kv, n, heads * 448, 2 * plane);
             }
         }
         if (distributed) {
-            bool exchange = stripes.mesh && opts.fastPrefill && n >= 32;
+            if (sliding.localOutput) {
+                stripes.finishPairs(s, reinterpret_cast<float *>(q), y, n, Hidden, nullptr, cpuOut);
+                return attentionResidual(l, n, {});
+            }
+            bool exchange = stripes.exchangeWindow(n, opts.fastPrefill);
             if (exchange)
                 stripes.exchangeHeads(mm, n, att);
             return attentionOutput(l, n, sliding.publish || exchange);
@@ -804,7 +988,9 @@ struct Engine::Impl {
                 int tiles = scoreInline ? HistoryTiles : indexQueries ? 16 : 0;
                 publishLatent<<<dim3(17 + tiles, n), 128, 0, s>>>(
                     c, input, k, kva, q, ready, ix, keys, queries, weights, scoreInline ? mla.split : nullptr, groups);
-            } else
+            } else if (!c.image && !fuseValues && n >= 32)
+                packLatentFast<<<n, 256, 0, s>>>(c, k, kva, q, input);
+            else
                 packLatent<<<dim3(32, n), 64, 0, s>>>(c, k, kva, q, input, ready);
         } else if (heads != 64 || n <= rewindRows)
             packKV<<<dim3(heads, n), 64, 0, s>>>(c, kv, kva, q, input, heads);
@@ -813,8 +999,14 @@ struct Engine::Impl {
             if (n == 1 || batching)
                 indexNormalize<true><<<normalize, 128, 0, s>>>(input, ix, keys, queries, c);
             else {
-                indexNormalize<<<normalize, 128, 0, s>>>(input, ix, keys, queries, c);
-                poolKeys<<<n, 128, 0, s>>>(input, ix, c);
+                if (!c.image && n >= 32)
+                    indexNormalizeFast<<<n, 256, 0, s>>>(input, ix, keys, queries, c, indexQueries);
+                else
+                    indexNormalize<<<normalize, 128, 0, s>>>(input, ix, keys, queries, c);
+                if (!c.image && n >= 32)
+                    poolKeysFast<<<(n + 3) / 4, 128, 0, s>>>(input, ix, c, n);
+                else
+                    poolKeys<<<n, 128, 0, s>>>(input, ix, c);
             }
         }
         if (scoreInline)
@@ -822,7 +1014,10 @@ struct Engine::Impl {
         else if (c.groups && indexQueries)
             selectIndex(s, c, input, n, seq().used, !batching && opts.fastPrefill, queries, weights,
                         earlyKey ? mla.split : groupScores, groups, att, chosen, scoreRows);
-        cold.stage(mm, c, input, chosen, n, verifying ? -1 : seq().highWater);
+        // Segmented expansion fetches every active group exactly once.
+        // Avoid staging the whole cold prefix or a second page map.
+        if (!canExpandMlaLong)
+            cold.stage(mm, c, input, chosen, n, verifying ? -1 : seq().highWater);
         bool tile = opts.fastPrefill && n >= 32 && (heads == 64 || seq().used + n <= 2048);
         auto launch = [&](int rank, cudaStream_t stream) {
             c.rank = rank;
@@ -865,7 +1060,385 @@ struct Engine::Impl {
             else
                 attend<64><<<dim3(heads, n), 256, 0, stream>>>(base, c, q, gate, a.sink, chosen, att);
         };
+        bool oProjDone = false;
         if (absorbed) {
+            // Expand KV in scratch for dense or sparse tiled attention. Decode,
+            // verification and DFly continue to read the original latent cache.
+            if (canExpandMla) {
+                B *kvChunk0 = q + size_t(n) * 32 * 256;
+                void *sparseWork0 = indexQueries ? static_cast<void *>(kvChunk0 + align128(kvExpElems)) : nullptr;
+                if (indexQueries)
+                    launchBuildSparseBlocks(s, input, chosen, n, maxGroups, sparseWork0);
+                if (nearPairKvb) {
+                    auto &r = *stripes.ranks.front();
+                    auto peer = r.mm;
+                    peer.verify = mm.verify;
+                    peer.imma = mm.imma;
+                    peer.transient = r.out;
+                    peer.partitions = 1;
+                    B *kvChunk1 = r.mid;
+                    B *latent1 = kvChunk1 + align128(kvExpElems);
+                    B *pe1 = latent1 + align128(latentElems);
+                    B *kvb1 = pe1 + align128(peElems);
+                    B *kvb3 = kvb1 + 8 * 448 * 512;
+                    void *sparseWork1 = indexQueries ? static_cast<void *>(kvb3 + 8 * 448 * 512) : nullptr;
+                    const B *gate1 = localGate1 ? (r.mid + peerMidCap - gate1Elems) : gate;
+                    auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+                    const size_t xqBytes = align256(size_t(n) * 8192);
+                    const size_t xsBytes = align256(size_t(n) * 64 * sizeof(float));
+                    const size_t att1Off = xqBytes + xsBytes;
+                    const size_t att1Bytes = size_t(n) * 16 * 256 * sizeof(B);
+                    const size_t oProjWork = att1Off + align256(size_t(l.tensors[0].out.n) * 8192) +
+                                             align256(size_t(l.tensors[0].out.n) * 64 * sizeof(float));
+                    const bool bidirAttImma =
+                        nearMla && mm.imma && mm.transient && n >= 256 && mm.isImmaG128(l.tensors[0].out) &&
+                        att1Off + att1Bytes <= (33ul << 20) &&
+                        oProjWork <= size_t(mm.scratch - mm.transient) * sizeof(B) &&
+                        oProjWork <= size_t(r.mm.scratch - r.out) * sizeof(B) &&
+                        r.outBytes >= att1Off + att1Bytes + size_t(n) * Width * sizeof(float);
+                    const bool localAtt1 = bidirAttImma || (att1Bytes <= (32ul << 20));
+                    B *att1 = bidirAttImma ? reinterpret_cast<B *>(reinterpret_cast<Byte *>(r.out) + att1Off)
+                                           : (localAtt1 ? r.out : att);
+                    const bool overlapP2p = !stripes.coldPrefetched && r.upload != nullptr;
+                    GPU(cudaEventRecord(stripes.signal, s));
+                    GPU(cudaSetDevice(1));
+                    GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                    GPU(cudaMemcpyAsync(latent1, c.kv, latentElems * sizeof(B), cudaMemcpyDeviceToDevice, r.stream));
+                    GPU(cudaMemcpyAsync(kvb1, l.tensors[1].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                        cudaMemcpyDeviceToDevice, r.stream));
+                    if (overlapP2p) {
+                        GPU(cudaStreamWaitEvent(r.upload, stripes.signal));
+                        GPU(cudaMemcpyAsync(kvb3, l.tensors[3].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                            cudaMemcpyDeviceToDevice, r.upload));
+                        GPU(cudaMemcpyAsync(pe1, c.pe, peElems * sizeof(B), cudaMemcpyDeviceToDevice, r.upload));
+                        if (indexQueries)
+                            GPU(cudaMemcpyAsync(sparseWork1, sparseWork0, sparseBlocksBytes(n, maxGroups),
+                                                cudaMemcpyDeviceToDevice, r.upload));
+                        GPU(cudaEventRecord(r.uploaded, r.upload));
+                    } else {
+                        GPU(cudaMemcpyAsync(pe1, c.pe, peElems * sizeof(B), cudaMemcpyDeviceToDevice, r.stream));
+                        GPU(cudaMemcpyAsync(kvb3, l.tensors[3].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                            cudaMemcpyDeviceToDevice, r.stream));
+                        if (indexQueries)
+                            GPU(cudaMemcpyAsync(sparseWork1, sparseWork0, sparseBlocksBytes(n, maxGroups),
+                                                cudaMemcpyDeviceToDevice, r.stream));
+                    }
+                    MatrixView mvKvb1{kvb1, nullptr, 8 * 448, 512};
+                    MatrixView mvKvb3{kvb3, nullptr, 8 * 448, 512};
+                    bool halfKv1 = peer.expandKvb(mvKvb1, latent1, length, kvChunk1, 16 * 448, false, true);
+                    if (overlapP2p)
+                        GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
+                    peer.expandKvb(mvKvb3, latent1, length, kvChunk1 + 8 * 448, 16 * 448, true, halfKv1);
+                    if (bidirAttImma)
+                        GPU(cudaEventRecord(r.ready, r.stream));
+                    launchGlobalFlash(r.stream, input, c, q, gate1, a.sink, n, att1, kvChunk1, pe1,
+                                      8, true, indexQueries, maxGroups, sparseWork1, localGate1, localAtt1, halfKv1);
+                    if (!bidirAttImma) {
+                        if (localAtt1)
+                            scatterGlobalAtt<<<(n * 16 * 32 + 255) / 256, 256, 0, r.stream>>>(att1, att, n);
+                        GPU(cudaEventRecord(r.ready, r.stream));
+                    }
+                    GPU(cudaSetDevice(0));
+                    auto local = mm;
+                    local.partitions = 1;
+                    bool halfKv0 = local.expandKvb(l.tensors[0].kvb, c.kv, length, kvChunk0, 16 * 448, false, true);
+                    local.expandKvb(l.tensors[2].kvb, c.kv, length, kvChunk0 + 8 * 448, 16 * 448, true, halfKv0);
+                    if (bidirAttImma)
+                        GPU(cudaEventRecord(res.ready, s));
+                    launchGlobalFlash(s, input, c, q, gate, a.sink, n, att, kvChunk0, c.pe,
+                                      0, true, indexQueries, maxGroups, sparseWork0, false, false, halfKv0);
+                    if (bidirAttImma) {
+                        auto *xq0 = reinterpret_cast<int8_t *>(mm.transient);
+                        auto *xs0 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(mm.transient) + xqBytes);
+                        auto *xq1 = reinterpret_cast<int8_t *>(r.out);
+                        auto *xs1 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(r.out) + xqBytes);
+                        // GPU 0 quantizes its 16 heads locally + over NVLink into GPU 1 r.out (available after expansion).
+                        GPU(cudaStreamWaitEvent(s, r.ready));
+                        quantizeGlobalAttHalf<0><<<(n * 32 + 15) / 16, 256, 0, s>>>(att, n, xq0, xs0, xq1, xs1);
+                        GPU(cudaEventRecord(stripes.signal, s));
+                        // GPU 1 quantizes its 16 heads locally + over NVLink into GPU 0 mm.transient (available after expansion).
+                        GPU(cudaSetDevice(1));
+                        GPU(cudaStreamWaitEvent(r.stream, res.ready));
+                        quantizeGlobalAttHalf<1><<<(n * 32 + 15) / 16, 256, 0, r.stream>>>(att1, n, xq0, xs0, xq1, xs1);
+                        GPU(cudaEventRecord(r.ready, r.stream));
+                        GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                        peer.partitions = 4;
+                        int pMode = 1;
+                        peer.gemm(stripes.stripe(l.tensors[1].out, 1, att, y), n, true, &pMode);
+                        peer.gemm(stripes.stripe(l.tensors[3].out, 3, att, y), n, true, &pMode);
+                        GPU(cudaSetDevice(0));
+                        GPU(cudaStreamWaitEvent(s, r.ready));
+                        local.partitions = 4;
+                        int lMode = 1;
+                        local.gemm(stripes.stripe(l.tensors[0].out, 0, att, y), n, true, &lMode);
+                        local.gemm(stripes.stripe(l.tensors[2].out, 2, att, y), n, true, &lMode);
+                        GPU(cudaSetDevice(1));
+                        GPU(cudaEventRecord(r.ready, r.stream));
+                        GPU(cudaSetDevice(0));
+                        GPU(cudaStreamWaitEvent(s, r.ready));
+                        oProjDone = true;
+                    } else
+                        GPU(cudaStreamWaitEvent(s, r.ready));
+                } else {
+                    auto local = mm;
+                    local.partitions = 1;
+                    const B *kvbW = static_cast<const B *>(a.kvb.w);
+                    for (int half = 0; half < 2; ++half) {
+                        MatrixView mvHalf{kvbW + size_t(half) * 16 * 448 * 512, nullptr, 16 * 448, 512};
+                        bool halfKv = local.expandKvb(mvHalf, c.kv, length, kvChunk0, 16 * 448, half > 0, true);
+                        launchGlobalFlash(s, input, c, q, gate, a.sink, n, att, kvChunk0, c.pe,
+                                          half * 16, false, indexQueries, maxGroups, sparseWork0, false, false, halfKv);
+                    }
+                }
+            } else if (canExpandMlaLong) {
+                B *gap0Base = q + size_t(n) * 32 * 256;
+                size_t off0 = 0;
+                auto *activeGroups0 = reinterpret_cast<int *>(gap0Base + off0);
+                off0 += align128(size_t(maxGroups) * 2);
+                auto *groupToCompact0 = reinterpret_cast<int *>(gap0Base + off0);
+                off0 += align128(size_t(maxGroups) * 2);
+                auto *dNumActive0 = reinterpret_cast<int *>(gap0Base + off0);
+                off0 += 128;
+                auto *stateMS0a = reinterpret_cast<float2 *>(gap0Base + off0);
+                off0 += align128(size_t(n) * 64);
+                float2 *stateMS0b = nullptr;
+                if (l.tensors.empty()) {
+                    stateMS0b = reinterpret_cast<float2 *>(gap0Base + off0);
+                    off0 += align128(size_t(n) * 64);
+                }
+                B *segBuf0 = gap0Base + off0;
+                // GPU 0 FP32 online-softmax accumulators reuse the unused upper halves of att (and gate for 2nd half).
+                auto *stateAcc0a = reinterpret_cast<float *>(att + size_t(n) * 32 * 256);
+                auto *stateAcc0b = reinterpret_cast<float *>(gate + size_t(n) * 32 * 256);
+
+                launchCollectActiveGroups(s, input, chosen, n, maxGroups, groupToCompact0, activeGroups0, dNumActive0);
+                GPU(cudaMemcpyAsync(hostActive, dNumActive0, sizeof(int), cudaMemcpyDeviceToHost, s));
+                GPU(cudaEventRecord(res.ready, s));
+
+                // Overlap GPU 1 kvb1+kvb3 NVLink copy with GPU 0 selectIndex + active-group collection.
+                B *kvb1 = nullptr, *kvb3 = nullptr;
+                float *stateAcc1 = nullptr;
+                float2 *stateMS1 = nullptr;
+                if (nearPairKvb) {
+                    auto &r = *stripes.ranks.front();
+                    size_t top1 = peerMidCap - (localGate1 ? gate1Elems : 0);
+                    kvb1 = r.mid + top1 - kvbElems;
+                    kvb3 = kvb1 + 8 * 448 * 512;
+                    if (stateInOut1) {
+                        auto *outState = reinterpret_cast<Byte *>(r.out) + stateOutGuardBytes;
+                        stateAcc1 = reinterpret_cast<float *>(outState);
+                        stateMS1 = reinterpret_cast<float2 *>(outState + stateAcc1Elems * sizeof(B));
+                    } else {
+                        size_t stateTop1 = top1 - kvbElems;
+                        stateMS1 = reinterpret_cast<float2 *>(r.mid + stateTop1 - stateMS1Elems);
+                        stateAcc1 = reinterpret_cast<float *>(r.mid + stateTop1 - stateMS1Elems - stateAcc1Elems);
+                    }
+                    GPU(cudaSetDevice(r.device));
+                    GPU(cudaMemcpyAsync(kvb1, l.tensors[1].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                        cudaMemcpyDeviceToDevice, r.stream));
+                    GPU(cudaMemcpyAsync(kvb3, l.tensors[3].kvb.w, size_t(8 * 448 * 512) * sizeof(B),
+                                        cudaMemcpyDeviceToDevice, r.stream));
+                    GPU(cudaSetDevice(device));
+                }
+                GPU(cudaEventSynchronize(res.ready));
+                const int hNumActive = std::min(std::max(*hostActive, 0), maxGroups);
+                if (hNumActive > 0) {
+                    const int singleCap = nearPairKvb ? std::min(maxSeg0, singlePassMax1) : maxSeg0;
+                    const bool singlePass = (hNumActive <= singleCap);
+                    const int segStep = singlePass ? hNumActive
+                                                   : (nearPairKvb ? std::min(maxSeg0, multiPassMax1) : maxSeg0);
+                    if (nearPairKvb) {
+                        auto &r = *stripes.ranks.front();
+                        auto peer = r.mm;
+                        peer.verify = mm.verify;
+                        peer.imma = mm.imma;
+                        peer.transient = r.out;
+                        peer.transientLimit = stateInOut1 ? stateOutGuardBytes : 0;
+                        peer.partitions = 1;
+                        const B *gate1 = localGate1 ? (r.mid + peerMidCap - gate1Elems) : gate;
+                        auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+                        const size_t xqBytes = align256(size_t(n) * 8192);
+                        const size_t xsBytes = align256(size_t(n) * 64 * sizeof(float));
+                        const size_t att1Off = xqBytes + xsBytes;
+                        const size_t att1Bytes = size_t(n) * 16 * 256 * sizeof(B);
+                        const size_t oProjWork = att1Off + align256(size_t(l.tensors[0].out.n) * 8192) +
+                                                 align256(size_t(l.tensors[0].out.n) * 64 * sizeof(float));
+                        const bool bidirAttImma =
+                            nearMla && mm.imma && mm.transient && n >= 256 && mm.isImmaG128(l.tensors[0].out) &&
+                            att1Off + att1Bytes <= (33ul << 20) &&
+                            oProjWork <= mm.transientBytes() &&
+                            oProjWork <= size_t(r.mm.scratch - r.out) * sizeof(B) &&
+                            r.outBytes >= att1Off + att1Bytes + size_t(n) * Width * sizeof(float);
+                        const bool localAtt1 = bidirAttImma || (att1Bytes <= (32ul << 20));
+                        B *att1 = bidirAttImma ? reinterpret_cast<B *>(reinterpret_cast<Byte *>(r.out) + att1Off)
+                                               : (localAtt1 ? r.out : att);
+                        MatrixView mvKvb1{kvb1, nullptr, 8 * 448, 512};
+                        MatrixView mvKvb3{kvb3, nullptr, 8 * 448, 512};
+                        auto local = mm;
+                        local.partitions = 1;
+
+                        // Alternate between two compact inputs when the tail of
+                        // the existing workspace is large enough. The remote
+                        // copy and the two attention kernels then overlap the
+                        // next cold gather. No extra persistent allocation.
+                        const size_t nextElems = size_t(segStep) * 4 * 576;
+                        const bool pipeline = !singlePass && c.cold && !stripes.coldPrefetched &&
+                            off0 + size_t(segStep) * 4 * 16 * 448 + 2 * nextElems +
+                                (sparseBlocksBytes(n, segStep) + sizeof(B) - 1) / sizeof(B) <= gap0Elems;
+                        B *staged = gap0Base + gap0Elems;
+                        if (pipeline)
+                            staged -= 2 * nextElems;
+                        for (int segStart = 0; segStart < hNumActive; segStart += segStep) {
+                            const int segCnt = std::min(segStep, hNumActive - segStart);
+                            const int segTokens = segCnt * 4;
+                            const bool isFirst = (segStart == 0);
+                            const bool isLast = (segStart + segCnt >= hNumActive);
+                            const size_t sKvElems = align128(size_t(segTokens) * 16 * 448);
+                            const size_t sLatElems = align128(size_t(segTokens) * 512);
+                            const size_t sPeElems = align128(size_t(segTokens) * 64);
+                            const size_t sOrigElems = align128(size_t(segCnt) * 2);
+                            const size_t sSpBytes = sparseBlocksBytes(n, segCnt);
+
+                            B *kvChunk0 = segBuf0;
+                            int slot = (segStart / segStep) & 1;
+                            B *compactLat0 = pipeline ? staged + slot * nextElems : kvChunk0 + sKvElems;
+                            B *compactPe0 = compactLat0 + sLatElems;
+                            void *sparseWork0 = pipeline ? kvChunk0 + sKvElems : compactPe0 + sPeElems;
+
+                            B *kvChunk1 = r.mid;
+                            B *compactLat1 = kvChunk1 + sKvElems;
+                            B *compactPe1 = compactLat1 + sLatElems;
+                            auto *segOrig1 = reinterpret_cast<int *>(compactPe1 + sPeElems);
+                            void *sparseWork1 = static_cast<void *>(compactPe1 + sPeElems + sOrigElems);
+
+                            if (!isFirst)
+                                GPU(cudaStreamWaitEvent(s, r.ready));
+                            if (!pipeline || isFirst)
+                                launchGatherCompactKvPe(s, activeGroups0 + segStart, segCnt, length, c,
+                                                        seq().highWater, compactLat0, compactPe0);
+                            else
+                                GPU(cudaStreamWaitEvent(s, res.finished));
+                            launchBuildSparseBlocksSeg(s, input, chosen, n, maxGroups, groupToCompact0, segStart,
+                                                       segCnt, sparseWork0);
+                            GPU(cudaEventRecord(stripes.signal, s));
+                            if (pipeline && !isLast) {
+                                int start = segStart + segCnt;
+                                int count = std::min(segStep, hNumActive - start);
+                                B *next = staged + (1 - slot) * nextElems;
+                                GPU(cudaStreamWaitEvent(res.side, stripes.signal));
+                                launchGatherCompactKvPe(res.side, activeGroups0 + start, count, length, c,
+                                                        seq().highWater, next, next + size_t(count) * 4 * 512);
+                                GPU(cudaEventRecord(res.finished, res.side));
+                            }
+
+                            GPU(cudaSetDevice(r.device));
+                            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                            GPU(cudaMemcpyAsync(compactLat1, compactLat0, size_t(segTokens) * 512 * sizeof(B),
+                                                cudaMemcpyDeviceToDevice, r.stream));
+                            GPU(cudaMemcpyAsync(compactPe1, compactPe0, size_t(segTokens) * 64 * sizeof(B),
+                                                cudaMemcpyDeviceToDevice, r.stream));
+                            GPU(cudaMemcpyAsync(segOrig1, activeGroups0 + segStart, size_t(segCnt) * sizeof(int),
+                                                cudaMemcpyDeviceToDevice, r.stream));
+                            GPU(cudaMemcpyAsync(sparseWork1, sparseWork0, sSpBytes,
+                                                cudaMemcpyDeviceToDevice, r.stream));
+                            if (!isLast)
+                                GPU(cudaEventRecord(r.ready, r.stream)); // GPU 1 finished reading seg inputs from GPU 0.
+                            bool halfKv1 = peer.expandKvb(mvKvb1, compactLat1, segTokens, kvChunk1, 16 * 448, false,
+                                                          true);
+                            peer.expandKvb(mvKvb3, compactLat1, segTokens, kvChunk1 + 8 * 448, 16 * 448, true, halfKv1);
+                            if (isLast && bidirAttImma)
+                                GPU(cudaEventRecord(r.ready, r.stream));
+                            launchGlobalFlashSeg(r.stream, input, q, gate1, a.sink, n, att1, kvChunk1, compactPe1,
+                                                 8, true, segCnt, segTokens, segOrig1, sparseWork1,
+                                                 singlePass ? nullptr : stateAcc1, singlePass ? nullptr : stateMS1,
+                                                 isFirst, isLast, localGate1, localAtt1, halfKv1);
+                            if (isLast && !bidirAttImma) {
+                                if (localAtt1)
+                                    scatterGlobalAtt<<<(n * 16 * 32 + 255) / 256, 256, 0, r.stream>>>(att1, att, n);
+                                GPU(cudaEventRecord(r.ready, r.stream));
+                            }
+
+                            GPU(cudaSetDevice(device));
+                            bool halfKv0 = local.expandKvb(l.tensors[0].kvb, compactLat0, segTokens, kvChunk0,
+                                                           16 * 448, false, true);
+                            local.expandKvb(l.tensors[2].kvb, compactLat0, segTokens, kvChunk0 + 8 * 448,
+                                            16 * 448, true, halfKv0);
+                            if (isLast && bidirAttImma)
+                                GPU(cudaEventRecord(res.ready, s));
+                            launchGlobalFlashSeg(s, input, q, gate, a.sink, n, att, kvChunk0, compactPe0,
+                                                 0, true, segCnt, segTokens, activeGroups0 + segStart, sparseWork0,
+                                                 singlePass ? nullptr : stateAcc0a, singlePass ? nullptr : stateMS0a,
+                                                 isFirst, isLast, false, false, halfKv0);
+                        }
+
+                        if (bidirAttImma) {
+                            auto *xq0 = reinterpret_cast<int8_t *>(mm.transient);
+                            auto *xs0 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(mm.transient) + xqBytes);
+                            auto *xq1 = reinterpret_cast<int8_t *>(r.out);
+                            auto *xs1 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(r.out) + xqBytes);
+                            GPU(cudaStreamWaitEvent(s, r.ready));
+                            quantizeGlobalAttHalf<0><<<(n * 32 + 15) / 16, 256, 0, s>>>(att, n, xq0, xs0, xq1, xs1);
+                            GPU(cudaEventRecord(stripes.signal, s));
+                            GPU(cudaSetDevice(r.device));
+                            GPU(cudaStreamWaitEvent(r.stream, res.ready));
+                            quantizeGlobalAttHalf<1><<<(n * 32 + 15) / 16, 256, 0, r.stream>>>(att1, n, xq0, xs0, xq1,
+                                                                                               xs1);
+                            GPU(cudaEventRecord(r.ready, r.stream));
+                            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                            peer.transientLimit = 0;
+                            peer.partitions = 4;
+                            int pMode = 1;
+                            peer.gemm(stripes.stripe(l.tensors[1].out, 1, att, y), n, true, &pMode);
+                            peer.gemm(stripes.stripe(l.tensors[3].out, 3, att, y), n, true, &pMode);
+                            GPU(cudaSetDevice(device));
+                            GPU(cudaStreamWaitEvent(s, r.ready));
+                            local.partitions = 4;
+                            int lMode = 1;
+                            local.gemm(stripes.stripe(l.tensors[0].out, 0, att, y), n, true, &lMode);
+                            local.gemm(stripes.stripe(l.tensors[2].out, 2, att, y), n, true, &lMode);
+                            GPU(cudaSetDevice(r.device));
+                            GPU(cudaEventRecord(r.ready, r.stream));
+                            GPU(cudaSetDevice(device));
+                            GPU(cudaStreamWaitEvent(s, r.ready));
+                            oProjDone = true;
+                        } else {
+                            GPU(cudaStreamWaitEvent(s, r.ready));
+                        }
+                    } else {
+                        auto local = mm;
+                        local.partitions = 1;
+                        const B *kvbW = static_cast<const B *>(a.kvb.w);
+                        for (int segStart = 0; segStart < hNumActive; segStart += segStep) {
+                            const int segCnt = std::min(segStep, hNumActive - segStart);
+                            const int segTokens = segCnt * 4;
+                            const bool isFirst = (segStart == 0);
+                            const bool isLast = (segStart + segCnt >= hNumActive);
+                            const size_t sKvElems = align128(size_t(segTokens) * 16 * 448);
+                            const size_t sLatElems = align128(size_t(segTokens) * 512);
+                            const size_t sPeElems = align128(size_t(segTokens) * 64);
+                            B *kvChunk0 = segBuf0;
+                            B *compactLat0 = kvChunk0 + sKvElems;
+                            B *compactPe0 = compactLat0 + sLatElems;
+                            void *sparseWork0 = static_cast<void *>(compactPe0 + sPeElems);
+                            launchGatherCompactKvPe(s, activeGroups0 + segStart, segCnt, length, c, seq().highWater,
+                                                    compactLat0, compactPe0);
+                            launchBuildSparseBlocksSeg(s, input, chosen, n, maxGroups, groupToCompact0, segStart,
+                                                       segCnt, sparseWork0);
+                            for (int half = 0; half < 2; ++half) {
+                                MatrixView mvHalf{kvbW + size_t(half) * 16 * 448 * 512, nullptr, 16 * 448, 512};
+                                bool halfKv = local.expandKvb(mvHalf, compactLat0, segTokens, kvChunk0, 16 * 448,
+                                                              half > 0, true);
+                                launchGlobalFlashSeg(s, input, q, gate, a.sink, n, att, kvChunk0, compactPe0,
+                                                     half * 16, false, segCnt, segTokens, activeGroups0 + segStart,
+                                                     sparseWork0,
+                                                     singlePass ? nullptr : (half ? stateAcc0b : stateAcc0a),
+                                                     singlePass ? nullptr : (half ? stateMS0b : stateMS0a),
+                                                     isFirst, isLast, false, false, halfKv);
+                            }
+                        }
+                    }
+                }
+            } else {
             // MLA has half the query heads and no expanded KV. Both
             // 512-wide intermediates fit between its queries and gates.
             static_assert(32 * (256 + 2 * 512) <= 64 * (256 + 448) && Experts >= 32);
@@ -878,22 +1451,52 @@ struct Engine::Impl {
                     return;
                 if (l.tensors.empty())
                     return mla.project(mm, a.kvb, key, n, 0, src, dst);
+                if (l.nearKvb) {
+                    if (key && mm.imma && n <= MaxVerifyRows && n > 1 && stripes.twoPairs()) {
+                        MlaPanels panel{};
+                        for (int rank = 0; rank < 4; ++rank)
+                            panel.w[rank] = static_cast<const B *>(l.tensors[rank].kvb.w);
+                        absorbPanels<<<dim3(4, 32, n), 128, 0, s>>>(panel, src, dst);
+                        return;
+                    }
+                    // Absorb and expand next to the MLA cache. Use the
+                    // original per-shard head batch with full token pitch.
+                    auto local = mm;
+                    local.partitions = opts.tp;
+                    for (int rank = 0; rank < opts.tp; ++rank) {
+                        auto w = l.tensors[rank].kvb;
+                        int first = rank * localHeads;
+                        auto x = src + first * (key ? 256 : 512);
+                        auto y = dst + first * (key ? 512 : 256);
+                        if (key && !mm.legacy && n <= MaxVerifyRows)
+                            absorbHeads<<<dim3(16, localHeads, n), 32, 0, s>>>(w, x, nullptr, y, 32);
+                        else if (!key && (n == 1 || (!mm.legacy && n <= MaxVerifyRows)))
+                            projectValues<<<dim3(stripe / 8, n), 256, 0, s>>>(w, x, y, {}, 32);
+                        else
+                            mla.project(local, w, key, n, 0, x, y);
+                    }
+                    return;
+                }
                 int width = localHeads * (key ? 256 : 512);
                 Broadcast heads{src, width};
                 heads.pitch = opts.tp * width;
+                if (key && keepQuery)
+                    heads.source = Broadcast::Mid;
                 if (!key && owners.dst[0])
                     heads.source = Broadcast::Out;
                 unsigned valueTicket = fuseValues ? stripes.ticket : 0;
                 auto phase = fuseValues ? Stripes::Phase::Fused : Stripes::Phase::All;
                 stripes.parallel(mm, n, heads, [&](Matmul &local, int rank, const B *part) {
+                    if (key && keepQuery && rank)
+                        part = stripes.localQuery(rank, n);
+                    B *output = stripes.target(dst, rank);
                     // A cuBLAS GEMV can choose a different reduction when
                     // the head batch changes. Keep decode and verification
                     // independent of both TP degree and accepted length.
                     int pitch = rank ? localHeads : 32;
-                    B *result = stripes.destination(rank, dst);
                     if (key && !mm.legacy && n <= MaxVerifyRows) {
                         absorbHeads<<<dim3(16, localHeads, n), 32, 0, local.stream>>>(
-                            l.tensors[rank].kvb, part, nullptr, result + rank * stripe * 2, pitch);
+                            l.tensors[rank].kvb, part, nullptr, output + rank * stripe * 2, pitch);
                         return;
                     }
                     if (!key && (gated || n == 1 || (!mm.legacy && n <= MaxVerifyRows))) {
@@ -905,17 +1508,17 @@ struct Engine::Impl {
                             scale = {localGate(rank), factor, stripes.outputs(rank * stripe)};
                         }
                         projectValues<<<dim3(stripe / 8, n), 256, 0, local.stream>>>(
-                            l.tensors[rank].kvb, part, result + rank * stripe, scale, pitch,
+                            l.tensors[rank].kvb, part, output + rank * stripe, scale, pitch,
                             stripes.link, valueTicket, rank);
                         return;
                     }
-                    mla.project(local, l.tensors[rank].kvb, key, n, rank, part, result);
+                    mla.project(local, l.tensors[rank].kvb, key, n, rank, part, output);
                 }, gated, phase);
-                int outWidth = key ? 512 : 256;
-                stripes.collect(s, dst, n, 32 * outWidth, localHeads * outWidth);
+                stripes.collect(s, dst, n, 32 * (key ? 512 : 256));
             };
             mla.run(mm, a, c, input, chosen, n, q, gate, proj, proj + n * 32 * 512, scores, att,
                     seq().used, project, owners, gated);
+            }
         } else if (opts.dp == 1)
             launch(0, s);
         else {
@@ -956,7 +1559,41 @@ struct Engine::Impl {
             if (indexQueries)
                 rememberSelection<<<std::min(n, 8), 256, 0, s>>>(input, provider.selected, chosen, n);
         }
-        attentionOutput(l, n, gated);
+        if (nearMla) {
+            if (!oProjDone) {
+                int actMode = 0;
+                size_t actBytes = mm.prepareAct(l.tensors[0].out, att, n, actMode);
+                if (actBytes) {
+                    auto &r = *stripes.ranks.front();
+                    auto peer = r.mm;
+                    peer.verify = mm.verify;
+                    peer.imma = mm.imma;
+                    peer.transient = r.out;
+                    peer.partitions = 4;
+                    GPU(cudaEventRecord(stripes.signal, s));
+                    GPU(cudaSetDevice(1));
+                    GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                    GPU(cudaMemcpyAsync(r.out, mm.transient, actBytes, cudaMemcpyDeviceToDevice, r.stream));
+                    int pMode = actMode;
+                    peer.gemm(stripes.stripe(l.tensors[1].out, 1, att, y), n, true, &pMode);
+                    peer.gemm(stripes.stripe(l.tensors[3].out, 3, att, y), n, true, &pMode);
+                    GPU(cudaEventRecord(r.ready, r.stream));
+                    GPU(cudaSetDevice(0));
+                    auto local = mm;
+                    local.partitions = 4;
+                    int lMode = actMode;
+                    local.gemm(stripes.stripe(l.tensors[0].out, 0, att, y), n, true, &lMode);
+                    local.gemm(stripes.stripe(l.tensors[2].out, 2, att, y), n, true, &lMode);
+                    GPU(cudaStreamWaitEvent(s, r.ready));
+                } else {
+                    stripes.nearPanels(mm, n, {att, a.out.k}, [&](Matmul &part, int rank, const B *src) {
+                        part.run(n, stripes.stripe(l.tensors[rank].out, rank, src, y));
+                    });
+                }
+            }
+            attentionResidual(l, n, {});
+        } else
+            attentionOutput(l, n, gated);
         if (poolAside)
             GPU(cudaStreamWaitEvent(s, res.finished));
     }
@@ -966,11 +1603,14 @@ struct Engine::Impl {
             mm.run(n, {l.a.out, att, y});
         else
             ready = stripes.project(mm, n, l, &TensorShard::out, att, y, published);
+        attentionResidual(l, n, ready);
+    }
+    void attentionResidual(const Layer &l, int n, ProjectionReady ready) {
         if (n <= 8)
             residualInput(n, l.attn, nullptr, l.mlp, ready, l.in, l.router,
                           mm.verify && l.resident == Experts ? stripes.outputs() : PeerRows{});
         else
-            residualNorm<<<n, 768, 0, s>>>(l.attn, h, y, nullptr, post, ready);
+            fusedResidualHyperMixNorm<8><<<(n + 3) / 4, 768, 0, s>>>(l.attn, l.mlp, h, y, nullptr, x, post, n);
     }
     void dense(const Layer &l, int n, cudaStream_t stream = nullptr) {
         Matmul mm = this->mm;
@@ -981,10 +1621,11 @@ struct Engine::Impl {
         // FFN columns. Leave space for one uncompressed projection.
         if (mm.legacy && opts.fastPrefill && n >= 1024 && l.down.k == Width && !prefix) {
             mm.transient = up + n * Width;
+            mm.transientLimit = 0;
             mm.scratch = mid - Width * Hidden;
         }
         if (!l.tensors.empty())
-            return stripes.dense(mm, l, n, x, gu, up, shared);
+            return stripes.dense(mm, l, n, x, gu, up, shared, reinterpret_cast<float *>(att));
         if (n >= 1024 && l.gate.n == Width && opts.fastPrefill &&
             (store->model.format == Format::GGUF || store->model.format == Format::NVFP4)) {
             // The concatenated result fits in gu (sized for the 13824-wide
@@ -1005,15 +1646,34 @@ struct Engine::Impl {
         }
         mm.run(n, {l.down, gu, shared});
     }
-    template <Format F> void expertGPU(const Layer &l, int n, bool directOut = false, bool hostRows = false) {
+    template <Format F>
+    void expertGPU(const Layer &l, int n, bool directOut = false, bool hostRows = false,
+                   CompactTask *locCompact = nullptr, bool alreadyPacked = false, const Task *published = nullptr) {
         bool tiled = n >= 32 && opts.fastPrefill;
+        bool useImma = (F == Format::Int4) && tiled && mm.imma && n >= 256 && locCompact != nullptr;
         if (opts.tp > 1) {
             Stripes::Reduction sum;
             if (hostRows)
                 sum = {routed, hostOut, res.finished};
-            else if (!l.tensors.empty() && l.resident == Experts)
+            else if (stripes.localSum(l, n))
                 sum.dst = routed;
-            stripes.run<F>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1, directOut, sum);
+            else if (!l.localExperts && !l.tensors.empty() && l.resident == Experts)
+                sum.dst = routed;
+            if (useImma) {
+                stripes.runImma(s, l, group, packets, locCompact, mid, gpuOut, n,
+                                opts.ep > 1 || l.localExperts, directOut, sum, alreadyPacked);
+                return;
+            }
+            stripes.run<F>(s, l, group, packets, mid, gpuOut, n, tiled, opts.ep > 1 || l.localExperts,
+                           directOut, sum, published);
+            return;
+        }
+        if (useImma) {
+            if (!alreadyPacked)
+                packCompactTasks<<<(n * Groups + 15) / 16, 256, 0, s>>>(packets, locCompact, n);
+            Shard full{{0, l.resident, 0, Width}, l.experts};
+            group.shardImma(s, n, full, locCompact, mid, nullptr, true);
+            group.shardImma(s, n, full, locCompact, mid, gpuOut, false);
             return;
         }
         if (tiled) {
@@ -1066,38 +1726,76 @@ struct Engine::Impl {
         constexpr size_t fixed = Matrix + 3 * Width * Groups * sizeof(B);
         size_t peerBytes = fixed + (store->model.vocab.empty() ? 0 : Matrix / 2);
         constexpr size_t guard = size_t(256) << 20;
-        size_t capacity = rows * Routes * Width * sizeof(B) / (Matrix / 2);
-        for (int id : {r.device, device}) {
+        size_t outCap = rows * Routes * Width * sizeof(B) / (Matrix / 2);
+        size_t cap[2]{outCap, outCap};
+        for (int rank : {1, 0}) {
+            int id = rank ? r.device : device;
             size_t free, total;
             GPU(cudaSetDevice(id));
             GPU(cudaMemGetInfo(&free, &total));
-            capacity = std::min(capacity, free > guard ? (free - guard) / (id ? peerBytes : fixed) : size_t(0));
+            size_t vramCap = free > guard ? (free - guard) / (rank ? peerBytes : fixed) : size_t(0);
+            cap[rank] = std::min(cap[rank], vramCap);
         }
+        const bool epOnly = store->model.vocab.empty();
         for (int i = 1; i < Layers; ++i) {
-            int keep = store->model.layers[i].resident, need = (Experts - keep + 1) / 2;
-            if (keep && keep < Experts - 1 && size_t(need) <= capacity)
-                window = std::max(window, need);
+            int keep = store->model.layers[i].resident;
+            int rem = Experts - keep;
+            if (!keep || rem < 2 || size_t(rem) > cap[0] + cap[1])
+                continue;
+            // In EP2 the root also runs attention and dense layers during the
+            // transfer, so give the other rank a larger share of cold experts.
+            int n0 = epOnly ? (rem * 44 / 100) : ((rem + 1) / 2);
+            n0 = std::max(1, std::min<int>(n0, int(cap[0])));
+            int n1 = rem - n0;
+            if (size_t(n1) > cap[1]) {
+                n1 = int(cap[1]);
+                n0 = rem - n1;
+            }
+            if (n0 >= 1 && n1 >= 1 && size_t(n0) <= cap[0] && size_t(n1) <= cap[1]) {
+                window = std::max(window, n0);
+                window1 = std::max(window1, n1);
+            }
         }
-        if (!window)
+        if (!window || !window1) {
+            window = window1 = 0;
             return;
+        }
         prefetch[0] = res.allocate<Byte>(window * fixed);
         GPU(cudaSetDevice(r.device));
-        prefetch[1] = r.alloc<Byte>(window * peerBytes);
+        prefetch[1] = r.alloc<Byte>(window1 * peerBytes);
         GPU(cudaSetDevice(device));
     }
     int windowCount(const Layer &l, int n) const {
         int count = Experts - l.resident;
-        if (n < 4096 || !l.resident || count < 2 || count > 2 * window)
+        if (n < 4096 || !l.resident || count < 2 || count > window + window1)
             return 0;
-        return (count + 1) / 2;
+        int n0 = l.tensors.empty() ? (count * 44 / 100) : ((count + 1) / 2);
+        n0 = std::max(1, std::min(n0, window));
+        if (count - n0 > window1)
+            n0 = count - window1;
+        return n0;
     }
-    Shard windowShard(const Layer &l, int n, int rank) const {
+    size_t localDownOffsetBytes(const Layer &l, int n) const {
+        int n0 = windowCount(l, n);
+        if (!n0 || !mm.imma || !opts.fastPrefill || n < 256 || !l.tensors.empty())
+            return 0;
+        size_t downBytes = size_t(n0) * (Matrix / 2);
+        size_t cpuOutBytes = size_t(opts.chunk) * Routes * Width * sizeof(B);
+        // Reserve enough low cpuOut space for the largest IMMA GEMM (o_proj 3072x16384 G128).
+        size_t minTransient = size_t(n) * (16384 + 128 * sizeof(float)) +
+                              size_t(Hidden) * (16384 + 128 * sizeof(float)) + (4ul << 20);
+        if (downBytes + minTransient > cpuOutBytes)
+            return 0;
+        return (cpuOutBytes - downBytes) & ~size_t(255);
+    }
+    Shard windowShard(const Layer &l, int n, int rank, size_t downOff = 0) const {
         int cut = l.resident + windowCount(l, n);
         Partition p{rank ? cut : l.resident, rank ? Experts : cut};
         auto gu = prefetch[rank];
         int count = p.end - p.begin;
         auto scales = reinterpret_cast<B *>(gu + count * Matrix);
-        auto down = rank ? stripes.ranks.front()->out : cpuOut;
+        auto down = rank ? stripes.ranks.front()->out
+                         : reinterpret_cast<B *>(reinterpret_cast<Byte *>(cpuOut) + downOff);
         if (rank && !l.tensors.empty())
             down = scales + 3 * count * Width * Groups;
         return {p, {gu, down, scales, scales + 2 * count * Width * Groups}};
@@ -1137,12 +1835,17 @@ struct Engine::Impl {
         if (!windowCount(l, n))
             return;
         auto &r = *stripes.ranks.front();
+        size_t downOff = localDownOffsetBytes(l, n);
+        windowLocalDownPreloaded = downOff > 0;
+        mm.transientLimit = downOff;
         GPU(cudaEventRecord(res.ready, s));
         for (int rank = 0; rank < 2; ++rank) {
             auto stream = rank ? r.upload : res.upload;
-            GPU(cudaSetDevice(rank));
+            GPU(cudaSetDevice(rank ? r.device : device));
             GPU(cudaStreamWaitEvent(stream, res.ready));
-            auto segment = windowShard(l, n, rank);
+            if (promotePending)
+                GPU(cudaStreamWaitEvent(stream, res.finished));
+            auto segment = windowShard(l, n, rank, downOff);
             auto p = segment.part;
             auto e = segment.weights;
             auto send = [&](const void *dst, const void *src, size_t bytes) {
@@ -1155,9 +1858,18 @@ struct Engine::Impl {
                 send(e.down, l.cold.down, Matrix / 2);
             send(e.guScale, l.cold.guScale, 2 * Width * Groups * sizeof(B));
             send(e.downScale, l.cold.downScale, Width * Groups * sizeof(B));
-            if (rank)
+            if (rank) {
                 GPU(cudaEventRecord(r.uploaded, stream));
+            } else {
+                if (res.packed)
+                    GPU(cudaEventRecord(res.packed, stream));
+                if (windowLocalDownPreloaded) {
+                    send(e.down, l.cold.down, Matrix / 2);
+                    GPU(cudaEventRecord(res.uploaded, stream));
+                }
+            }
         }
+        promotePending = false;
         GPU(cudaSetDevice(device));
     }
     void windowExperts(const Layer &l, int n, Dispatch &d) {
@@ -1176,16 +1888,150 @@ struct Engine::Impl {
                 d.store->promote(d.layer, d.rows, nullptr, d.windowSwaps(), *d.plan, true);
             }, &d));
         }
-        // cpuOut has just been released by the router. Borrow it
-        // while the shared FFN and resident partitions run.
+        // cpuOut has just been released by the router (or local.down was preloaded into upper cpuOut).
         mm.transient = nullptr;
-        auto local = windowShard(l, n, 0);
-        auto peer = windowShard(l, n, 1);
-        GPU(cudaEventRecord(res.ready, s));
-        GPU(cudaStreamWaitEvent(res.upload, res.ready));
-        GPU(cudaMemcpyAsync(cpuOut, l.cold.down, (local.part.end - l.resident) * (Matrix / 2),
-                            cudaMemcpyHostToDevice, res.upload));
-        GPU(cudaEventRecord(res.uploaded, res.upload));
+        size_t downOff = windowLocalDownPreloaded ? localDownOffsetBytes(l, n) : 0;
+        auto local = windowShard(l, n, 0, downOff);
+        auto peer = windowShard(l, n, 1, downOff);
+        if (!windowLocalDownPreloaded) {
+            GPU(cudaEventRecord(res.ready, s));
+            GPU(cudaStreamWaitEvent(res.upload, res.ready));
+            GPU(cudaMemcpyAsync(cpuOut, l.cold.down, (local.part.end - l.resident) * (Matrix / 2),
+                                cudaMemcpyHostToDevice, res.upload));
+            GPU(cudaEventRecord(res.uploaded, res.upload));
+        }
+        if (mm.imma && opts.fastPrefill && n >= 256) {
+            const size_t partBytes = (size_t(n) * Width * sizeof(float) + 255) & ~size_t(255);
+            const size_t compactBytes = size_t(n) * sizeof(CompactTask);
+            const size_t midQBytes = immaMidQBytes(n);
+            const size_t midUsed = immaMidUsedBytes(n);
+            auto *partial0 = reinterpret_cast<float *>(gpuOut);
+            auto *locCompact = reinterpret_cast<CompactTask *>(reinterpret_cast<Byte *>(gpuOut) + partBytes);
+            auto *partial1 = reinterpret_cast<float *>(reinterpret_cast<Byte *>(r.mid) + midUsed);
+            auto *rCompact = reinterpret_cast<CompactTask *>(r.packets);
+            const bool ep = opts.ep > 1 || l.localExperts;
+            if (ep && l.tensors.empty()) {
+                // EP2: pack CompactTask once and launch GPU 1 resident + cold work immediately
+                // while GPU 0 runs shared FFN + GPU 0 resident + cold work in parallel.
+                packCompactTasks<<<(n * Groups + 15) / 16, 256, 0, s>>>(packets, locCompact, n);
+                GPU(cudaEventRecord(stripes.signal, s));
+                GPU(cudaSetDevice(r.device));
+                GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                GPU(cudaMemcpyAsync(rCompact, locCompact, compactBytes, cudaMemcpyDeviceToDevice, r.stream));
+                GPU(cudaMemsetAsync(partial1, 0, size_t(n) * Width * sizeof(float), r.stream));
+                r.group.shardImma(r.stream, n, l.ranks[1], rCompact, r.mid, nullptr, true);
+                r.group.shardImma(r.stream, n, l.ranks[1], rCompact, r.mid, nullptr, false, partial1);
+                GPU(cudaEventRecord(r.ready, r.stream)); // Promotion must wait for resident reads.
+                GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
+                r.group.shardImma(r.stream, n, peer, rCompact, r.mid, nullptr, true);
+                r.group.shardImma(r.stream, n, peer, rCompact, r.mid, nullptr, false, partial1);
+                GPU(cudaSetDevice(device));
+                dense(l, n);
+                GPU(cudaMemsetAsync(partial0, 0, size_t(n) * Width * sizeof(float), s));
+                group.shardImma(s, n, l.ranks[0], locCompact, mid, nullptr, true);
+                group.shardImma(s, n, l.ranks[0], locCompact, mid, nullptr, false, partial0);
+            } else {
+                // TP2 column-sharded resident (or shared-dense TP) + whole-expert cold window.
+                dense(l, n);
+                packCompactTasks<<<(n * Groups + 15) / 16, 256, 0, s>>>(packets, locCompact, n);
+                GPU(cudaEventRecord(stripes.signal, s));
+                GPU(cudaSetDevice(r.device));
+                GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                GPU(cudaMemcpyAsync(rCompact, locCompact, compactBytes, cudaMemcpyDeviceToDevice, r.stream));
+                GPU(cudaMemsetAsync(partial1, 0, size_t(n) * Width * sizeof(float), r.stream));
+                r.group.shardImma(r.stream, n, l.ranks[1], rCompact, r.mid, nullptr, true);
+                if (!ep) {
+                    auto p1 = l.ranks[1].part;
+                    int tv1 = n * Routes * (p1.width / 16);
+                    if (tv1 && p1.begin < p1.end)
+                        exchangeMidImma<<<(tv1 + 255) / 256, 256, 0, r.stream>>>(
+                            p1, rCompact, reinterpret_cast<const Byte *>(r.mid), stripes.peers(r.device, mid),
+                            midQBytes, n);
+                    GPU(cudaEventRecord(r.ready, r.stream));
+                }
+                GPU(cudaSetDevice(device));
+                GPU(cudaMemsetAsync(partial0, 0, size_t(n) * Width * sizeof(float), s));
+                group.shardImma(s, n, l.ranks[0], locCompact, mid, nullptr, true);
+                if (!ep) {
+                    auto p0 = l.ranks[0].part;
+                    int tv0 = n * Routes * (p0.width / 16);
+                    if (tv0 && p0.begin < p0.end)
+                        exchangeMidImma<<<(tv0 + 255) / 256, 256, 0, s>>>(
+                            p0, locCompact, reinterpret_cast<const Byte *>(mid), stripes.peers(0, mid),
+                            midQBytes, n);
+                    GPU(cudaEventRecord(stripes.signal, s));
+                    GPU(cudaStreamWaitEvent(s, r.ready));
+                }
+                GPU(cudaSetDevice(r.device));
+                if (!ep)
+                    GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+                r.group.shardImma(r.stream, n, l.ranks[1], rCompact, r.mid, nullptr, false, partial1);
+                GPU(cudaEventRecord(r.ready, r.stream));
+                GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
+                r.group.shardImma(r.stream, n, peer, rCompact, r.mid, nullptr, true);
+                r.group.shardImma(r.stream, n, peer, rCompact, r.mid, nullptr, false, partial1);
+                GPU(cudaSetDevice(device));
+                group.shardImma(s, n, l.ranks[0], locCompact, mid, nullptr, false, partial0);
+            }
+            if (swaps) {
+                GPU(cudaEventRecord(res.ready, s));
+                GPU(cudaStreamWaitEvent(res.side, res.ready));
+                GPU(cudaStreamWaitEvent(res.side, r.uploaded));
+                GPU(cudaStreamWaitEvent(res.side, res.uploaded));
+                GPU(cudaEventRecord(res.finished, res.side));
+                for (int rank : {1, 0}) {
+                    auto &shard = l.ranks[rank];
+                    auto p = shard.part;
+                    GPU(cudaSetDevice(rank ? r.device : device));
+                    if (p.begin == p.end || !p.width)
+                        continue;
+                    auto stream = rank ? r.upload : res.side;
+                    if (rank) {
+                        GPU(cudaStreamWaitEvent(stream, res.finished));
+                        GPU(cudaStreamWaitEvent(stream, r.ready));
+                    }
+                    // Limit the copy grid to leave SMs available for the cold W1 projection.
+                    promoteInt4<<<4, 256, 0, stream>>>(shard.weights, p, local.weights, l.cold, d.plan,
+                                                       true, peer.weights, local.part.end - l.resident, swaps);
+                    if (rank)
+                        GPU(cudaEventRecord(r.uploaded, stream));
+                }
+                GPU(cudaStreamWaitEvent(res.side, r.uploaded));
+                GPU(cudaMemcpyAsync(const_cast<int *>(l.map), d.plan->map, sizeof(d.plan->map),
+                                    cudaMemcpyHostToDevice, res.side));
+                GPU(cudaEventRecord(res.finished, res.side));
+            }
+            GPU(cudaSetDevice(r.device));
+            GPU(cudaEventRecord(r.ready, r.stream));
+            GPU(cudaSetDevice(device));
+            // Overlap GPU 0 cold W1 (reads local.gu in prefetch[0]) with remaining local.down DMA into cpuOut.
+            GPU(cudaStreamWaitEvent(s, res.packed ? res.packed : res.uploaded));
+            group.shardImma(s, n, local, locCompact, mid, nullptr, true);
+            if (res.packed)
+                GPU(cudaStreamWaitEvent(s, res.uploaded));
+            group.shardImma(s, n, local, locCompact, mid, nullptr, false, partial0);
+            // Bidirectional NVLink pairSum: 60/40 split equalizes remote NVLink traffic per GPU
+            // (GPU 0: 3/5 * 4B = 2.4 B/elem; GPU 1: 2/5 * (4B+2B) = 2.4 B/elem).
+            int nVec = n * Width / 8;
+            int v0 = nVec * 3 / 5, v1 = nVec - v0;
+            GPU(cudaEventRecord(stripes.signal, s));
+            GPU(cudaStreamWaitEvent(s, r.ready));
+            GPU(cudaSetDevice(r.device));
+            GPU(cudaStreamWaitEvent(r.stream, stripes.signal));
+            pairSumBF16<<<(v1 + 255) / 256, 256, 0, r.stream>>>(
+                partial0 + size_t(v0) * 8, partial1 + size_t(v0) * 8, routed + size_t(v0) * 8, v1);
+            GPU(cudaEventRecord(r.ready, r.stream));
+            GPU(cudaSetDevice(device));
+            pairSumBF16<<<(v0 + 255) / 256, 256, 0, s>>>(partial0, partial1, routed, v0);
+            GPU(cudaStreamWaitEvent(s, r.ready));
+            if (swaps) {
+                if (windowLocalDownPreloaded)
+                    promotePending = true; // Overlap promoteInt4 tail with routed_out + HC.
+                else
+                    GPU(cudaStreamWaitEvent(s, res.finished));
+            }
+            return;
+        }
         dense(l, n);
         expertGPU<Format::Int4>(l, n, true);
         GPU(cudaStreamWaitEvent(r.stream, r.uploaded));
@@ -1227,14 +2073,30 @@ struct Engine::Impl {
             GPU(cudaStreamWaitEvent(s, res.finished));
         combine<<<dim3(Width / 256, n), 256, 0, s>>>(gpuOut, nullptr, packets, Experts, routed);
     }
-    void dispatchExperts(const Layer &l, int i, int n, Lookahead *ahead, bool fuse, bool mapped) {
+    void dispatchExperts(const Layer &l, int i, int n, Lookahead *ahead, bool fuse, bool mapped,
+                         bool sharedLaunched = false, const Task *published = nullptr) {
+        // Fast path for INT4 local-expert prefill on twoPairs (40 full layers + streamed tail layer).
+        bool fastPairsFull = opts.tp > 1 && n >= 32 && opts.fastPrefill && store->model.format == Format::Int4 &&
+                             l.localExperts && l.resident == Experts && stripes.twoPairs();
+        bool fastPairsCold = opts.tp > 1 && n >= 512 && opts.fastPrefill && store->model.format == Format::Int4 &&
+                             l.localExperts && l.resident < Experts && store->coldPinned && stripes.twoPairs() &&
+                             !mapped && !opts.exchange;
+        if (fastPairsFull || fastPairsCold) {
+            mm.transient = nullptr;
+            if (!sharedLaunched)
+                dense(l, n);
+            size_t cap0 = (size_t(opts.chunk) * Routes * Width + Matmul::ScratchElements) * sizeof(B);
+            stripes.runLocalInt4Pairs(s, res.upload, res.uploaded, l, group, packets, mid, gpuOut, cpuOut,
+                                      cap0, routed, n, fastPairsCold);
+            return;
+        }
         auto &d = dispatch[i];
         int kstage = d.staged(n);
         int promotions = d.swaps(n);
         int peerSlots = d.peerCount(n);
         auto map = kstage ? reinterpret_cast<int *>(cpuOut) : nullptr;
         size_t upload = kstage ? d.layout.bytes(kstage) : 0;
-        bool sharedScratch = d.layout.scale && (!d.direct || n < 1024 || !mm.legacy);
+        bool sharedScratch = d.layout.scale && (!d.direct || n < 1024 || !mm.legacy || prefix);
         size_t outputBytes = size_t(opts.chunk) * Routes * Width * sizeof(B);
         size_t firstBytes = sharedScratch ? std::min(upload, outputBytes) : upload;
         bool hostSum = d.compact(n);
@@ -1270,6 +2132,9 @@ struct Engine::Impl {
                     auto &r = *stripes.ranks.front();
                     GPU(cudaSetDevice(r.device));
                     GPU(cudaStreamWaitEvent(r.upload, res.packed));
+                    // dense() on TP layers uses r.out as local.transient; wait for r.stream before overwriting r.out.
+                    if (!l.tensors.empty())
+                        GPU(cudaStreamWaitEvent(r.upload, r.ready));
                     uploadSelected(r.upload, d, r.out, peerSlots, true, kstage);
                     GPU(cudaEventRecord(r.uploaded, r.upload));
                     GPU(cudaSetDevice(device));
@@ -1303,7 +2168,7 @@ struct Engine::Impl {
             GPU(cudaStreamWaitEvent(res.upload, res.ready));
             dense(l, n, res.upload);
             GPU(cudaEventRecord(res.uploaded, res.upload));
-        } else if (!fuse && (!d.direct || !kstage))
+        } else if (!sharedLaunched && !fuse && (!d.direct || !kstage))
             dense(l, n);
         if (upload > firstBytes) {
             // The shared FFN has now released mm.scratch. Overlap the
@@ -1317,10 +2182,20 @@ struct Engine::Impl {
                                     cudaMemcpyHostToDevice, res.upload));
             GPU(cudaEventRecord(res.uploaded, res.upload));
         }
+        const bool useImma = store->model.format == Format::Int4 && mm.imma && opts.fastPrefill && n >= 256 &&
+                             !mapped;
+        CompactTask *locCompact = useImma ? reinterpret_cast<CompactTask *>(
+                                                reinterpret_cast<Byte *>(mid) + immaMidUsedBytes(n))
+                                          : nullptr;
+        bool packedCompact = false;
+        if (useImma && (l.resident || kstage || peerSlots)) {
+            packCompactTasks<<<(n * Groups + 15) / 16, 256, 0, s>>>(packets, locCompact, n);
+            packedCompact = true;
+        }
         if (l.resident) {
             switch (store->model.format) {
             case Format::Int4:
-                expertGPU<Format::Int4>(l, n, d.direct && peerSlots, hostRows);
+                expertGPU<Format::Int4>(l, n, d.direct && peerSlots, hostRows, locCompact, packedCompact, published);
                 break;
             case Format::BF16:
                 expertGPU<Format::BF16>(l, n);
@@ -1346,8 +2221,15 @@ struct Engine::Impl {
                 GPU(cudaMemcpyAsync(r.out, d.stage + upload, d.layout.bytes(peerSlots), cudaMemcpyHostToDevice,
                                     r.stream));
             auto e = d.layout.view(reinterpret_cast<const Byte *>(r.out), peerSlots, l.cold);
-            r.group.stagedInt4(r.stream, n, peerSlots, e, r.packets, r.mid, gpuOut,
-                               reinterpret_cast<const int *>(r.out));
+            if (useImma) {
+                auto *peerMap = reinterpret_cast<const int *>(r.out);
+                auto *rCompact = reinterpret_cast<const CompactTask *>(r.packets);
+                Shard peerShard{{0, peerSlots, 0, Width}, e};
+                r.group.shardImma(r.stream, n, peerShard, rCompact, r.mid, nullptr, true, nullptr, peerMap);
+                r.group.shardImma(r.stream, n, peerShard, rCompact, r.mid, gpuOut, false, nullptr, peerMap);
+            } else
+                r.group.stagedInt4(r.stream, n, peerSlots, e, r.packets, r.mid, gpuOut,
+                                   reinterpret_cast<const int *>(r.out));
             GPU(cudaGetLastError());
             GPU(cudaEventRecord(r.ready, r.stream));
             GPU(cudaSetDevice(device));
@@ -1378,9 +2260,14 @@ struct Engine::Impl {
                                     cudaMemcpyHostToDevice, res.upload));
                 GPU(cudaEventRecord(res.uploaded, res.upload));
             }
-            if (e.guScale)
-                group.stagedInt4(s, n, kstage, e, packets, mid, gpuOut, map);
-            else
+            if (e.guScale) {
+                if (useImma) {
+                    Shard stageShard{{0, kstage, 0, Width}, e};
+                    group.shardImma(s, n, stageShard, locCompact, mid, nullptr, true, nullptr, map);
+                    group.shardImma(s, n, stageShard, locCompact, mid, gpuOut, false, nullptr, map);
+                } else
+                    group.stagedInt4(s, n, kstage, e, packets, mid, gpuOut, map);
+            } else
                 group.quantized(s, n, kstage, e, packets, mid, gpuOut, map);
         }
         // Only fully host-routed layers leave gpuOut available. The next
@@ -1411,16 +2298,18 @@ struct Engine::Impl {
             if (!d.direct)
                 GPU(cudaLaunchHostFunc(s, Dispatch::restore, &d));
         }
-        if (!hostSum && !hostRows && (l.tensors.empty() || l.resident < Experts))
+        if (!hostSum && !hostRows && !stripes.localSum(l, n) &&
+            (l.tensors.empty() || l.localExperts || l.resident < Experts))
             combine<<<dim3(Width / 256, n), 256, 0, s>>>(gpuOut, (capturingDecode || kstage) ? hostOut : cpuOut,
                                                          packets, l.resident, routed, map);
     }
-    void moe(const Layer &l, int i, int n, Lookahead *ahead) {
+    void moe(const Layer &l, int i, int n, Lookahead *ahead, bool fuseNext = false, HC nextAttn = {}) {
         // With mapped CPU dispatch, publish the routes before completing
         // the shared gate/up. Its down projection still runs in expertGate.
         bool fuse = n <= 8 && l.resident > 0 && opts.tp == 1;
         bool mapped = capturingDecode && l.resident < Experts;
-        bool striped = (n == 1 && !stripes.staged() && !l.tensors.empty() && (mapped || l.resident == Experts)) ||
+        bool striped = (n == 1 && !stripes.relaying() && !l.tensors.empty() &&
+                        (mapped || l.resident == Experts)) ||
                        (stripes.mesh && mm.verify && n <= MaxVerifyRows && l.resident == Experts);
         if (mapped && res.moved[0][i]) {
             for (auto &rank : res.moved)
@@ -1428,13 +2317,20 @@ struct Engine::Impl {
         }
         int rows = Width + Experts + (fuse && !mapped ? Width : 0);
         bool large = n >= 128 && opts.fastPrefill && !l.router.scale && !l.in.scale;
+        bool earlyShared = large && opts.tp > 1 && store->model.format == Format::Int4 &&
+                           l.localExperts && l.pairedFFN && stripes.twoPairs() && !mapped && !windowCount(l, n) &&
+                           (l.resident == Experts || (n >= 512 && store->coldPinned && !opts.exchange));
+        bool sharedSide = mm.imma && mm.verify && n <= MaxVerifyRows && l.localExperts &&
+                          l.pairedFFN && stripes.twoPairs() && l.resident == Experts;
+        Task *published = nullptr;
+        if (sharedSide)
+            stripes.sharedPeer(mm, l, n, x, shared, true);
+        else if (earlyShared)
+            dense(l, n);
         if (large) {
             // Keep FP32 router output and write BF16 latents directly to the
             // strided dispatch packets, without a scatter or CPU repack.
-            mm.multiply(CUBLAS_OP_T, Experts, n, Hidden, mm.dense(l.router), Hidden, x, Hidden, scores,
-                        Experts);
-            mm.multiply(CUBLAS_OP_T, Width, n, Hidden, mm.dense(l.in), Hidden, x, Hidden, packets->x,
-                        sizeof(Task) / sizeof(B));
+            mm.runRouterIn(l.router, l.in, x, n, scores, packets->x, sizeof(Task) / sizeof(B));
             topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, true);
         } else if (n >= 2 && n <= MaxVerifyRows && mm.legacy && !fuse && !striped && mm.verify && !l.router.scale &&
                    !l.in.scale) {
@@ -1443,10 +2339,14 @@ struct Engine::Impl {
                 projectRoutes<2><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
             else if (n <= 4)
                 projectRoutes<4><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
+            else if (mm.imma)
+                projectRoutes<8, 2><<<blocks / 2, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
             else
                 projectRoutes<8><<<blocks, 128, 0, s>>>(l.router, l.in, x, scores, packets, n);
+            if (sharedSide && store->model.format == Format::Int4)
+                published = reinterpret_cast<Task *>(stripes.relay.input);
             topRoutes<<<n, 256, 0, s>>>(scores, l.bias, packets, l.map, l.counts, false,
-                                         verifying && l.map ? candidateRoutes + i * n * Routes : nullptr);
+                                         verifying && l.map ? candidateRoutes + i * n * Routes : nullptr, published);
         } else if (striped) {
             stripes.decode(mm, l, n, x, packets, mid, mapped ? cpuOut : routed, shared, scores, counters, [&] {
                 if (mapped)
@@ -1464,7 +2364,7 @@ struct Engine::Impl {
             if (windowCount(l, n))
                 windowExperts(l, n, dispatch[i]);
             else
-                dispatchExperts(l, i, n, ahead, fuse, mapped);
+                dispatchExperts(l, i, n, ahead, fuse, mapped, earlyShared || sharedSide, published);
         }
         bool hostSum = dispatch[i].compact(n);
         if (!hostSum && !prefix && opts.fastPrefill && mm.legacy)
@@ -1475,15 +2375,21 @@ struct Engine::Impl {
         else
             ready = stripes.project(mm, n, l, &TensorShard::routed, hostSum ? cpuOut : routed, y,
                                     striped && !mapped);
+        if (sharedSide)
+            GPU(cudaStreamWaitEvent(s, stripes.ranks.front()->uploaded));
         if (n <= 8 && i + 1 < end && !memoryLayer(i + 1)) {
             auto &next = store->model.layers[i + 1];
             residualInput(n, l.mlp, shared, next.attn, ready, next.a.qa, next.a.kva);
-        } else
+        } else if (fuseNext)
+            fusedResidualHyperMixNorm<8><<<(n + 3) / 4, 768, 0, s>>>(l.mlp, nextAttn, h, y, shared, x, post, n);
+        else
             residualNorm<<<n, 768, 0, s>>>(l.mlp, h, y, shared, post, ready);
     }
     void beginChunk(int n) {
         auto &m = store->model;
         GPU(cudaMemcpyAsync(input - 2, control - 2, (n + 3) * sizeof(int), cudaMemcpyHostToDevice, s));
+        if (stripes.relay.image)
+            GPU(cudaMemcpyAsync(stripes.relay.image, span, sizeof(ImageSpan), cudaMemcpyDeviceToHost, s));
         if (batching)
             GPU(cudaMemcpyAsync(layout, layoutHost, n * sizeof(Placement), cudaMemcpyHostToDevice, s));
         if (!reading && !captureTables)
@@ -1499,32 +2405,60 @@ struct Engine::Impl {
         auto &m = store->model;
         for (int i = from; i < to; ++i) {
             auto &l = m.layers[i];
+            if (promotePending && (!i || !windowCount(l, n))) {
+                GPU(cudaStreamWaitEvent(s, res.finished));
+                promotePending = false;
+                windowLocalDownPreloaded = false;
+                mm.transientLimit = 0;
+            }
             if (i)
                 fetchWindow(l, n);
+            if (i == Layers - 1 && opts.tp > 1 && n >= 512 && opts.fastPrefill &&
+                store->model.format == Format::Int4 && l.localExperts && l.resident < Experts &&
+                store->coldPinned && stripes.twoPairs() && !opts.exchange && !windowCount(l, n)) {
+                size_t cap0 = (size_t(opts.chunk) * Routes * Width + Matmul::ScratchElements) * sizeof(B);
+                stripes.prefetchColdPair(l, n, s, res.upload, res.uploaded, cpuOut, cap0);
+            }
             if (!prefix && opts.fastPrefill && mm.legacy)
                 mm.transient = cpuOut;
             if (memoryLayer(i))
                 memory(l.mem, n, i / 10);
+            bool earlyGate = mm.imma && mm.verify && !batching && n >= 2 && n <= MaxVerifyRows &&
+                             !sparse(i) && !l.tensors.empty() && caches[i].peer[0] && l.a.out.n == Hidden &&
+                             stripes.twoPairs() && !stripes.ticket;
+            PeerRows broadcast{};
+            if (earlyGate)
+                broadcast.dst[0] = stripes.relay.input;
             if (n <= 8 && i > first && !memoryLayer(i))
-                mixInput(n, l.attn, l.a.kva);
-            else
-                hyper(l.attn, n);
-            attention(l, i, n);
+                mixInput(n, l.attn, l.a.kva, broadcast);
+            else if (!(n > 8 && i > from && !memoryLayer(i)))
+                hyper(l.attn, n, 8, broadcast);
+            attention(l, i, n, earlyGate);
             if (n <= 8) {
                 // Give the shared expert its input while normalizing the
                 // residual. The first MoE handshake orders peer reads.
                 PeerRows peers = i && (n == 1 || (mm.verify && l.resident == Experts))
                                      ? stripes.outputs() : PeerRows{};
                 mixInput(n, l.mlp, l.router, peers);
-            } else
-                hyper(l.mlp, n);
+            }
+            bool fuseNext = n > 8 && i + 1 < to && !memoryLayer(i + 1);
             if (i)
-                moe(l, i, n, ahead);
+                moe(l, i, n, ahead, fuseNext, fuseNext ? m.layers[i + 1].attn : HC{});
             else {
                 dense(l, n);
-                residualNorm<<<n, 768, 0, s>>>(l.mlp, h, shared, nullptr, post);
+                if (fuseNext)
+                    fusedResidualHyperMixNorm<8><<<(n + 3) / 4, 768, 0, s>>>(
+                        l.mlp, m.layers[i + 1].attn, h, shared, nullptr, x, post, n);
+                else
+                    residualNorm<<<n, 768, 0, s>>>(l.mlp, h, shared, nullptr, post);
             }
         }
+        if (promotePending) {
+            GPU(cudaStreamWaitEvent(s, res.finished));
+            promotePending = false;
+        }
+        windowLocalDownPreloaded = false;
+        mm.transientLimit = 0;
         mm.transient = nullptr;
     }
     void finishChunk(int n, bool emit) {

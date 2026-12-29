@@ -23,7 +23,7 @@ cmake --install build --prefix "$PWD/out"
 
 主架构默认 SM120。单独编译其他架构可传 `-DHY4_SM=89`，这个值也会写入 Launch v1 的架构声明。一个二进制覆盖多代显卡可追加 `-DHY4_EXTRA_CUDA_ARCHITECTURES="80-real;86-real;89-real;90-real;100-real;121-real"`。SM80 及以上使用原生 BF16 Tensor Core。`--describe-json` 的 `supported_sms` 列出显式编译的目标。配套 Hub 可匹配其中任一架构。旧版 Hub 仅识别主架构。
 
-SM70 和 SM75 提供实验性兼容后端。用 `-DHY4_SM=75` 编译 Turing 版本。Volta 需要单独选用 CUDA 12.8 或 12.9 并传入 `-DHY4_SM=70`，CUDA 13 已移除该目标的离线编译支持。多个目标包含 SM70 时也有此限制。请使用 `--mla native`。可选的 FlashInfer MLA 仍要求 SM80 及以上。请按实际显存设置 `--cache` 和 `--chunk`。这两条路径已做目标编译和新卡上的 PTX 执行测试，尚待原生设备验收。
+SM70 和 SM75 提供实验性兼容后端。用 `-DHY4_SM=75` 编译 Turing 版本。Volta 需要单独选用 CUDA 12.8 或 12.9 并传入 `-DHY4_SM=70`，CUDA 13 已移除该目标的离线编译支持。多个目标包含 SM70 时也有此限制。请使用 `--mla native`。可选的 FlashInfer MLA 仍要求 SM80 及以上。请按实际显存设置 `--cache` 和 `--chunk`。SM75 已在 RTX 2080 Ti 上验证，SM70 尚待原生设备验收。
 
 原生 MLA 使用项目自带的 CUDA 代码。SM75 的滑窗和稀疏 MLA 预填充使用分块计算和在线 softmax，无需额外安装注意力库。SM80 及以上可在配置 CMake 时传入 `-DHY4_FLASHINFER_DIR=/path/to/fastllm/third_party` 启用可选的 FlashInfer 对照后端。所需定制头文件的来源和版本见 [NOTICE](NOTICE)。
 
@@ -83,7 +83,8 @@ M=/models/Hy4.1-flash-INT4
 | `--dfly N` | DFly2.1，0 关闭，1 至 7 设置候选数上限。限单请求，不支持 PP 或图片。支持贪心验证和静态专家放置下的采样验证。语法约束、返回 logprobs 及动态交换下的采样使用普通解码 |
 | `--draft-model FILE` | 为 GGUF 指定 DFly2.1 草稿文件，需同时传 `--dfly 1` 至 `--dfly 7` |
 | `--confidence auto\|F` | 默认 0。固定值 0 至 1 按置信度截取连续候选。`auto` 结合逐位置置信度、历史接受情况和实测轮时动态选择验证长度。连续未接受时缩短草稿或暂时转为普通解码。可配合 `--dfly 7` 使用 |
-| `--no-fast-prefill` | 关闭跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照。稠密层仍使用 cuBLAS |
+| `--prefill-imma` / `--no-prefill-imma` | 全部参与设备为 SM75 且加载原生 INT4 时默认启用。对至少 256 行的预填充分块使用 INT8 投影、专家计算及适用的跨卡通信。量化可能改变路由和输出。用 `--no-prefill-imma` 单独关闭，保留其他快速路径 |
+| `--no-fast-prefill` | 关闭 IMMA、跨分块流水、分组专家 MMA、大批路由投影和预填充专用注意力，供数值对照 |
 | `--no-graph` / `--cuda-profile` | 禁用图回放，或为命令行请求标出 CUDA Profiler 采集范围 |
 
 ## 多卡
@@ -103,14 +104,16 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 
 - `--gpu` 要求全部路由专家上卡。与 `--cache`、`--disk` 互斥。Engram 另行选择。
 - `--pp N` 顺序切层，设备间优先 P2P，无法直连时走锁页缓冲。PP 和 TP 互斥。
-- `--tp N` 切分专家 W1 和 W2 的输出行。N 可为 1、2、3、4、6、8。若任一工作卡无法访问主卡，TP 保留权重分片，通过锁页主存中转激活和结果。此时注意力和 KV 留在主卡，需预留额外主存和主卡显存。启动日志会显示 `transport=pinned host memory`。
-- 官方 INT4 在 `--tp 2` 或 `--tp 4` 且 EP 关闭时，还切分目标模型的 Q/KV 展开、注意力门控与输出投影、稠密及共享 FFN、路由专家输出投影和词表。纯 GPU、静态混推和动态交换自动使用同一套分片。工作卡均能访问主卡时，分布式 BF16 滑窗支持 1 至 8 个会话，双卡每卡负责 32 个头，四卡每卡负责 16 个头。每张卡按会话独立维护所负责头的 KV。各卡 P2P 互通时直接交换激活，其他拓扑经主卡中转。模型保留原始权重精度，矩阵分片和专家放置仍可能改变浮点累加顺序及贪心输出。
+- `--tp N` 切分专家 W1 和 W2 的输出行，N 可为 1、2、3、4、6、8。工作卡优先直接访问主卡，无法直连的卡自动经锁页主存中转，需要支持 UVA 和映射主存。启动日志 `TP host_relay_mask=0xc` 代表逻辑卡 2、3 使用中转。`pinned_mib` 会随分块大小增长。
+- 官方 INT4 在 `--tp 2` 或 `--tp 4` 且 EP 关闭时，还切分目标模型的 Q/KV 展开、注意力门控与输出投影、稠密及共享 FFN、路由专家输出投影和词表。需要主存中转时，静态放置的快速预填充会尽量将整层常驻专家按完整专家分配，避免跨卡传输 W1 激活。BF16 滑窗支持 1 至 8 个会话，双卡每卡负责 32 个头，四卡每卡负责 16 个头。每张卡按会话独立维护所负责头的 KV。长块预填充可利用局部双向 P2P 链路交换注意力结果。模型保留原始权重精度，矩阵分片和专家放置仍可能改变浮点累加顺序及贪心输出。
 - `--cache` 限制每卡的路由专家和草稿权重。预算外还需预留稠密权重、KV 和工作区。显存紧张时可先减小 `--chunk`、`--context` 或各卡的 `--cache`，并核对启动日志里的 `RANK`、`WEIGHTS`、`HOST` 和 `WORKSPACE`。
 - `--ep N` 选择按完整专家切分，N 等于 TP 且整除 512。`--dp N` 按请求分配注意力和 KV，需双向 P2P、GPU 专家、全组 EP、关闭 KVMem、N 整除 TP，且 batch 不小于 N。
 
 双卡混推时，先给主卡留足稠密层、KV 和工作区空间，再用 `--cache` 按卡分配预算。比如官方 INT4 的路由专家共约 71.35 GiB，`--cache 26,26 --dfly 0` 时约 19.35 GiB 留在主存。直连 CLI 启用 DFly2.1 时可改用 `--cache 27.1899603,26 --dfly 4`，为主卡的草稿另加约 1.19 GiB，保持主模型专家分配不变。
 
 四卡显存接近上限时，可以减少主卡的专家分片，把更多行放到工作卡。官方 INT4、双向 P2P、单会话下可从 `--tp 4 --cache 16.85,18.45,18.6,17.8 --spread --context 8192 --chunk 2048 --engram mmap --mla native --dfly 0` 开始试。观察 `WEIGHTS` 的 `host_experts_GiB` 确认剩余主存占用。不同显卡的驱动、图和工作区开销不同，显存不足时继续减小预算。
+
+两对 NVLink、跨组需要主存中转的四卡机器，建议将主卡的直连伙伴排在 GPU 1。官方 INT4 使用静态专家放置和快速预填充时，若前两卡有足够空间，启动日志会显示 `TP shared FFN on rank 1, routed output on rank 0`。这样可以减少共享专家的跨组通信。指定每卡 `--cache` 时可适当减少 GPU 1 的预算，将空出的专家安排到 GPU 2 和 GPU 3。前两卡空间不足时自动沿用原来的 FFN 分片。
 
 双卡双向 P2P、AVX2 主机、官方 INT4 及内存中的专家可试 `--tp 2 --ep 2 --exchange auto --chunk 8192 --engram disk --mla native`。主存专家可能在启动时锁页，增加加载时间和不可换出的内存。显存充足时，引擎会在启动时分配跨层复用的专家预取区。设置 `--device-mb` 后沿用固定工作区。
 

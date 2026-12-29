@@ -8,6 +8,16 @@
 #include <iostream>
 using namespace hy;
 int main() {
+    Options opt;
+    require(useImmaPrefill(opt, Format::Int4, true), "Missing SM75 INT4 default");
+    for (auto format : {Format::BF16, Format::GGUF, Format::NVFP4})
+        require(!useImmaPrefill(opt, format, true), "Unexpected IMMA default");
+    opt.immaPrefill = false;
+    require(!useImmaPrefill(opt, Format::Int4, true), "Ignored IMMA opt-out");
+    opt.immaPrefill = true;
+    require(!useImmaPrefill(opt, Format::Int4, false), "IMMA enabled on unsupported ranks");
+    opt.fastPrefill = false;
+    require(!useImmaPrefill(opt, Format::Int4, true), "IMMA overrode --no-fast-prefill");
     DraftWindow draft;
     float peaks[] = {1.f, .99f, .96f, .99f, 1.f, .95f, .96f};
     require(draft.graph(7, 8) == 7 && draft.graph(7, 4) == 3 && draft.graph(7, 1) == 0,
@@ -82,6 +92,27 @@ int main() {
         int tail = plan.split(288, ranks);
         if (tail != 288 || plan.free[0] || plan.free[1])
             return 5;
+    }
+    // A full expert layer must leave room for the same partial TP tail.
+    for (int ranks : {2, 4}) {
+        size_t stride = expertBytes(Format::Int4);
+        PlacementPlan base{ranks, false, stride};
+        base.free[0] = 200 * stride;
+        base.free[1] = 600 * stride;
+        auto local = base;
+        require(local.reserveStripes(2) == 1, "Missing whole expert layer");
+        std::vector<Shard> shards;
+        require(local.split(Experts, shards) == Experts, "Insufficient local experts");
+        int next = 0;
+        for (int r = 0; r < ranks; ++r) {
+            auto p = shards[r].part;
+            require(p.begin == next && p.width == Width && p.col == 0, "Incomplete expert partition");
+            require(local.used[r] == size_t(p.end - p.begin) * stride && local.used[r] <= base.free[r],
+                    "Expert allocation exceeds rank budget");
+            next = p.end;
+            base.free[r] -= local.used[r];
+        }
+        require(next == Experts && base.split(Experts, shards) == 288, "Reduced partial TP tail");
     }
     // Last expert only. Border checks exercise the nonzero cold-slice offset.
     Task request{};
