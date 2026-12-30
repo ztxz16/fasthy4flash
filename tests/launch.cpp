@@ -29,6 +29,11 @@ int main() {
         auto has = [](const Plan &p, const char *key) {
             return std::find(p.args.begin(), p.args.end(), key) != p.args.end();
         };
+        auto arg = [](const Plan &p, const char *key) {
+            auto it = std::find(p.args.begin(), p.args.end(), key);
+            require(it != p.args.end() && it + 1 != p.args.end(), string("missing ") + key);
+            return it[1];
+        };
         require(a[0].method == "dfly" && has(a[0], "--mla") && has(a[0], "--spread"),
                 "missing hybrid decode options");
         auto api = plan(R"("profile":"api","speculative":"dfly","draft_tokens":7)");
@@ -125,6 +130,82 @@ int main() {
         require(!c.empty() && !c[0].hybrid && c[0].parallel == "pp", "bad PP plan");
         require(plan(R"("offload":"deny")").empty(), "GPU budget ignored");
         require(plan(R"("engram":"cpu")").empty(), "CPU budget ignored");
+        {
+            // Use the same metadata marker and candidate search as --config.
+            parse(R"({"model.layers.1.mlp.experts.down_proj_packed":{"data_offsets":[0,4]}})");
+            require(hy::checkpoint == hy::Checkpoint::Int4, "INT4 not recognized");
+            auto native = w;
+            native.fixed = 9393;
+            auto pair = [&](const string &args, int budget = 20275, int host = 56500) {
+                auto doc = parse(R"({"schema":1,"sm":)" HY4_SM R"(,"cards":2,"gpu_mib":)" +
+                                 std::to_string(budget) + R"(,"host_mib":)" + std::to_string(host) + "," +
+                                 args + "}");
+                Size g = 0, h = 0;
+                return search<HyFlash>(Request(doc), native, g, h);
+            };
+            auto best = pair(R"("context":66560,"resident":8192,"draft_tokens":7,"prefix_cache":"off")");
+            require(!best.empty(), "No two-card hybrid plan");
+            const auto &p = best.front();
+            require(p.chunk == 8192 && p.width == 7 && p.hybrid && p.peak() <= 20275 && p.host <= 56500 &&
+                        arg(p, "--tp") == "2" && arg(p, "--ep") == "2" && arg(p, "--exchange") == "auto" &&
+                        !has(p, "--spread") && arg(p, "--engram") == "disk" && !has(p, "--history"),
+                    "Wrong INT4 expert placement");
+            auto cache = arg(p, "--cache");
+            auto pos = cache.find(',');
+            require(pos != string::npos && std::stod(cache) < std::stod(cache.substr(pos + 1)) &&
+                        std::stod(cache.substr(pos + 1)) * 1024 < 20275,
+                    "Expected asymmetric expert cache");
+            auto defaults = pair(R"("profile":"auto")");
+            require(!defaults.empty() && defaults[0].chunk == 8192 && defaults[0].prefix &&
+                        has(defaults[0], "--history") && has(defaults[0], "--ep"),
+                    "Default prefix reuse disabled or too expensive");
+            auto live = pair(R"("profile":"auto","budget_locked":0)");
+            auto constrained = pair(R"("profile":"auto","budget_locked":0)", 20275, 54000);
+            auto smallHost = pair(R"("profile":"auto","budget_locked":0)", 20275, 52000);
+            require(!live.empty() && !has(live[0], "--cache") && live[0].chunk == 8192 &&
+                        live[0].prefix && has(live[0], "--ep") && !constrained.empty() &&
+                        constrained[0].chunk == 8192 && !has(constrained[0], "--cache") &&
+                        constrained[0].host <= 54000 && !smallHost.empty() && smallHost[0].chunk == 4096 &&
+                        smallHost[0].host <= 52000,
+                    "Automatic EP cache was frozen or host limit ignored");
+            // The full score plane on non-tiled builds needs up to an
+            // additional GiB at 128K. Both builds should fit 6144 here.
+            auto hub = pair(R"("context":131072,"draft_tokens":7)", 20275, 57200);
+            auto moreHost = pair(R"("context":131072,"draft_tokens":7)", 20275, 59000);
+            auto lessGpu = pair(R"("context":131072,"draft_tokens":7)", 17000, 90000);
+            require(!hub.empty() && hub[0].prefix && hub[0].width == 7 && hub[0].chunk == 6144 &&
+                        !moreHost.empty() && moreHost[0].chunk == 8192 && !lessGpu.empty() &&
+                        lessGpu[0].chunk < 6144 && lessGpu[0].peak() <= 17000,
+                    "Two-card tile does not follow the available GPU and host budgets");
+            auto mid = pair(R"("context":131072,"kv":"fp8")", 37000);
+            require(!mid.empty() && mid[0].hybrid && has(mid[0], "--ep") && mid[0].dtype == "fp8",
+                    "Dense or KV weights omitted from TP feasibility");
+            auto forced = pair(R"("context":65536,"chunk":2048,"threads":12,"engram":"mmap","speculative":"off")");
+            require(!forced.empty() && forced[0].chunk == 2048 && !forced[0].width &&
+                        arg(forced[0], "--threads") == "12" && arg(forced[0], "--engram") == "mmap",
+                    "Explicit launch settings discarded");
+            auto small = pair(R"("context":32768,"resident":1024)");
+            require(!small.empty() && small[0].chunk == 1024, "INT4 resident limit ignored");
+            auto cpu = pair(R"("context":32768,"engram":"cpu")", 20275, 200000);
+            require(!cpu.empty() && arg(cpu[0], "--engram") == "cpu" && cpu[0].host >= native.table,
+                    "CPU Engram not charged to host");
+            auto tight = pair(R"("context":66560,"draft_tokens":7)", 20275, 54000);
+            require(!tight.empty() && tight[0].chunk < 8192 && tight[0].width == 7, "No smaller tile fallback");
+            require(pair(R"("chunk":8192,"context":66560,"draft_tokens":7)", 20275, 54000).empty() &&
+                        pair(R"("engram":"cpu")").empty() && pair(R"("offload":"deny")").empty(),
+                    "Unsatisfiable budget accepted");
+            auto full = pair(R"("context":8192)", 65536);
+            require(!full.empty() && !full[0].hybrid && !has(full[0], "--ep"), "GPU TP changed");
+            for (auto req : {R"("concurrency":2)", R"("parallel":"pp")", R"("kv":"fp4")"}) {
+                auto other = pair(req, 22000, 100000);
+                require(!other.empty() && !has(other[0], "--ep") && !has(other[0], "--exchange"),
+                        "INT4 exchange escaped single-slot MLA");
+            }
+            hy::checkpoint = hy::Checkpoint::Native;
+            auto bf16 = pair(R"("context":8192)", 22000, 100000);
+            require(!bf16.empty() && !has(bf16[0], "--ep") && bf16[0].chunk == 512,
+                    "Unexpected BF16 fast path");
+        }
         auto large =
             parse(R"({"schema":1,"sm":)" HY4_SM
                   R"(,"context":16384,"chunk":16384,"gpu_mib":72000,"host_mib":240000,"speculative":"off"})");

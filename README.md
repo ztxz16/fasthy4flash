@@ -127,7 +127,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$BIN" "$M" --pp 4 --gpu --engram cuda --suite benc
 - GGUF 推测解码已验证独立的 `Hy4.1-flash-DFly2.1-Q8_0.gguf`。将一个草稿文件放在目标目录或其 `dfly/` 子目录即可供 Hub 或命令行识别。命令行还可用 `--draft-model` 指定外部路径。只在启用推测解码时加载。不要混入其他模型的草稿。
 - GGUF 的 gate 和 up 必须同类型，down 可以不同。Engram 每行 96 个元素，需要由完整块组成。支持下表中的 33 种存储类型。内部重排格式和其他模型的分片布局不在支持范围内。
 - SM80 及以上的 GPU 用 BF16 Tensor Core 执行 ModelOpt NVFP4 和 31 种 GGUF 类型的分组专家投影。GGUF 的 F32 和 F16 权重由 FP32 分块内核处理。单卡、TP 或 EP 混推时，较长的预填充可按原格式临时调入高频 CPU 专家。
-- 单卡或双卡 TP、单槽且每卡规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。其他情况为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
+- 单卡或双卡 TP、单槽且每卡规划显存预算至少 64 GiB 时，Hub 对 NVFP4 和 GGUF 的自动分块上限均为 4096，混推时启用 `--spread`。这两种格式在其他情况下的自动分块上限为 512。显式传 `--chunk` 可覆盖。上下文和 KVMem 驻留上限仍生效。可在直连时用 `--no-fast-prefill` 回退到逐路专家计算。并行归约的舍入次序不同，生成 ID 可能变化。
 
 双卡上可用下列原生 CLI 命令。设置 `M` 为对应模型目录。第一条按输出行切分，按热度动态交换专家。第二条让不同 GPU 持有不同的完整专家，静态混推，按行读取 Engram。两条都为主卡的 DFly2.1 预留约 1.59 GiB。GGUF 的独立草稿未放在模型目录或其 `dfly/` 中时，另加 `--draft-model "$DRAFT"`。
 
@@ -209,6 +209,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```bash
 export FASTLLM_HUB_FASTHY4FLASH="$PWD/out/bin/fasthy4flash"
 export FASTLLM_HUB_FASTHY4FLASH_DIR="$M"
+# 官方 INT4 双卡，优先选择有双向 P2P 的一对
+fastllm-hub serve hy4.1-flash --devices 0,1
+# 其他启动示例
 fastllm-hub serve hy4.1-flash --context 8K --devices 0 --dry-run --json
 fastllm-hub serve hy4.1-flash --context 8K --devices 0 --speculative dfly --draft-tokens 4
 # 图片服务单独启动
@@ -217,7 +220,13 @@ fastllm-hub serve hy4.1-flash --context 8K --devices 0 --vision on --concurrency
 
 Hub 别名为 `hy4.1-flash`，引擎 ID 为 `fasthy4flash`。本地目录也可选择上文列出的 NVFP4 和 GGUF。也可以省略目录变量并用 `fastllm-hub pull hy4.1-flash` 下载目录中固定版本的 [INT4 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4)。请先确认磁盘容量和模型许可。
 
-启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。单卡或双卡 TP 单槽混推且上下文不超过 8,192 时启用均匀放置。DFly2.1 需要单槽解码，支持单卡或双卡 TP。使用双卡可显式指定 `--devices 0,1 --parallel tp`，优先选能互相直连的卡。要手动指定 EP、动态交换或按行读取 Engram，请使用原生 CLI。多槽模式传 `--concurrency 2 --speculative off`。Hub 不传原生的 `--cache` 或 `--dfly` 参数。可用以下命令在启动前检查能力和内存估算。
+启动规划默认使用 BF16 KV 和原生 MLA，指定 FP8 KV 时也使用原生 MLA，显存不足时允许专家混推。DFly2.1 需要单槽解码，支持单卡或双卡 TP。多槽模式可传 `--concurrency 2 --speculative off`。
+
+官方 INT4 双卡单槽文本混推使用原生 MLA 时，保留默认并行设置即可自动启用 TP2、EP2 和动态专家交换。主卡存放稠密权重、草稿和 KV，副卡可多放专家。选择 Engram 自动模式会按行读盘，显式选择 `mmap` 或 `cpu` 仍按指定方式加载。冷专家继续存放在主存中。
+
+自动分块从最多 8192 行开始，根据每卡预算、主存、上下文和 KV 驻留量逐级缩小。指定 `--chunk` 后不再自动降档。开启前缀缓存时，此方案保留最多 512 行回退空间。请求需要回退更多行时会重新预填充。
+
+双卡专家混推未指定 `--gpu-memory` 时，启动计划中的专家缓存为估算值。加载稠密权重、草稿、KV 和工作区后，引擎按各卡的实际剩余显存分配专家，先为后续分配和运行保留每卡 1 GiB，支持预取的配置另计预取区。指定 `--gpu-memory` 时按预算规划专家缓存。启动后查看 `PLAN`、`RANK`、`WEIGHTS` 和 `PREFETCH` 核对分块、专家分配、Engram 模式和可预取的层数。可用以下命令在启动前检查能力和内存估算。
 
 ```bash
 "$BIN" --hub-help

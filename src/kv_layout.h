@@ -11,4 +11,14 @@ inline constexpr int kvUnits(int bits) { return bits == 16 ? 448 : bits == 8 ? E
 inline constexpr int globalRowUnits(int bits, bool mla) {
     return mla ? latentUnits(bits) : 32 * kvUnits(bits);
 }
+
+// The indexer borrows the Q/KV buffer beyond the MLA query heads.
+// SM75 can also reuse this storage one tile of queries at a time.
+inline int sharedIndexRows(int n, int groups, bool tiled) {
+    constexpr int floats = (64 * (256 + 448) - 32 * 256) / 2;
+    int rows = n * floats / groups;
+    if (rows >= n)
+        return n;
+    return tiled && rows >= 128 ? rows / 32 * 32 : 0;
+}
 } // namespace hy

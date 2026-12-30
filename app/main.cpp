@@ -34,8 +34,6 @@ int run(int argc, char **argv) {
     if (launch.prepare<fhlaunch::HyFlash>(argc, argv))
         return 0;
     Options opt;
-    opt.compactSliding = true;
-    opt.compactRewind = fhlaunch::HyFlash::slidingReserve;
     Request req;
     string dir, suite, warm, modelName = fhlaunch::HyFlash::name;
     bool tokenize = false, profile = false, task = false, rawPrompt = false;
@@ -227,6 +225,12 @@ int run(int argc, char **argv) {
             throw std::invalid_argument("Unknown argument " + arg);
     }
     require(!dir.empty() && repeat > 0, "Missing model path or invalid repeat");
+    const bool plannedPair = !launch.storage.empty() && opt.ep == 2 && opt.adaptiveExchange;
+    opt.compactSliding = !opt.history || plannedPair;
+    opt.compactRewind = opt.history ? fhlaunch::HyFlash::historyReserve : fhlaunch::HyFlash::slidingReserve;
+    if (plannedPair)
+        std::cerr << "PLAN tp=" << opt.tp << " ep=" << opt.ep << " exchange=auto chunk=" << opt.chunk
+                  << " history=" << opt.history << " rewind=" << std::min(opt.chunk, opt.compactRewind) << '\n';
     require(!opt.gpu || (!opt.disk && opt.cache < 0 && opt.deviceCache.empty()),
             "--gpu conflicts with --cache and --disk");
     if (rawPrompt) {

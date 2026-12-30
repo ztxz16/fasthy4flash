@@ -432,7 +432,7 @@ struct Engine::Impl {
         size_t n = opts.chunk = std::min(o.chunk, o.context);
         // Bound only the sliding attention write window. Global attention,
         // dense projections and routed experts still process the full chunk.
-        bool compact = o.compactSliding && !o.history && o.fastPrefill && o.dp == 1 &&
+        bool compact = o.compactSliding && o.fastPrefill && o.dp == 1 &&
                        cacheUnits(o, 64, false) == kvUnits(16);
         rewindRows = compact ? std::min(opts.chunk, std::max(o.compactRewind, 32)) : opts.chunk;
         pairWindows = rewindRows < opts.chunk && initSliding(device);
@@ -573,16 +573,13 @@ struct Engine::Impl {
         constexpr size_t mlaHeads = 32 * 256;
         // Keep the existing score plane even for long Turing prompts.
         // Finish selection for a row tile before reusing its storage.
-        const size_t available = n * (headSize - mlaHeads + kvSize) * sizeof(B) / sizeof(float);
-        const size_t rows = std::min(n, available / groups);
-        scoreRows = int(n);
-        const size_t tiledRows = rows / 32 * 32;
-        if (o.mla != Mla::Off && (rows == n || (allSm75 && tiledRows >= std::max<size_t>(128, o.batch)))) {
+        scoreRows = o.mla != Mla::Off ? sharedIndexRows(int(n), groups, allSm75) : 0;
+        if (scoreRows) {
             groupScores = reinterpret_cast<float *>(q + n * mlaHeads);
-            if (rows < n)
-                scoreRows = int(tiledRows);
-        } else
+        } else {
+            scoreRows = int(n);
             groupScores = res.allocate<float>(std::max(n * groups, work));
+        }
         shared = res.allocate<B>(n * Hidden);
         gu = q;
         up = gu + n * dense;
@@ -3330,7 +3327,7 @@ int Engine::prefill(const int *tokens, int count, int &cached, float *logits) {
     // Re-running only the last token of a full prompt can change the dot
     // product order from GEMM to GEMV. Reuse the original prediction if
     // the complete prefix is still retained. DFly also needs its anchor state.
-    if (n == count && z.memoLength == count && z.highWater - n <= p->opts.chunk && (!logits || z.memoScores)) {
+    if (n == count && z.memoLength == count && z.highWater - n <= p->rewindRows && (!logits || z.memoScores)) {
         rewind(n);
         if (logits)
             std::copy_n(z.scores.data(), Vocab, logits);
@@ -3339,7 +3336,7 @@ int Engine::prefill(const int *tokens, int count, int &cached, float *logits) {
     }
     if (n == count)
         --n;
-    if (z.highWater - n > p->opts.chunk)
+    if (z.highWater - n > p->rewindRows)
         n = 0;
     rewind(n);
     cached = n;
