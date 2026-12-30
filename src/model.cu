@@ -11,6 +11,7 @@
 #include "draft_mma.cuh"
 #include "engram.cuh"
 #include "draft_window.h"
+#include "placement.h"
 #include <algorithm>
 #include <cstdio>
 #include <chrono>
@@ -358,6 +359,7 @@ struct Engine::Impl {
     B *keys, *queries, *weights, *memInput, *memStage, *memProj, *memX;
     Byte *prefetch[2]{};
     int window = 0, window1 = 0;
+    bool peerDownInWindow = false;
     bool windowLocalDownPreloaded = false;
     bool promotePending = false;
     bool exchanging = false;
@@ -693,10 +695,18 @@ struct Engine::Impl {
             mapped && opts.fastPrefill &&
             (stageInt4 || store->model.format == Format::NVFP4 || store->model.format == Format::GGUF) &&
             opts.pp == 1 && opts.dp == 1;
-        const bool direct = store->direct;
-        if (direct)
+        int directLayers = 0;
+        for (const auto &l : store->model.layers)
+            directLayers += l.directCold;
+        if (directLayers)
             initPrefetch(n);
-        if (window && stageInt4 && o.adaptiveExchange && o.exchange && o.batch == 1 && owned) {
+        if (stageInt4 && o.tp == 2 && o.adaptiveExchange)
+            fprintf(stderr, "PREFETCH mapped_layers=%d/%d expert_slots=%d,%d\n", directLayers,
+                    store->stats.hostLayers, window, window1);
+        // Deferred decode swaps dereference cold weights in a GPU kernel.
+        // Mixed mappings must use the synchronous exchange implementation.
+        if (window && directLayers == store->stats.hostLayers && stageInt4 && o.adaptiveExchange &&
+            o.exchange && o.batch == 1 && owned) {
             store->decodePlan = res.allocate<Promotions>(Layers, true);
             if (signals) {
                 for (int rank : {1, 0}) {
@@ -715,26 +725,28 @@ struct Engine::Impl {
             auto &d = dispatch[i];
             d = {team.get(), l.cold, l.resident, 0, cpuPacket, hostOut, i, l.resident ? nullptr : hostSum};
             if (i && canStage && (stageInt4 || l.resident > 0) && l.resident < Experts) {
-                d.direct = direct;
+                d.direct = l.directCold;
                 d.layout = stageLayout(l.cold);
                 // INT4 uploads the tail after the shared FFN releases its scratch.
                 auto plain = [](MatrixView m) { return !m.scale && !m.tails; };
                 if (stageInt4 || (store->model.format == Format::GGUF && plain(l.gate) && plain(l.up) &&
                                   plain(l.down)))
                     d.spare = Matmul::ScratchElements * sizeof(B);
-                d.stageLimit = direct ? Experts - l.resident : std::min(Experts - l.resident, stageLimit);
+                d.stageLimit = d.direct ? Experts - l.resident : std::min(Experts - l.resident, stageLimit);
                 int slots = d.staged(n);
                 if (stageInt4 && stripes.duplex && l.resident)
                     d.peerStage = true;
                 int peerSlots = d.peerCount(n);
-                if (slots)
-                    stageSize = std::max(stageSize, d.layout.bytes(slots) +
-                                                       (peerSlots ? d.layout.bytes(peerSlots) : 0));
+                if (slots) {
+                    size_t bytes = d.direct ? 3 * StageLayout::Header
+                                            : d.layout.bytes(slots) + (peerSlots ? d.layout.bytes(peerSlots) : 0);
+                    stageSize = std::max(stageSize, bytes);
+                }
             }
         }
         if (stageSize) {
             res.enableUpload();
-            auto stage = res.allocate<Byte>(direct ? 3 * StageLayout::Header : stageSize, true);
+            auto stage = res.allocate<Byte>(stageSize, true);
             Promotions *plan = nullptr;
             for (int i = std::max(1, first); i < end; ++i) {
                 auto &d = dispatch[i];
@@ -2040,59 +2052,56 @@ struct Engine::Impl {
         GPU(cudaSetDevice(device));
         if (opts.deviceMB || rows < 4096)
             return;
-        // A tensor worker uses its W2 buffer for attention at the same
-        // time as this upload. Reserve a separate window in that case.
-        constexpr size_t fixed = Matrix + 3 * Width * Groups * sizeof(B);
-        size_t peerBytes = fixed + (store->model.vocab.empty() ? 0 : Matrix / 2);
+        constexpr size_t fixed = Int4Window::fixed;
+        constexpr size_t full = fixed + Int4Window::down;
         constexpr size_t guard = size_t(256) << 20;
-        size_t outCap = rows * Routes * Width * sizeof(B) / (Matrix / 2);
-        size_t cap[2]{outCap, outCap};
+        size_t space[2];
         for (int rank : {1, 0}) {
             int id = rank ? r.device : device;
             size_t free, total;
             GPU(cudaSetDevice(id));
             GPU(cudaMemGetInfo(&free, &total));
-            size_t vramCap = free > guard ? (free - guard) / (rank ? peerBytes : fixed) : size_t(0);
-            cap[rank] = std::min(cap[rank], vramCap);
+            space[rank] = free > guard ? free - guard : 0;
         }
-        const bool epOnly = store->model.vocab.empty();
+        const int panel = Int4Window::panel(rows);
+        const int local = std::min<size_t>(panel, space[0] / fixed);
+        const int borrowed = std::min<size_t>(panel, space[1] / fixed);
+        const int dedicated = std::min<size_t>(Experts, space[1] / full);
+        // Tensor workers need their output panel for attention. EP workers
+        // can borrow it unless a whole cold layer would exceed both panels.
+        peerDownInWindow = !store->model.vocab.empty();
+        if (!peerDownInWindow && dedicated > borrowed && opts.ep == 2)
+            for (const auto &layer : store->model.layers)
+                if (layer.directCold && layer.resident && Experts - layer.resident > local + borrowed &&
+                    Experts - layer.resident <= local + dedicated)
+                    peerDownInWindow = true;
+        const int peer = peerDownInWindow ? dedicated : borrowed;
         for (int i = 1; i < Layers; ++i) {
-            int keep = store->model.layers[i].resident;
-            int rem = Experts - keep;
-            if (!keep || rem < 2 || size_t(rem) > cap[0] + cap[1])
+            const auto &layer = store->model.layers[i];
+            if (!layer.directCold)
                 continue;
-            // In EP2 the root also runs attention and dense layers during the
-            // transfer, so give the other rank a larger share of cold experts.
-            int n0 = epOnly ? (rem * 44 / 100) : ((rem + 1) / 2);
-            n0 = std::max(1, std::min<int>(n0, int(cap[0])));
-            int n1 = rem - n0;
-            if (size_t(n1) > cap[1]) {
-                n1 = int(cap[1]);
-                n0 = rem - n1;
-            }
-            if (n0 >= 1 && n1 >= 1 && size_t(n0) <= cap[0] && size_t(n1) <= cap[1]) {
-                window = std::max(window, n0);
-                window1 = std::max(window1, n1);
-            }
+            int keep = layer.resident;
+            int rem = Experts - keep;
+            int n0 = keep ? Int4Window::split(rem, local, peer) : 0;
+            if (!n0)
+                continue;
+            window = std::max(window, n0);
+            window1 = std::max(window1, rem - n0);
         }
-        if (!window || !window1) {
-            window = window1 = 0;
+        if (!window)
             return;
-        }
         prefetch[0] = res.allocate<Byte>(window * fixed);
         GPU(cudaSetDevice(r.device));
-        prefetch[1] = r.alloc<Byte>(window1 * peerBytes);
+        prefetch[1] = r.alloc<Byte>(window1 * (peerDownInWindow ? full : fixed));
         GPU(cudaSetDevice(device));
     }
     int windowCount(const Layer &l, int n) const {
-        int count = Experts - l.resident;
-        if (n < 4096 || !l.resident || count < 2 || count > window + window1)
-            return 0;
-        int n0 = l.tensors.empty() ? (count * 44 / 100) : ((count + 1) / 2);
-        n0 = std::max(1, std::min(n0, window));
-        if (count - n0 > window1)
-            n0 = count - window1;
-        return n0;
+        // A cached prefix can shorten a 4K chunk. The panels are sized
+        // for the configured chunk, not the number of uncached tokens.
+        int minimum = opts.ep == 2 ? 2048 : 4096;
+        return n >= minimum && l.resident && l.directCold
+                   ? Int4Window::split(Experts - l.resident, window, window1)
+                   : 0;
     }
     size_t localDownOffsetBytes(const Layer &l, int n) const {
         int n0 = windowCount(l, n);
@@ -2115,7 +2124,7 @@ struct Engine::Impl {
         auto scales = reinterpret_cast<B *>(gu + count * Matrix);
         auto down = rank ? stripes.ranks.front()->out
                          : reinterpret_cast<B *>(reinterpret_cast<Byte *>(cpuOut) + downOff);
-        if (rank && !l.tensors.empty())
+        if (rank && peerDownInWindow)
             down = scales + 3 * count * Width * Groups;
         return {p, {gu, down, scales, scales + 2 * count * Width * Groups}};
     }
@@ -2296,7 +2305,12 @@ struct Engine::Impl {
                 GPU(cudaEventRecord(res.ready, s));
                 GPU(cudaStreamWaitEvent(res.side, res.ready));
                 GPU(cudaStreamWaitEvent(res.side, r.uploaded));
-                GPU(cudaStreamWaitEvent(res.side, res.uploaded));
+                // W1 and its scales are available on both devices before the
+                // coordinator finishes fetching W2. Start writing victims
+                // back during that transfer. Keep both aliases until the
+                // last stripe has been copied, then publish the new map.
+                const bool split = res.packed && !windowLocalDownPreloaded;
+                GPU(cudaStreamWaitEvent(res.side, split ? res.packed : res.uploaded));
                 GPU(cudaEventRecord(res.finished, res.side));
                 for (int rank : {1, 0}) {
                     auto &shard = l.ranks[rank];
@@ -2309,9 +2323,13 @@ struct Engine::Impl {
                         GPU(cudaStreamWaitEvent(stream, res.finished));
                         GPU(cudaStreamWaitEvent(stream, r.ready));
                     }
-                    // Limit the copy grid to leave SMs available for the cold W1 projection.
-                    promoteInt4<<<4, 256, 0, stream>>>(shard.weights, p, local.weights, l.cold, d.plan,
-                                                       true, peer.weights, local.part.end - l.resident, swaps);
+                    for (int plane = 0; plane < (split ? 2 : 1); ++plane) {
+                        if (plane)
+                            GPU(cudaStreamWaitEvent(stream, res.uploaded));
+                        promoteInt4<<<4, 256, 0, stream>>>(shard.weights, p, local.weights, l.cold, d.plan,
+                                                           true, peer.weights, local.part.end - l.resident,
+                                                           swaps, split ? 1 << plane : 3);
+                    }
                     if (rank)
                         GPU(cudaEventRecord(r.uploaded, stream));
                 }

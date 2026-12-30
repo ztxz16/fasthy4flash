@@ -10,6 +10,33 @@
 using namespace hy;
 int main() {
     {
+        using W = Int4Window;
+        const size_t stride = expertBytes(Format::Int4);
+        require(W::fixed + W::down == stride, "Incorrect INT4 prefetch footprint");
+        const int cap = W::panel(4096);
+        require(cap == 170 && W::split(340, cap, cap) == cap && !W::split(341, cap, cap) &&
+                    W::split(341, cap, 200) == 150 && !W::split(341, 0, 400),
+                "Incorrect INT4 panel boundary");
+        for (int rows : {4096, 6144, 8192}) {
+            for (int gib = 1; gib <= 72; ++gib) {
+                const size_t budget = size_t(gib) << 30;
+                auto window = W::reserve(rows, budget);
+                if (budget <= window[0] + window[1])
+                    continue;
+                const size_t available = budget - window[0] - window[1];
+                const int slots = int(available / stride);
+                const int cold = Experts - std::max(0, slots - 1) / (Layers - 1);
+                if (cold < 2)
+                    continue;
+                int local = int(window[0] / W::fixed);
+                int peer = std::max(std::min(W::panel(rows), int(window[1] / W::fixed)),
+                                    int(window[1] / stride));
+                require(local <= W::panel(rows) && W::split(cold, local, peer),
+                        "Insufficient room for cold INT4 layer");
+            }
+        }
+    }
+    {
         // A long prompt must not flush earlier layers during a full scan.
         const size_t unit = expertBytes(Format::Int4);
         std::vector<Byte> backing(2 * unit);

@@ -832,7 +832,8 @@ void checkPromotions() {
         };
         reverse();
         auto weights = shard.view(streamed.ptr, count, {});
-        promoteInt4<<<16, 256>>>(weights, p, in, victims, plan.ptr, true, peer, 1, count);
+        for (int planes : {1, 2})
+            promoteInt4<<<16, 256>>>(weights, p, in, victims, plan.ptr, true, peer, 1, count, planes);
         GPU(cudaDeviceSynchronize());
         reverse();
         require(std::equal(copy.begin(), copy.end(), streamed.ptr), "Dual-window INT4 promotion changed");

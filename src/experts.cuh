@@ -758,7 +758,7 @@ __global__ void __launch_bounds__(512, 2) expertGrid(const __grid_constant__ Moe
 // staging area. Write each victim to its physical host slot in direct
 // mode, or into the pinned return packet for the packing callback.
 __device__ inline void exchangeInt4(Expert resident, Partition part, Expert in, Expert out, const Promotions *plan,
-                                    int j, bool direct, Expert peer, int cut) {
+                                    int j, bool direct, Expert peer, int cut, int planes) {
     int hot = plan->hot[j];
     if (hot < part.begin || hot >= part.end)
         return;
@@ -789,20 +789,24 @@ __device__ inline void exchangeInt4(Expert resident, Partition part, Expert in, 
             backup += width;
         }
     };
-    move(resident.gu, in.gu, out.gu, Width / 2, 2);
-    move(resident.down, in.down, out.down, Width / 2, 1);
-    move(resident.guScale, in.guScale, out.guScale, Groups * sizeof(B), 2);
-    move(resident.downScale, in.downScale, out.downScale, Groups * sizeof(B), 1);
+    if (planes & 1) {
+        move(resident.gu, in.gu, out.gu, Width / 2, 2);
+        move(resident.guScale, in.guScale, out.guScale, Groups * sizeof(B), 2);
+    }
+    if (planes & 2) {
+        move(resident.down, in.down, out.down, Width / 2, 1);
+        move(resident.downScale, in.downScale, out.downScale, Groups * sizeof(B), 1);
+    }
 }
 __global__ void promoteInt4(Expert resident, Partition part, Expert in, Expert out, const Promotions *plan,
-                            bool direct = false, Expert peer = {}, int cut = 0, int count = 0) {
+                            bool direct = false, Expert peer = {}, int cut = 0, int count = 0, int planes = 3) {
     // A few persistent blocks saturate the link without occupying the
     // remaining SMs, which can run the temporary expert projections.
     if (cut) {
         for (int j = 0; j < count; ++j)
-            exchangeInt4(resident, part, in, out, plan, j, direct, peer, cut);
+            exchangeInt4(resident, part, in, out, plan, j, direct, peer, cut, planes);
     } else
-        exchangeInt4(resident, part, in, out, plan, blockIdx.y, direct, peer, cut);
+        exchangeInt4(resident, part, in, out, plan, blockIdx.y, direct, peer, cut, planes);
 }
 struct Dispatch {
     HostTeam *team;

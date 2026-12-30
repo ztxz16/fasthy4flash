@@ -115,6 +115,7 @@ struct Layer {
     Expert experts{}, cold{};
     std::vector<Shard> ranks;
     bool localExperts = false;
+    bool directCold = false; // All four host INT4 planes of this layer are mapped.
     bool pairedFFN = false;
     bool localDown = false;
     bool nearKvb = false;
@@ -198,7 +199,6 @@ struct Store {
     Model model{};
     Stats stats;
     bool projectionScalesFit = true;
-    bool direct = false; // All host INT4 planes are DMA-ready and UVA mapped.
     bool coldPinned = false; // Cold host INT4 experts are pinned for multi-GPU DMA streaming.
     Store(const std::string &, const Options &, int first, int end,
           const std::function<RankLayout(bool)> &prepareRanks = {});

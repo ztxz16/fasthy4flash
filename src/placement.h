@@ -3,6 +3,36 @@
 #include <algorithm>
 
 namespace hy {
+// INT4 prefetch borrows the two route output panels for Down. When a
+// short chunk leaves too little space, the peer can stage Down together
+// with Gate/Up. The coordinator also drives attention and both uploads.
+struct Int4Window {
+    static constexpr size_t down = Matrix / 2;
+    static constexpr size_t fixed = Matrix + 3 * Width * Groups * sizeof(B);
+    static constexpr int panel(size_t rows) {
+        return int(rows * Routes * Width * sizeof(B) / down);
+    }
+    static int split(int count, int local, int peer) {
+        if (count < 2 || !local || !peer || count > local + peer)
+            return 0;
+        return std::clamp(count * 44 / 100, std::max(1, count - peer), std::min(local, count - 1));
+    }
+    // Bound cold experts using the worst case of staging a whole layer.
+    // The final split may use fewer slots, but must fit both allocations.
+    static std::array<size_t, 2> reserve(int rows, size_t bytes) {
+        if (rows < 4096)
+            return {};
+        const int cap = panel(rows);
+        const size_t worst = Experts * fixed + (2 * cap < Experts ? (Experts - cap) * down : 0);
+        const size_t slots = bytes > worst ? (bytes - worst) / (fixed + down) : 0;
+        const int keep = int((slots > 1 ? slots - 1 : 0) / (Layers - 1));
+        const int cold = std::max(0, Experts - keep);
+        const bool extra = cold > 2 * cap;
+        const int local = split(cold, cap, extra ? Experts : cap);
+        return {local * fixed, (cold - local) * (fixed + (extra ? down : 0))};
+    }
+};
+
 // One placement unit is a complete expert for EP or 64 output channels
 // of every resident expert for TP. Unused capacity rolls into the next
 // layer. Never silently charge a shard to another rank.

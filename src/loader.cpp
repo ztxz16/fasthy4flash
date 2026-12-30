@@ -1203,6 +1203,10 @@ Store::Store(const string &dir, const Options &o, int first, int end,
         return bytes;
     };
     size_t allExperts = expertBudget(end);
+    const bool streaming = streamExperts && model.format == Format::Int4 &&
+                           hy::host::select(HostIsa::AVX512BF16).isa == HostIsa::AVX2;
+    const bool livePair = streaming && o.ep == 2 && o.adaptiveExchange && o.cache < 0 &&
+                          o.deviceCache.empty() && !o.gpu && !o.deviceMB;
     if (o.gpu)
         budget = allExperts;
     if (o.tp > 1) {
@@ -1223,6 +1227,17 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             budget += plan.free[rank];
         }
         GPU(cudaSetDevice(0));
+        if (livePair) {
+            // allowance() already held back 1 GiB per rank for CUDA graphs,
+            // allocation rounding and runtime headroom. Charge the prefetch
+            // windows separately before spreading experts over the layers.
+            auto reserve = Int4Window::reserve(std::min(o.context, o.chunk), budget);
+            for (int r = 0; r < 2; ++r) {
+                size_t bytes = std::min(plan.free[r], reserve[r]);
+                plan.free[r] -= bytes;
+                budget -= bytes;
+            }
+        }
     }
     int firstExpert = std::max(1, first);
     int lastDense = Layers - o.layers;
@@ -1267,22 +1282,12 @@ Store::Store(const string &dir, const Options &o, int first, int end,
         }
     }
     require(o.tp > 1 || std::min(budget, allExperts) <= free, "Expert budget exceeds free VRAM");
-    // Pin directly after first touch so the kernel cannot swap out the
-    // first layers while the rest of the checkpoint is still being read.
-    // Leave headroom for staging, file-backed pages and other host work.
-    size_t pinLimit = 0;
-    if (streamExperts && model.format == Format::Int4 && budget < allExperts &&
-        hy::host::select(HostIsa::AVX512BF16).isa == HostIsa::AVX2) {
-        long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-        if (pages > 0 && page > 0)
-            pinLimit = size_t(pages) * page / 8 * 7;
-        direct = allExperts - budget <= pinLimit;
-    }
-    bool pinCold = !direct && layout.pairs && !o.disk && o.fastPrefill && model.format == Format::Int4 &&
-                   budget < allExperts && allExperts - budget <= (2ull << 30);
-    coldPinned = pinCold;
-    // Spread by expert count. Equal byte quotas would leave fewer
-    // resident experts in layers whose GGUF blocks are larger.
+    const bool stream = streaming && budget < allExperts;
+    size_t pinLimit = stream ? expertPinBudget(livePair) : 0;
+    coldPinned = !stream && layout.pairs && !o.disk && o.fastPrefill && model.format == Format::Int4 &&
+                 budget < allExperts && allExperts - budget <= (2ull << 30);
+    // Plan before allocation. Spread by expert count, since GGUF block
+    // sizes can vary by layer.
     size_t remaining = allExperts / Experts;
     for (int i = firstExpert; i < end; i++) {
         Layer &layer = model.layers[i];
@@ -1302,6 +1307,25 @@ Store::Store(const string &dir, const Options &o, int first, int end,
                 "Not enough aligned slices to hold GPU-only layers");
         budget -= stride * keep;
         layer.resident = keep;
+    }
+    // A single allocation per rank leaves more room for the INT4 prefetch
+    // window than rounding each layer and weight plane independently.
+    const bool packed = stream && spread && o.tp > 1;
+    if (packed)
+        for (int r = 0; r < o.tp; ++r)
+            if (plan.used[r])
+                next[r] = allocateRank(r, plan.used[r]);
+    for (int i = firstExpert; i < end; i++) {
+        Layer &layer = model.layers[i];
+        const size_t stride = gguf ? gguf->stride(i) : fixedStride;
+        int keep = layer.resident;
+        // Only whole layers may use DMA. Leave the tail on the existing
+        // host staging path instead of locking nearly all physical RAM.
+        size_t coldBytes = (Experts - keep) * stride;
+        if (coldBytes && coldBytes <= pinLimit) {
+            layer.directCold = true;
+            pinLimit -= coldBytes;
+        }
         if (o.exchange && keep > 0 && keep < Experts) {
             mem->limit = o.exchange;
             auto &hot = mem->hot[i];
@@ -1324,8 +1348,9 @@ Store::Store(const string &dir, const Options &o, int first, int end,
                 if (p.begin == p.end)
                     continue;
                 size_t bytes = rowBytes * p.width * planes * (p.end - p.begin);
-                void *buf = layer.localExperts ? next[r] : allocateRank(r, bytes);
-                if (layer.localExperts)
+                bool pooled = layer.localExperts || packed;
+                void *buf = pooled ? next[r] : allocateRank(r, bytes);
+                if (pooled)
                     next[r] += bytes;
                 destinations[r] = static_cast<Byte *>(buf);
                 if (scale)
@@ -1347,12 +1372,12 @@ Store::Store(const string &dir, const Options &o, int first, int end,
             if (keep < Experts) {
                 const void *cold =
                     host(t, bytes, o.disk, scale ? 0 : HostTile * (quant ? Width / 2 : Width * 2));
-                if (direct && (stats.hostBytes + (Experts - keep) * stride > pinLimit ||
-                               !mem->host.back()->pin())) {
+                if ((layer.directCold || coldPinned) && !mem->host.back()->pin()) {
+                    // Undo partial registrations before publishing any views.
                     mem->unpin();
-                    direct = false;
-                } else if (coldPinned && !mem->host.back()->pin()) {
-                    mem->unpin();
+                    for (auto &l : model.layers)
+                        l.directCold = false;
+                    pinLimit = 0;
                     coldPinned = false;
                 }
                 if (n == Width) {
