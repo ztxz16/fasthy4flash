@@ -1,4 +1,5 @@
 #include "weights.h"
+#include "ssd.h"
 #include "draft_window.h"
 #include "quant_blocks.h"
 #include "placement.h"
@@ -8,6 +9,37 @@
 #include <iostream>
 using namespace hy;
 int main() {
+    {
+        // A long prompt must not flush earlier layers during a full scan.
+        const size_t unit = expertBytes(Format::Int4);
+        std::vector<Byte> backing(2 * unit);
+        SsdCache cache(backing.size(), Format::Int4, backing.data());
+        StageLayout layout{Matrix / 2, Matrix / 2, Width * Groups * sizeof(B)};
+        std::vector<Byte> raw(layout.bytes(3));
+        auto src = layout.view(raw.data(), 3, {});
+        std::vector<Task> tasks(128);
+        for (int i = 0; i < 128; ++i)
+            tasks[i].id[0] = i ? Experts - 1 : Experts - 2;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int layer = Layers - 2; layer < Layers; ++layer) {
+                cache.prepare(layer, src, Experts - 3, tasks.data(), int(tasks.size()));
+                require(cache.pending == 1 - pass && cache.resolved[Experts - 1].weight.gu != src.gu &&
+                            cache.resolved[Experts - 2].weight.gu == src.gu,
+                        "SSD bulk admission did not retain the hottest expert per layer");
+                cache.populate(src, 0, 1);
+            }
+        require(cache.hits == 2 && cache.lookups == 8, "SSD bulk cache reuse mismatch");
+        // Two misses precede a hit. Only one slot can be replaced.
+        Task step{};
+        step.id[0] = Experts - 3;
+        step.id[1] = Experts - 2;
+        step.id[2] = Experts - 1;
+        auto saved = cache.resolved[Experts - 1].weight.gu;
+        cache.prepare(Layers - 1, src, Experts - 3, &step, 1);
+        require(cache.pending == 1 && cache.resolved[Experts - 1].weight.gu == saved &&
+                    cache.resolved[Experts - 2].weight.gu == src.gu && cache.resolved[Experts - 2].row == Width,
+                "SSD cache evicted a pinned hit or used the wrong bypass offset");
+    }
     Options opt;
     require(opt.mlaQueryBlock == 1, "MLA index sharing must be opt-in");
     require(useImmaPrefill(opt, Format::Int4, true), "Missing SM75 INT4 default");

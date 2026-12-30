@@ -193,6 +193,7 @@ struct RankLayout {
     bool relay;
     bool pairs = false;
 };
+size_t expertPinBudget();
 struct Store {
     Model model{};
     Stats stats;
@@ -245,7 +246,8 @@ struct StageLayout {
 StageLayout stageLayout(Expert e);
 enum class HostIsa { Generic, AVX2, AVX512BW, AVX512BF16 };
 struct HostTeam {
-    HostTeam(int workers, int chunk, Format type, size_t cacheBytes = 0, HostIsa ceiling = HostIsa::AVX512BF16);
+    HostTeam(int workers, int chunk, Format type, size_t cacheBytes = 0, HostIsa ceiling = HostIsa::AVX512BF16,
+             Byte *cacheStorage = nullptr);
     ~HostTeam();
     HostIsa isa() const;
     const char *backend() const;

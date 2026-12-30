@@ -296,6 +296,21 @@ struct Resources {
         GPU(cudaMallocHost(&p, count * sizeof(T)));
         return static_cast<T *>(p);
     }
+    // Leave RAM for file pages and other processes. Pinning is optional.
+    Byte *pinExpertCache(size_t bytes) {
+        require(!sealed, "Attempt to grow a sealed engine workspace");
+        if (!bytes || bytes > expertPinBudget())
+            return nullptr;
+        auto &p = host.emplace_back(nullptr);
+        auto status = cudaMallocHost(&p, bytes);
+        if (status == cudaSuccess)
+            return static_cast<Byte *>(p);
+        host.pop_back();
+        if (status != cudaErrorMemoryAllocation && status != cudaErrorNotSupported)
+            GPU(status);
+        cudaGetLastError();
+        return nullptr;
+    }
 };
 } // namespace
 
@@ -650,12 +665,16 @@ struct Engine::Impl {
                 routeCounters.layer[i] = store->model.layers[i].counts;
         }
         if (store->stats.hostLayers) {
-            team = std::make_unique<HostTeam>(
-                o.threads, opts.chunk, store->model.format,
-                std::min<size_t>(size_t(o.ssdCache * 1073741824.0), store->stats.hostBytes));
+            size_t bytes = std::min<size_t>(size_t(o.ssdCache * 1073741824.0), store->stats.hostBytes);
+            if (o.ssdCache > 0) {
+                bytes -= bytes % expertBytes(store->model.format);
+                require(bytes, "SSD cache must hold at least one expert");
+            }
+            Byte *storage = res.pinExpertCache(bytes);
+            team = std::make_unique<HostTeam>(o.threads, opts.chunk, store->model.format, bytes,
+                                              HostIsa::AVX512BF16, storage);
             if (team->slots())
-                fprintf(stderr, "SSD expert_slots=%zu bytes=%zu\n", team->slots(),
-                        team->slots() * expertBytes(store->model.format));
+                fprintf(stderr, "SSD expert_slots=%zu bytes=%zu pinned=%d\n", team->slots(), bytes, !!storage);
             fprintf(stderr, "HOST workers=%d shards=%d placement=%s isa=%s\n", team->workers(), team->shards(),
                     team->shards() > 1 ? "numa" : "local", team->backend());
         }

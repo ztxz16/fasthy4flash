@@ -54,10 +54,10 @@ struct HostTeam::State : host::Work {
                 failure = std::current_exception();
         }
     }
-    State(int workers, int chunk, Format type, size_t cacheBytes, HostIsa ceiling)
+    State(int workers, int chunk, Format type, size_t cacheBytes, HostIsa ceiling, Byte *cacheStorage)
         : Work(workers, chunk, type, host::select(ceiling)), done(new Signal[workers]) {
         if (cacheBytes)
-            cache = std::make_unique<SsdCache>(cacheBytes, type);
+            cache = std::make_unique<SsdCache>(cacheBytes, type, cacheStorage);
         try {
             for (int i = 0; i < threads; ++i)
                 team.emplace_back([this, i] { loop(i); });
@@ -147,10 +147,10 @@ struct HostTeam::State : host::Work {
                 relax();
     }
 };
-HostTeam::HostTeam(int workers, int chunk, Format type, size_t cacheBytes, HostIsa ceiling) {
+HostTeam::HostTeam(int workers, int chunk, Format type, size_t cacheBytes, HostIsa ceiling, Byte *cacheStorage) {
     require(workers > 0 && workers <= 512 && chunk > 0 && chunk <= 16384,
             "Bad host worker count or chunk size");
-    state = std::make_unique<State>(workers, chunk, type, cacheBytes, ceiling);
+    state = std::make_unique<State>(workers, chunk, type, cacheBytes, ceiling, cacheStorage);
 }
 HostTeam::~HostTeam() = default;
 HostIsa HostTeam::isa() const {

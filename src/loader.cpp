@@ -576,6 +576,42 @@ struct Store::Allocations {
     }
 };
 Store::~Store() = default;
+// Query after allocating KV and the per-request staging buffers. Leave
+// room for the file cache, device mappings and other processes.
+static size_t expertPinBudget(bool duplex) {
+    size_t total = 0, available = 0;
+    if (auto *info = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while ((!total || !available) && std::fgets(line, sizeof(line), info)) {
+            if (std::sscanf(line, "MemTotal: %zu kB", &total) != 1)
+                std::sscanf(line, "MemAvailable: %zu kB", &available);
+        }
+        std::fclose(info);
+    }
+    // In a container /proc/meminfo can describe the entire host.
+    auto readLimit = [](const char *path, size_t &value) {
+        auto *file = std::fopen(path, "r");
+        if (!file)
+            return false;
+        bool ok = std::fscanf(file, "%zu", &value) == 1;
+        std::fclose(file);
+        return ok;
+    };
+    size_t limit, current;
+    if (readLimit("/sys/fs/cgroup/memory.max", limit)) {
+        if (!readLimit("/sys/fs/cgroup/memory.current", current) || current >= limit)
+            return 0;
+        total = std::min(total, limit / 1024);
+        available = std::min(available, (limit - current) / 1024);
+    }
+    // A fully mapped EP pair avoids the large fallback upload packet.
+    // Keep the available-memory and container limits even on that path.
+    size_t cap = duplex ? total * 1024 / 5 * 4 : total * 1024 / 4 * 3;
+    return std::min(cap, available * 1024 / 6 * 5);
+}
+size_t expertPinBudget() {
+    return expertPinBudget(false);
+}
 Store::Store(const string &dir, const Options &o, int first, int end,
              const std::function<RankLayout(bool)> &prepareRanks)
     : mem(std::make_unique<Allocations>(dir)) {
@@ -1394,9 +1430,11 @@ Store::Store(const string &dir, const Options &o, int first, int end,
     transfers.finish();
     files.tensors.clear();
     for (auto it = files.files.begin(); it != files.files.end();) {
-        if (it->second.retain)
+        if (it->second.retain) {
+            if (o.ssdCache && o.engram != Engram::Mmap)
+                madvise(const_cast<Byte *>(it->second.data), it->second.bytes, MADV_RANDOM);
             ++it;
-        else
+        } else
             it = files.files.erase(it);
     }
     if (o.tp > 1)
