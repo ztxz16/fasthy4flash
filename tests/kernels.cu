@@ -7,19 +7,16 @@
 namespace {
 void checkCommittedRoutes() {
     constexpr int n = 5;
-    Buffer<int> counts(Experts), routes(Layers * n * Routes), tokens(n), pred(n);
+    Buffer<int> counts(Experts), routes(Layers * n * Routes);
     RouteCounters c{};
     c.layer[7] = counts.ptr;
     for (int row = 0; row < n; ++row) {
-        tokens[row] = row;
         for (int j = 0; j < Routes; ++j)
             routes[(7 * n + row) * Routes + j] = row * Routes + j;
     }
     for (int accepted = 1; accepted <= n; ++accepted) {
-        for (int row = 0; row < n; ++row)
-            pred[row] = row == accepted - 1 ? -1 : row + 1;
         GPU(cudaMemset(counts.ptr, 0, Experts * sizeof(int)));
-        commitRoutes<<<Layers, n * Routes>>>(c, routes.ptr, tokens.ptr, pred.ptr);
+        commitRoutes<<<Layers, accepted * Routes>>>(c, routes.ptr, n);
         GPU(cudaDeviceSynchronize());
         for (int i = 0; i < Experts; ++i)
             require(counts[i] == int(i < accepted * Routes), "Rejected route affected exchange");

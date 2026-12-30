@@ -358,7 +358,7 @@ inline Output generate(Scheduler &scheduler, Tokenizer &tok, const Options &opt,
         sent = out.text.size();
     };
     Engine::TargetSampler target;
-    if (opt.dfly && !opt.exchange && r.temperature && !r.grammar && r.topLogs < 0)
+    if (opt.dfly && r.temperature && !r.grammar && r.topLogs < 0)
         target = [&](int greedy, float *row) { return sample.sample(r, greedy, row); };
     std::function<bool(int)> mayStop;
     if ((opt.exchange || target) && opt.dfly && (!r.ignoreEos || !r.tools.functions.empty() || !r.stop.empty())) {

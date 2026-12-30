@@ -76,19 +76,14 @@ __global__ void activate(const B *gate, const B *up, B *out, int n) {
     if (i < n)
         out[i] = silu(f(gate[i]), f(up[i]), false);
 }
-// Candidate routes are logical expert IDs. Count the anchor and each
-// accepted input exactly once, using the same prefix rule as speculate().
+// Each layer has a fixed stride for this verification. Only the accepted
+// input prefix contributes to the heat of the original logical experts.
 struct RouteCounters {
     int *layer[Layers]{};
 };
-__global__ void commitRoutes(RouteCounters counters, const int *routes, const int *tokens, const int *pred) {
-    int *counts = counters.layer[blockIdx.x];
-    if (!counts)
-        return;
-    for (int t = 0; t < int(threadIdx.x) / Routes; ++t)
-        if (pred[t] != tokens[t + 1])
-            return;
-    atomicAdd(counts + routes[blockIdx.x * blockDim.x + threadIdx.x], 1);
+__global__ void commitRoutes(RouteCounters counters, const int *routes, int rows) {
+    if (auto *counts = counters.layer[blockIdx.x])
+        atomicAdd(counts + routes[blockIdx.x * rows * Routes + threadIdx.x], 1);
 }
 __device__ inline void selectRoutes(const float *scores, const float *bias, Task &task, const int *map,
                                     int *counts, bool logits, int *deferred = nullptr) {

@@ -505,8 +505,7 @@ struct Engine::Impl {
             confidenceOut = res.allocate<float>(8);
             hostConfidence = res.allocate<float>(8, true);
             predictions = res.allocate<int>(8, true);
-            if (!o.exchange)
-                targetRows = res.allocate<float>((o.dfly + 1) * Vocab, true);
+            targetRows = res.allocate<float>((o.dfly + 1) * Vocab, true);
         }
         // The CPU result buffer doubles as the staging window. Keep the
         // projection workspace adjacent for layers that do not need it
@@ -2778,8 +2777,6 @@ struct Engine::Impl {
             else
                 head<<<Vocab / 8, 256, 0, s>>>(m.head, x + (n - 1) * Hidden, logits);
             argmax<<<rows, 1024, 0, s>>>(logits, result);
-            if (verifying && candidateRoutes)
-                commitRoutes<<<Layers, n * Routes, 0, s>>>(routeCounters, candidateRoutes, input + 1, result);
             GPU(cudaMemcpyAsync(answer, result, rows * sizeof(int), cudaMemcpyDeviceToHost, s));
         }
         GPU(cudaGetLastError());
@@ -2969,7 +2966,6 @@ struct Engine::Impl {
     }
     int speculate(int anchor, int limit, int *out, int &proposed, double *draftSeconds,
                   const std::function<bool(int)> &mayStop, const TargetSampler &sample = {}) {
-        require(!sample || targetRows, "Sampled DFly requires static expert placement");
         auto &used = seq().used;
         using Clock = std::chrono::steady_clock;
         auto start = Clock::now();
@@ -2981,8 +2977,9 @@ struct Engine::Impl {
         control[-1] = seq().highWater;
         control[0] = used;
         control[1] = anchor;
-        // Do not speculate across a change of expert placement.
-        if (opts.exchange)
+        // Deferred promotions are applied after the whole accepted block.
+        // Only synchronous exchange needs to split at its window boundary.
+        if (opts.exchange && !store->decodePlan)
             limit = std::min(limit, store->exchangeWindow());
         if (opts.automatic)
             width = adaptive.graph(width, limit);
@@ -3029,8 +3026,17 @@ struct Engine::Impl {
             }
             out[count++] = id;
         } while (count <= proposed && out[count - 1] == block[count]);
-        if (opts.exchange && proposed)
+        if (candidateRoutes && proposed) {
+            // Sampling can accept a different prefix than argmax. Keep the
+            // verifier graph identical for both policies and record only
+            // inputs that will remain in the history, including the anchor.
+            commitRoutes<<<Layers, count * Routes, 0, s>>>(routeCounters, candidateRoutes, proposed + 1);
+            GPU(cudaGetLastError());
+            // Only exchange boundaries read the histogram on another stream.
+            if (count >= store->exchangeWindow())
+                GPU(cudaStreamSynchronize(s));
             updateExperts(count);
+        }
         if (opts.automatic)
             adaptive.observe(attempted, proposed, count - 1,
                              std::chrono::duration<double, std::milli>(Clock::now() - start).count());
